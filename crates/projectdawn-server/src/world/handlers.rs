@@ -1281,6 +1281,18 @@ pub fn handle_message(
             }
             conn.pvp_override_on = on;
             tracing::info!(char_id = conn.char_id, on, "dev PvP override toggled");
+            // The toggler's line is the server's, said when the flag is set
+            // (the client used to print its own the moment the command was
+            // typed, connected or not).
+            send_system_line(
+                server,
+                client_id,
+                if on {
+                    "PvP override: on"
+                } else {
+                    "PvP override: off"
+                },
+            );
             Outcome::Continue
         }
 
@@ -1288,9 +1300,19 @@ pub fn handle_message(
             if !conn.ready {
                 return Outcome::Continue;
             }
-            // No-op when the flag is unchanged — the toggler still gets
-            // their local echo (hud.gd), but we don't spam the group with
-            // a notice for a setting that didn't actually move.
+            // The toggler is told by the server, whether or not the flag
+            // moved, so a repeated `/autosplit on` still answers.
+            send_system_line(
+                server,
+                client_id,
+                if on {
+                    "Auto-split loot: on"
+                } else {
+                    "Auto-split loot: off"
+                },
+            );
+            // No-op for the group when the flag is unchanged: no notice for
+            // a setting that didn't actually move.
             if conn.autosplit == on {
                 return Outcome::Continue;
             }

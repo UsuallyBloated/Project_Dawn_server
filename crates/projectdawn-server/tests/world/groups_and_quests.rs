@@ -688,3 +688,138 @@ async fn group_mates_see_each_others_level_and_class_both_ways() {
         .await;
     assert!(leaked.is_none(), "an ungrouped player is sent no roster");
 }
+
+/// Each group, loot and toggle command is confirmed by the server, to the
+/// player who gave it, when it has been done. The client prints no success
+/// line of its own (it used to say "Kicked X from the group." the moment the
+/// command was typed, whoever X was), so these lines are the only word a
+/// command that worked gets, and a command that did not work must not get one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_confirms_a_group_command_when_it_is_done() {
+    let h = start_both().await;
+    let (a_session, a_char_id, a_token) =
+        provision_client(&h.auth_url, "cfmleader", "Leada", "Human", "Cleric").await;
+    let (b_session, b_char_id, b_token) =
+        provision_client(&h.auth_url, "cfmmate", "Matey", "Human", "Warrior").await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
+    let mut b = WorldClient::start(b_token, &b_session, b_char_id).await;
+    pump_both_for(&mut a, &mut b, Duration::from_millis(300)).await;
+
+    /// Every system line `c` is sent up to `until` and just past it: a
+    /// deadline poll for the line, then a short window for anything the
+    /// server sent with it.
+    async fn lines_through(c: &mut WorldClient, until: &str) -> Vec<String> {
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            let batch = system_lines(&collect_system(c, Duration::from_millis(100)).await);
+            let hit = batch.iter().any(|l| l == until);
+            seen.extend(batch);
+            if hit {
+                seen.extend(system_lines(
+                    &collect_system(c, Duration::from_millis(200)).await,
+                ));
+                return seen;
+            }
+        }
+        panic!("never told {until:?}; heard {seen:?}");
+    }
+    fn none_starts(lines: &[String], prefix: &str) -> bool {
+        !lines.iter().any(|l| l.starts_with(prefix))
+    }
+
+    // The toggles, alone in the world: the toggler is told each time, and a
+    // repeat that moves nothing still answers.
+    a.send_pvp_toggle(true);
+    lines_through(&mut a, "PvP override: on").await;
+    a.send_pvp_toggle(false);
+    lines_through(&mut a, "PvP override: off").await;
+    a.send_autosplit(false);
+    lines_through(&mut a, "Auto-split loot: off").await;
+    a.send_autosplit(false);
+    lines_through(&mut a, "Auto-split loot: off").await;
+    a.send_autosplit(true);
+    lines_through(&mut a, "Auto-split loot: on").await;
+
+    // An invitation to nobody is refused and confirms nothing.
+    a.send_group_invite("Nobodyhere");
+    let heard = lines_through(&mut a, "Nobodyhere isn't online.").await;
+    assert!(
+        none_starts(&heard, "You invite"),
+        "an invitation that went nowhere is not confirmed: {heard:?}"
+    );
+    a.send_group_invite("Leada");
+    let heard = lines_through(&mut a, "You cannot invite yourself.").await;
+    assert!(none_starts(&heard, "You invite"), "{heard:?}");
+
+    // A real one is confirmed under the invitee's own name, however it was typed.
+    a.send_group_invite("matey");
+    lines_through(&mut a, "You invite Matey to join your group.").await;
+    b.pump_for(Duration::from_millis(300)).await;
+
+    // Accepting: told on joining; a second accept has no invitation behind it.
+    b.send_group_accept(a_char_id as u64);
+    lines_through(&mut b, "You have joined the group.").await;
+    a.pump_for(Duration::from_millis(200)).await;
+    b.send_group_accept(a_char_id as u64);
+    let heard = lines_through(&mut b, "That invitation is no longer open.").await;
+    assert!(none_starts(&heard, "You have joined"), "{heard:?}");
+
+    // The loot mode: the leader is told; a member's request sets nothing and
+    // says nothing.
+    a.send_set_loot_mode(1);
+    lines_through(&mut a, "Loot mode set to Free-for-all.").await;
+    a.send_set_loot_mode(0);
+    lines_through(&mut a, "Loot mode set to Round Robin.").await;
+    b.send_set_loot_mode(1);
+    let heard = system_lines(&collect_system(&mut b, Duration::from_millis(500)).await);
+    assert!(
+        none_starts(&heard, "Loot mode set"),
+        "a member cannot set the loot mode: {heard:?}"
+    );
+    a.pump_for(Duration::from_millis(200)).await;
+
+    // Auto-split in a group: the toggler is told by the server, the other
+    // member by the group notice, and nobody twice.
+    b.send_autosplit(false);
+    let heard = lines_through(&mut b, "Auto-split loot: off").await;
+    assert_eq!(
+        heard.iter().filter(|l| l.contains("uto-split")).count(),
+        1,
+        "the toggler is told once: {heard:?}"
+    );
+    let notice = a
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::GroupNotice { text } if text == "Matey set auto-split off."),
+        )
+        .await;
+    assert!(notice.is_some(), "the group-mate still gets the notice");
+
+    // A kick that names nobody in the group is refused and confirms nothing;
+    // a real one is confirmed under the member's own name.
+    a.send_group_kick("Nobodyhere");
+    let heard = lines_through(&mut a, "Nobodyhere isn't in your group.").await;
+    assert!(
+        !heard.iter().any(|l| l.contains("has been removed")),
+        "a kick that removed nobody is not confirmed: {heard:?}"
+    );
+    b.pump_for(Duration::from_millis(200)).await;
+    a.send_group_kick("matey");
+    lines_through(&mut a, "Matey has been removed from the group.").await;
+    b.pump_for(Duration::from_millis(300)).await;
+
+    // Leaving: refused with no group to leave, confirmed when there is one.
+    b.send_group_leave();
+    let heard = lines_through(&mut b, "You aren't in a group.").await;
+    assert!(none_starts(&heard, "You have left"), "{heard:?}");
+    a.send_group_invite("Matey");
+    lines_through(&mut a, "You invite Matey to join your group.").await;
+    b.pump_for(Duration::from_millis(300)).await;
+    b.send_group_accept(a_char_id as u64);
+    lines_through(&mut b, "You have joined the group.").await;
+    a.pump_for(Duration::from_millis(200)).await;
+    b.send_group_leave();
+    lines_through(&mut b, "You have left the group.").await;
+}

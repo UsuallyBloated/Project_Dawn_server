@@ -44,9 +44,8 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
                 target = %intent.target_name,
                 "GroupInvite — target offline or unknown"
             );
-            // The client already printed "Invited X to your group." A
-            // misspelled or offline name otherwise produces nothing at all,
-            // on either side.
+            // A misspelled or offline name otherwise produces nothing at
+            // all, on either side.
             handlers::send_refusal(
                 &mut *server,
                 intent.inviter as ClientId,
@@ -55,7 +54,12 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             continue;
         };
         if target_cid == intent.inviter {
-            continue; // can't invite self
+            handlers::send_refusal(
+                &mut *server,
+                intent.inviter as ClientId,
+                "You cannot invite yourself.",
+            );
+            continue;
         }
         let from_name = connections
             .get(&(intent.inviter as ClientId))
@@ -63,6 +67,17 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             .unwrap_or_default();
         let _gid = group_manager.record_invite(intent.inviter as ClientId, target_cid);
         handlers::send_group_invited(&mut *server, target_cid, intent.inviter, from_name);
+        // The inviter is told once the invitation has gone out (the client
+        // used to say so itself, whether or not the name was anyone's).
+        let target_name = connections
+            .get(&target_cid)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| intent.target_name.clone());
+        handlers::send_system_line(
+            &mut *server,
+            intent.inviter as ClientId,
+            &format!("You invite {target_name} to join your group."),
+        );
         tracing::info!(
             inviter = intent.inviter,
             invitee = target_cid,
@@ -81,11 +96,17 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
                 "GroupAccept — invitee joined"
             );
             handlers::fan_current_roster(&mut *server, connections, group_manager, gid);
+            handlers::send_system_line(&mut *server, invitee_cid, "You have joined the group.");
         } else {
             tracing::debug!(
                 invitee = intent.invitee,
                 inviter = intent.from,
                 "GroupAccept rejected (no pending invite / already in a group)"
+            );
+            handlers::send_refusal(
+                &mut *server,
+                invitee_cid,
+                "That invitation is no longer open.",
             );
         }
     }
@@ -102,6 +123,7 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             );
             // The leaver always gets an empty roster so their HUD clears.
             handlers::fan_group_ended(&mut *server, std::slice::from_ref(&cid), gid);
+            handlers::send_system_line(&mut *server, cid, "You have left the group.");
             if dissolved {
                 // Survivors (0 or 1) also need a dissolution notice
                 // so their HUD clears.
@@ -109,6 +131,8 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             } else {
                 handlers::fan_current_roster(&mut *server, connections, group_manager, gid);
             }
+        } else {
+            handlers::send_refusal(&mut *server, cid, "You aren't in a group.");
         }
     }
 
@@ -161,6 +185,10 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             );
             continue;
         }
+        let target_name = connections
+            .get(&target_cid)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| intent.target_name.clone());
         if let Some((_gid, remaining, dissolved)) = group_manager.leave(target_cid) {
             tracing::info!(
                 leader = intent.leader,
@@ -172,6 +200,11 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             );
             // Notify the kicked member their group ended (from their POV).
             handlers::fan_group_ended(&mut *server, std::slice::from_ref(&target_cid), gid);
+            handlers::send_system_line(
+                &mut *server,
+                leader_cid,
+                &format!("{target_name} has been removed from the group."),
+            );
             if dissolved {
                 // Survivors (0 or 1) also need a dissolution notice.
                 handlers::fan_group_ended(&mut *server, &remaining, gid);
@@ -190,9 +223,15 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             Some(g) if g.leader == leader_cid => g.id,
             _ => continue, // not grouped, or not the leader
         };
+        let mode = groups::LootMode::from_u8(intent.mode);
         if let Some(g) = group_manager.groups.get_mut(&gid) {
-            g.loot_mode = groups::LootMode::from_u8(intent.mode);
+            g.loot_mode = mode;
         }
+        handlers::send_system_line(
+            &mut *server,
+            leader_cid,
+            &format!("Loot mode set to {}.", mode.name()),
+        );
         tracing::info!(
             leader = intent.leader,
             gid,
@@ -205,8 +244,8 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
     // 4hbb-bis. PD_W0014 — a player toggled /autosplit. Fan a one-line
     //       notice to their group-mates (transparency: it changes
     //       whether the group shares coin from that member's loots).
-    //       The toggler already echoes locally (hud.gd), so they're
-    //       excluded here; solo players get no notice at all.
+    //       The toggler was told by the handler, so they're excluded
+    //       here; a solo player has nobody else to tell.
     for intent in autosplit_notice_intents.drain(..) {
         let toggler_cid = intent.char_id as ClientId;
         let gid = match group_manager.group_of(toggler_cid) {
@@ -228,7 +267,7 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
         };
         for member_cid in members {
             if member_cid == toggler_cid {
-                continue; // toggler echoed locally already
+                continue; // the handler told the toggler
             }
             if connections.get(&member_cid).is_some_and(|c| c.in_world) {
                 handlers::send_group_notice(&mut *server, member_cid, text.clone());

@@ -201,6 +201,13 @@ fn items() -> &'static HashMap<String, Item> {
     })
 }
 
+/// Every item path in the registry, for a test that must hold over all of
+/// them.
+#[cfg(test)]
+pub fn all_paths() -> Vec<&'static str> {
+    items().keys().map(String::as_str).collect()
+}
+
 /// Look up an item by its client-side resource path. Returns `None`
 /// for empty paths or paths not in the registry (runtime-built items
 /// without a `.tres`, or future items that haven't been re-exported

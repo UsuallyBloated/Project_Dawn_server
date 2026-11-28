@@ -720,7 +720,7 @@ async fn the_ledger_records_the_bank_and_balances() {
 
     a.send_bank_store_item("base", 0);
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
-        matches!(m, ServerWorldMsg::BankItemSnapshot { shared: false, entries }
+        matches!(m, ServerWorldMsg::BankItemSnapshot { shared: false, entries, .. }
             if entries.iter().any(|(_, p, c)| p == BREAD && *c == 3))
     })
     .await

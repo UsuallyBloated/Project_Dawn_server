@@ -563,6 +563,37 @@ item, prunes them, runs the check and logs `ledger swept` and `ledger check`
 (each mismatch at warn). `admin_report` shows the check and the newest rows. The
 design and the user's calls: `docs/design/item_log_research.md` (client repo).
 
+### The item vaults (`bank_items`, `account_bank_items`; migrations 0006 and 0020)
+
+```sql
+CREATE TABLE bank_items (
+    char_id   INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    bag_slot  INTEGER NOT NULL DEFAULT -1, -- -1: one of the vault's own slots.
+                                           -- k >= 0: an inner slot of the bag in vault slot k
+    slot      INTEGER NOT NULL,            -- the vault slot, or the bag's inner slot
+    item_path TEXT    NOT NULL,
+    count     INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (char_id, bag_slot, slot)
+);
+-- account_bank_items is the same, keyed by account_id: the 2-slot vault an
+-- account's characters share.
+```
+
+A vault follows the cursor grammar since PD_W0032 (2026-11-28): a click on a
+vault cell lifts it into the hand or places the hand into it, by the move,
+capped merge and swap law of every pair of inventory slots
+(`ItemVault::cursor_move`), and a bag rests in a vault slot with what it holds.
+A bag's contents are rows of the SAME table as the bag, under its vault slot, so
+the one transaction that writes a vault (`db::save_stores_atomic`) writes both
+and the ledger's conservation query counts them with no change. In memory they
+are `ItemVault::bags`, keyed by vault slot exactly as a carried bag's contents
+are keyed by its base slot and the held bag's by `CURSOR_BAG_KEY`: they move with
+their bag in the same step and never exist without it. Nothing in a vault is
+weighed or stripped at death. The shared vault takes no NO DROP item, loose or
+inside a bag, and the vault type enforces that itself (`VaultKind`). Migration
+0020 rebuilds both tables around `bag_slot` (SQLite cannot alter a primary key)
+and is forward-only: an older binary refuses to boot on a migrated database.
+
 ### Server config
 
 ```sql

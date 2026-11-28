@@ -28,3 +28,4 @@ mod smoke;
 mod songs;
 mod spells;
 mod trade;
+mod vault;

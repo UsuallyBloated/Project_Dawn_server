@@ -753,6 +753,41 @@ impl WorldClient {
         );
     }
 
+    pub fn send_group_leave(&mut self) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::GroupLeave,
+        );
+    }
+
+    pub fn send_group_kick(&mut self, name: &str) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::GroupKick {
+                name: name.to_string(),
+            },
+        );
+    }
+
+    /// Leader's loot mode: 0 Round Robin, 1 Free-for-all.
+    pub fn send_set_loot_mode(&mut self, mode: u8) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::SetGroupLootMode { mode },
+        );
+    }
+
+    pub fn send_autosplit(&mut self, on: bool) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::SetAutosplit { on },
+        );
+    }
+
     pub fn send_heartbeat(&mut self) {
         send_msg(&mut self.client, CHANNEL_SYSTEM, &ClientWorldMsg::Heartbeat);
     }

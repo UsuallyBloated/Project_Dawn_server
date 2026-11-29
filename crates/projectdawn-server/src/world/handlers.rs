@@ -341,11 +341,22 @@ pub enum Outcome {
         shared: bool,
     },
     /// PD_W0016 — Banker, slice 2. Quick-transfer the whole stack at
-    /// `vault_slot` back into inventory (`shared` selects the vault).
+    /// `vault_slot` back into inventory (`shared` selects the vault); with
+    /// `inner_slot`, the stack in that inner slot of the bag banked there.
     BankWithdrawItemIntent {
         owner: u64,
         shared: bool,
         vault_slot: u32,
+        inner_slot: Option<u32>,
+    },
+    /// PD_W0032 — one click on a vault cell in the cursor grammar: lift the
+    /// cell into the hand (`to_cursor`) or place the hand into it.
+    BankMoveItemIntent {
+        owner: u64,
+        shared: bool,
+        vault_slot: u32,
+        inner_slot: Option<u32>,
+        to_cursor: bool,
     },
 
     /// Track 5 sub-task 4 — player → server pickup intent for one slot
@@ -2428,7 +2439,11 @@ pub fn handle_message(
             }
         }
 
-        ClientWorldMsg::BankWithdrawItem { shared, vault_slot } => {
+        ClientWorldMsg::BankWithdrawItem {
+            shared,
+            vault_slot,
+            inner_slot,
+        } => {
             if !conn.in_world {
                 return Outcome::Continue;
             }
@@ -2436,6 +2451,25 @@ pub fn handle_message(
                 owner: conn.char_id as u64,
                 shared,
                 vault_slot,
+                inner_slot,
+            }
+        }
+
+        ClientWorldMsg::BankMoveItem {
+            shared,
+            vault_slot,
+            inner_slot,
+            to_cursor,
+        } => {
+            if !conn.in_world {
+                return Outcome::Continue;
+            }
+            Outcome::BankMoveItemIntent {
+                owner: conn.char_id as u64,
+                shared,
+                vault_slot,
+                inner_slot,
+                to_cursor,
             }
         }
 
@@ -3774,9 +3808,13 @@ pub fn send_bank_item_snapshot(
     server: &mut RenetServer,
     client_id: ClientId,
     shared: bool,
-    entries: Vec<(u32, String, u32)>,
+    snapshot: super::inventory::VaultSnapshot,
 ) {
-    let msg = ServerWorldMsg::BankItemSnapshot { shared, entries };
+    let msg = ServerWorldMsg::BankItemSnapshot {
+        shared,
+        entries: snapshot.entries,
+        bag_entries: snapshot.bag_entries,
+    };
     if let Some(bytes) = encode(&msg) {
         server.send_message(client_id, CHANNEL_SYSTEM, bytes);
     }

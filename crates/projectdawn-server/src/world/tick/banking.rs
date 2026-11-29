@@ -211,6 +211,76 @@ pub(super) fn apply_coin_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
     }
 }
 
+/// The banker gate every bank step opens with: is a banker in reach who will
+/// deal with this character? Answers a refusal itself and returns false.
+///
+/// Reach is the death penalty's guard (dead-intents audit, 2026-08-24): with
+/// no gate a modified client banked its whole inventory from the bottom of a
+/// dungeon one second before dying and left an empty corpse.
+fn banker_serves(
+    server: &mut RenetServer,
+    conn: &PerConnection,
+    cid: ClientId,
+    owner: u64,
+) -> bool {
+    match conn.npc_service("banker") {
+        Ok(_) => true,
+        Err(None) => {
+            tracing::info!(char_id = owner, pos = ?conn.pos, "bank op rejected — no banker within range");
+            handlers::send_bank_rejected(server, cid, "There is no banker near you.".to_string());
+            false
+        }
+        Err(Some(npc)) => {
+            tracing::info!(char_id = owner, npc = %npc.id, level = conn.npc_faction_level(npc).name(), "bank op rejected — faction");
+            handlers::send_bank_rejected(
+                server,
+                cid,
+                format!("{} will not deal with you.", npc.name),
+            );
+            false
+        }
+    }
+}
+
+/// Send `cid` its hand as it is: the cursor, then every inner slot of a held
+/// bag, filled or empty. A cursor delta that names another bag makes the
+/// client start that bag's contents afresh, and one that names the same bag
+/// keeps whatever it believed was inside, so the hand alone would leave a
+/// stale client wrong either way (the rule `correct_client_slots` follows
+/// for a bag in a base slot).
+fn resend_hand(server: &mut RenetServer, cid: ClientId, conn: &PerConnection) {
+    handlers::send_slot_delta(
+        server,
+        cid,
+        "cursor".to_string(),
+        0,
+        conn.inventory.peek_at("cursor", 0),
+    );
+    let held_bag = format!("bag_{}", inventory::CURSOR_BAG_KEY);
+    let inner_slots = conn
+        .inventory
+        .bags
+        .get(&inventory::CURSOR_BAG_KEY)
+        .map_or(0, Vec::len);
+    for slot in 0..inner_slots as u32 {
+        handlers::send_slot_delta(
+            server,
+            cid,
+            held_bag.clone(),
+            slot,
+            conn.inventory.peek_at(&held_bag, slot),
+        );
+    }
+}
+
+/// Remember that `cid`'s vault changed (or that its client may be looking at
+/// a stale one), so the step sends it once at its end.
+fn note_vault(resend: &mut Vec<(ClientId, bool)>, cid: ClientId, shared: bool) {
+    if !resend.contains(&(cid, shared)) {
+        resend.push((cid, shared));
+    }
+}
+
 pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Instant) {
     let WorldState {
         server,
@@ -221,16 +291,29 @@ pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
     let Intents {
         bank_store_item_intents,
         bank_withdraw_item_intents,
+        bank_move_item_intents,
         ..
     } = q;
-    // 4i-bank2. PD_W0016 — Banker, slice 2 (item vaults). Quick-transfer
-    //           whole stacks between inventory and a vault. Store sizes the
-    //           deposit against the vault's room first (capacity_for) so the
-    //           inventory side moves exactly what fits and the source never
-    //           relocates; bag-typed items are rejected (MVP). Withdraw
-    //           takes the stack then refunds any inventory overflow back to
-    //           the vault. Each op fans an InventoryDelta (inventory side) +
-    //           a full BankItemSnapshot (the tiny vault).
+    // 4i-bank2. The item vaults (PD_W0016, and the cursor grammar of PD_W0032).
+    //
+    // Three intents, each with a banker in reach:
+    // * BankStoreItem, the quick deposit (a right-click): the vault's placer
+    //   takes the stack, sized first so the inventory gives up exactly what
+    //   fits and the rest never leaves it.
+    // * BankWithdrawItem, the quick withdraw: the inventory's placer takes the
+    //   stack and what it has no room for goes straight back to its cell.
+    // * BankMoveItem, a click on a vault cell: the hand and the cell by the
+    //   move, merge and swap law (`ItemVault::cursor_move`), a bag with its
+    //   contents.
+    //
+    // Every one of them moves a stack between two stores of ONE character in
+    // memory, marks both dirty and queues the ledger rows; the next flush
+    // writes both stores and the rows in a single transaction
+    // (`db::save_stores_atomic`), so a crash loses a move whole and never
+    // half. The client is sent the inventory slots that changed at once, and
+    // each vault that changed once, at the end of the step: the snapshot is
+    // the whole vault, so a burst of clicks costs one, not one each.
+    let mut resend: Vec<(ClientId, bool)> = Vec::new();
     for intent in bank_store_item_intents.drain(..) {
         let cid = intent.owner as ClientId;
         // PD_W0028 escrow: an offered slot cannot be banked (this is
@@ -247,27 +330,8 @@ pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
         let Some(conn) = connections.get_mut(&cid) else {
             continue;
         };
-        // Same banker proximity gate as the deposit loop above.
-        match conn.npc_service("banker") {
-            Err(None) => {
-                tracing::info!(char_id = intent.owner, pos = ?conn.pos, "bank op rejected — no banker within range");
-                handlers::send_bank_rejected(
-                    &mut *server,
-                    cid,
-                    "There is no banker near you.".to_string(),
-                );
-                continue;
-            }
-            Err(Some(npc)) => {
-                tracing::info!(char_id = intent.owner, npc = %npc.id, level = conn.npc_faction_level(npc).name(), "bank op rejected — faction");
-                handlers::send_bank_rejected(
-                    &mut *server,
-                    cid,
-                    format!("{} will not deal with you.", npc.name),
-                );
-                continue;
-            }
-            Ok(_) => {}
+        if !banker_serves(&mut *server, conn, cid, intent.owner) {
+            continue;
         }
         let Some((path, avail)) = conn
             .inventory
@@ -280,17 +344,25 @@ pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
             );
             continue;
         };
+        // A bag goes into the vault by hand (BankMoveItem), which takes its
+        // contents along; the quick deposit moves a count, not a container.
         if items::bag_num_slots(&path).is_some() {
             handlers::send_bank_rejected(
                 &mut *server,
                 cid,
-                "Bags can't go in the bank vault.".to_string(),
+                "Pick the bag up and place it in the vault by hand.".to_string(),
             );
             continue;
         }
+        let kind = inventory::VaultKind::from_shared(intent.shared);
+        let vault = if intent.shared {
+            &mut conn.account_bank_items
+        } else {
+            &mut conn.bank_items
+        };
         // The shared vault is how items pass between an account's characters;
         // NO DROP stays with its own (the character's own vault is fine).
-        if intent.shared && items::is_no_drop(&path) {
+        if vault.refuses(&path) {
             tracing::info!(
                 char_id = intent.owner,
                 "BankStoreItem refused — NO DROP to the shared vault"
@@ -298,12 +370,7 @@ pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
             handlers::send_bank_rejected(&mut *server, cid, items::NO_DROP_REFUSAL.to_string());
             continue;
         }
-        let room = if intent.shared {
-            conn.account_bank_items.capacity_for(&path)
-        } else {
-            conn.bank_items.capacity_for(&path)
-        };
-        let take = avail.min(room);
+        let take = vault.room_for(&path, avail);
         if take == 0 {
             handlers::send_bank_rejected(&mut *server, cid, "Your bank vault is full.".to_string());
             continue;
@@ -332,27 +399,37 @@ pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
             continue;
         }
         conn.inventory_dirty = true;
+        // `room_for` asked the same placer on a copy a moment ago, so all of
+        // it lands. If that ever stopped being true, what did not fit goes
+        // back to the inventory it just left, and the mismatch is logged.
+        let (_, unplaced) = vault.deposit(&path, removed);
         if intent.shared {
-            conn.account_bank_items.deposit(&path, removed);
             conn.account_bank_items_dirty = true;
         } else {
-            conn.bank_items.deposit(&path, removed);
             conn.bank_items_dirty = true;
         }
-        conn.ledger(ledger::item_event(
-            ItemAction::BankIn,
-            &path,
-            removed,
-            0,
-            Some(
-                if intent.shared {
-                    "account vault"
-                } else {
-                    "vault"
-                }
-                .to_string(),
-            ),
-        ));
+        if unplaced > 0 {
+            let lost = conn
+                .inventory
+                .add_item_locating(&path, unplaced)
+                .map_or(unplaced, |(_, left)| left);
+            tracing::error!(char_id = intent.owner, %path, unplaced, lost, "bank deposit placed less than it sized; the rest went back to the inventory");
+            handlers::send_inventory_snapshot(
+                &mut *server,
+                cid,
+                conn.inventory.to_snapshot_entries(),
+            );
+        }
+        let banked = removed - unplaced;
+        if banked > 0 {
+            conn.ledger(ledger::item_event(
+                ItemAction::BankIn,
+                &path,
+                banked,
+                0,
+                Some(kind.ledger_detail().to_string()),
+            ));
+        }
         let post = conn
             .inventory
             .peek_at(&intent.src_location, intent.src_slot);
@@ -363,63 +440,46 @@ pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
             intent.src_slot,
             post,
         );
-        let entries = if intent.shared {
-            conn.account_bank_items.to_snapshot_entries()
-        } else {
-            conn.bank_items.to_snapshot_entries()
-        };
-        handlers::send_bank_item_snapshot(&mut *server, cid, intent.shared, entries);
-        tracing::info!(char_id = intent.owner, %path, deposited = take, shared = intent.shared, "bank store item");
+        note_vault(&mut resend, cid, intent.shared);
+        tracing::info!(char_id = intent.owner, %path, deposited = banked, shared = intent.shared, "bank store item");
     }
     for intent in bank_withdraw_item_intents.drain(..) {
         let cid = intent.owner as ClientId;
         let Some(conn) = connections.get_mut(&cid) else {
             continue;
         };
-        // Same banker proximity gate as the deposit loop above.
-        match conn.npc_service("banker") {
-            Err(None) => {
-                tracing::info!(char_id = intent.owner, pos = ?conn.pos, "bank op rejected — no banker within range");
-                handlers::send_bank_rejected(
-                    &mut *server,
-                    cid,
-                    "There is no banker near you.".to_string(),
-                );
-                continue;
-            }
-            Err(Some(npc)) => {
-                tracing::info!(char_id = intent.owner, npc = %npc.id, level = conn.npc_faction_level(npc).name(), "bank op rejected — faction");
-                handlers::send_bank_rejected(
-                    &mut *server,
-                    cid,
-                    format!("{} will not deal with you.", npc.name),
-                );
-                continue;
-            }
-            Ok(_) => {}
+        if !banker_serves(&mut *server, conn, cid, intent.owner) {
+            continue;
         }
-        let slot = intent.vault_slot as usize;
-        let present = if intent.shared {
-            conn.account_bank_items.peek(slot).cloned()
+        let cell = inventory::VaultCell::from_wire(intent.vault_slot, intent.inner_slot);
+        let kind = inventory::VaultKind::from_shared(intent.shared);
+        let vault = if intent.shared {
+            &mut conn.account_bank_items
         } else {
-            conn.bank_items.peek(slot).cloned()
+            &mut conn.bank_items
         };
-        let Some(entry) = present else {
+        let Some(entry) = vault.peek(cell).cloned() else {
             handlers::send_bank_rejected(
                 &mut *server,
                 cid,
                 "Nothing to withdraw there.".to_string(),
             );
+            // The client asked for a cell the server finds empty: its view is
+            // stale, so it gets the vault as it is.
+            note_vault(&mut resend, cid, intent.shared);
             continue;
         };
         let path = entry.item_path;
         let count = entry.count;
-        if intent.shared {
-            conn.account_bank_items.take_all(slot);
-            conn.account_bank_items_dirty = true;
-        } else {
-            conn.bank_items.take_all(slot);
-            conn.bank_items_dirty = true;
+        // A bag leaves the vault by hand, with its contents (BankMoveItem);
+        // `take` refuses one too.
+        if vault.take(cell).is_none() {
+            handlers::send_bank_rejected(
+                &mut *server,
+                cid,
+                "Pick the bag up to take it out of the vault.".to_string(),
+            );
+            continue;
         }
         let (touched, leftover) = conn
             .inventory
@@ -427,15 +487,11 @@ pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
             .unwrap_or((Vec::new(), count));
         if leftover > 0 {
             // Inventory had no room for all of it. Put the overflow straight
-            // back into the slot it came from (take_all just emptied it),
-            // not via deposit() — restore() guarantees it lands in the same
-            // slot and never trips the max_stack cap, so nothing is lost even
-            // for an oddly-sized stored stack.
-            if intent.shared {
-                conn.account_bank_items.restore(slot, &path, leftover);
-            } else {
-                conn.bank_items.restore(slot, &path, leftover);
-            }
+            // back into the cell it came from (take just emptied it), not via
+            // deposit() — restore() guarantees it lands in the same cell and
+            // never trips the max_stack cap, so nothing is lost even for an
+            // oddly-sized stored stack.
+            vault.restore(cell, &path, leftover);
             let reason = if leftover == count {
                 "No room in your inventory."
             } else {
@@ -443,23 +499,19 @@ pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
             };
             handlers::send_bank_rejected(&mut *server, cid, reason.to_string());
         }
-        if !touched.is_empty() {
-            conn.inventory_dirty = true;
-        }
         if count > leftover {
+            if intent.shared {
+                conn.account_bank_items_dirty = true;
+            } else {
+                conn.bank_items_dirty = true;
+            }
+            conn.inventory_dirty = true;
             conn.ledger(ledger::item_event(
                 ItemAction::BankOut,
                 &path,
                 count - leftover,
                 0,
-                Some(
-                    if intent.shared {
-                        "account vault"
-                    } else {
-                        "vault"
-                    }
-                    .to_string(),
-                ),
+                Some(kind.ledger_detail().to_string()),
             ));
         }
         for (loc, slot) in &touched {
@@ -471,12 +523,116 @@ pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
                 conn.inventory.peek_at(loc, *slot),
             );
         }
-        let entries = if intent.shared {
-            conn.account_bank_items.to_snapshot_entries()
-        } else {
-            conn.bank_items.to_snapshot_entries()
-        };
-        handlers::send_bank_item_snapshot(&mut *server, cid, intent.shared, entries);
+        note_vault(&mut resend, cid, intent.shared);
         tracing::info!(char_id = intent.owner, %path, withdrew = count - leftover, shared = intent.shared, "bank withdraw item");
+    }
+    for intent in bank_move_item_intents.drain(..) {
+        let cid = intent.owner as ClientId;
+        let Some(conn) = connections.get_mut(&cid) else {
+            continue;
+        };
+        if !banker_serves(&mut *server, conn, cid, intent.owner) {
+            continue;
+        }
+        let cell = inventory::VaultCell::from_wire(intent.vault_slot, intent.inner_slot);
+        let kind = inventory::VaultKind::from_shared(intent.shared);
+        let vault = if intent.shared {
+            &mut conn.account_bank_items
+        } else {
+            &mut conn.bank_items
+        };
+        let moved = match vault.cursor_move(&mut conn.inventory, cell, intent.to_cursor) {
+            Ok(moved) => moved,
+            Err(e) => {
+                use inventory::MoveError;
+                tracing::info!(
+                    char_id = intent.owner,
+                    shared = intent.shared,
+                    vault_slot = intent.vault_slot,
+                    inner_slot = ?intent.inner_slot,
+                    to_cursor = intent.to_cursor,
+                    error = %e,
+                    "BankMoveItem refused"
+                );
+                // The two rules about what may enter a vault are said. Every
+                // other refusal is a click on a cell or a hand that is not as
+                // the client believed (the second click of a double click
+                // arrives after the first has emptied the cell), so it gets no
+                // line, as a refused MoveItem gets none.
+                match e {
+                    MoveError::BagInsideBag => handlers::send_bank_rejected(
+                        &mut *server,
+                        cid,
+                        "A bag cannot go inside a bag.".to_string(),
+                    ),
+                    MoveError::NoDrop => handlers::send_bank_rejected(
+                        &mut *server,
+                        cid,
+                        items::NO_DROP_REFUSAL.to_string(),
+                    ),
+                    _ => {}
+                }
+                // Nothing moved. Either way the client gets the hand and the
+                // vault as they are, so a wrong view corrects itself (the rule
+                // a refused MoveItem follows).
+                resend_hand(&mut *server, cid, conn);
+                note_vault(&mut resend, cid, intent.shared);
+                continue;
+            }
+        };
+        if moved.moved() {
+            conn.inventory_dirty = true;
+            if intent.shared {
+                conn.account_bank_items_dirty = true;
+            } else {
+                conn.bank_items_dirty = true;
+            }
+            let detail = kind.ledger_detail();
+            for (action, stacks) in [
+                (ItemAction::BankIn, &moved.banked),
+                (ItemAction::BankOut, &moved.taken),
+            ] {
+                for (path, count) in stacks {
+                    conn.ledger(ledger::item_event(
+                        action,
+                        path,
+                        *count,
+                        0,
+                        Some(detail.to_string()),
+                    ));
+                }
+            }
+        }
+        for (loc, slot) in &moved.touched {
+            handlers::send_slot_delta(
+                &mut *server,
+                cid,
+                loc.clone(),
+                *slot,
+                conn.inventory.peek_at(loc, *slot),
+            );
+        }
+        note_vault(&mut resend, cid, intent.shared);
+        tracing::info!(
+            char_id = intent.owner,
+            shared = intent.shared,
+            vault_slot = intent.vault_slot,
+            inner_slot = ?intent.inner_slot,
+            to_cursor = intent.to_cursor,
+            banked = moved.banked.len(),
+            taken = moved.taken.len(),
+            "bank move item"
+        );
+    }
+    for (cid, shared) in resend {
+        let Some(conn) = connections.get(&cid) else {
+            continue;
+        };
+        let vault = if shared {
+            &conn.account_bank_items
+        } else {
+            &conn.bank_items
+        };
+        handlers::send_bank_item_snapshot(&mut *server, cid, shared, vault.to_snapshot());
     }
 }

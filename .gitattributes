@@ -1,0 +1,6 @@
+# sqlx checksums each migration file by its bytes and refuses to boot on a
+# database whose applied migrations do not match. With core.autocrlf on, a
+# Windows worktree checks these out with CRLF, so a server built there would
+# refuse every database an LF build migrated ("migration 1 was previously
+# applied but has been modified"), the host's among them. LF everywhere.
+migrations/*.sql text eol=lf

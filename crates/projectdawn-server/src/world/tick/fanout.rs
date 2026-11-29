@@ -283,8 +283,8 @@ pub(super) fn seed_joiners(world: &mut WorldState, q: &mut Intents, now: Instant
         // PD_W0016 — seed both item vaults (personal + account-shared) so
         // the BankWindow's Items tab renders correctly on first open.
         if let Some(new_conn) = connections.get(new_id) {
-            let personal = new_conn.bank_items.to_snapshot_entries();
-            let shared = new_conn.account_bank_items.to_snapshot_entries();
+            let personal = new_conn.bank_items.to_snapshot();
+            let shared = new_conn.account_bank_items.to_snapshot();
             handlers::send_bank_item_snapshot(&mut *server, *new_id, false, personal);
             handlers::send_bank_item_snapshot(&mut *server, *new_id, true, shared);
         }

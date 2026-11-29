@@ -870,7 +870,7 @@ async fn the_bank_and_the_merchant_take_what_you_hold() {
     .await
     .expect("the hand empties");
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
-        matches!(m, ServerWorldMsg::BankItemSnapshot { shared: false, entries }
+        matches!(m, ServerWorldMsg::BankItemSnapshot { shared: false, entries, .. }
             if entries.iter().any(|(_, p, c)| p == BREAD && *c == 3))
     })
     .await
@@ -936,7 +936,7 @@ async fn the_bank_and_the_merchant_take_what_you_hold() {
     .expect("the merchant refuses the full pouch");
     a.send_bank_store_item("cursor", 0);
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
-        matches!(m, ServerWorldMsg::BankRejected { reason } if reason == "Bags can't go in the bank vault.")
+        matches!(m, ServerWorldMsg::BankRejected { reason } if reason == "Pick the bag up and place it in the vault by hand.")
     })
     .await
     .expect("the bank refuses the pouch");
@@ -1091,7 +1091,7 @@ async fn a_new_character_is_born_dressed_and_the_kit_cannot_leave() {
     // The character's own vault is fine.
     a.send_bank_store_item("base", 0);
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
-        matches!(m, ServerWorldMsg::BankItemSnapshot { shared: false, entries }
+        matches!(m, ServerWorldMsg::BankItemSnapshot { shared: false, entries, .. }
             if entries.iter().any(|(_, p, _)| p == STAFF))
     })
     .await

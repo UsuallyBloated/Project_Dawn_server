@@ -468,12 +468,18 @@ impl NetClient {
     /// PD_W0016 — Banker, slice 2. Full contents of one item vault (`shared`
     /// picks personal vs account-shared). Parallel arrays of (slot, item_path,
     /// count) for filled slots. The GDScript handler repaints the vault grid.
+    /// Since PD_W0032 four more parallel arrays carry what the bags banked in
+    /// the vault hold: (vault slot of the bag, inner slot, item_path, count).
     #[signal]
     fn bank_item_snapshot(
         shared: bool,
         slots: PackedInt32Array,
         item_paths: PackedStringArray,
         counts: PackedInt32Array,
+        bag_slots: PackedInt32Array,
+        bag_inner_slots: PackedInt32Array,
+        bag_item_paths: PackedStringArray,
+        bag_counts: PackedInt32Array,
     );
 
     /// Track 6 sub-task 5 — server forwarded a group invite. Client
@@ -1220,12 +1226,45 @@ impl NetClient {
     }
 
     /// PD_W0016 — Banker, slice 2. Quick-transfer (withdraw) the whole stack at
-    /// `vault_slot` back into inventory (`shared` selects which vault).
+    /// `vault_slot` back into inventory (`shared` selects which vault). Since
+    /// PD_W0032 `inner_slot` >= 0 names an inner slot of the bag banked in
+    /// `vault_slot`; pass -1 for the vault slot itself.
     #[func]
-    fn send_bank_withdraw_item(&mut self, shared: bool, vault_slot: i64) -> bool {
+    fn send_bank_withdraw_item(&mut self, shared: bool, vault_slot: i64, inner_slot: i64) -> bool {
+        // A slot that is not one (a missed lookup's -1) sends nothing: clamped
+        // to 0 it would act on the vault's first slot.
+        let Ok(vault_slot) = u32::try_from(vault_slot) else {
+            return false;
+        };
         let msg = ClientWorldMsg::BankWithdrawItem {
             shared,
-            vault_slot: vault_slot.max(0) as u32,
+            vault_slot,
+            inner_slot: u32::try_from(inner_slot).ok(),
+        };
+        self.send_app(CHANNEL_SYSTEM, &msg)
+    }
+
+    /// PD_W0032 — one click on a vault cell in the cursor grammar: `to_cursor`
+    /// lifts the cell into the hand, otherwise what the hand holds is placed
+    /// into it (move, capped merge or swap, the server decides which).
+    /// `inner_slot` as for `send_bank_withdraw_item`.
+    #[func]
+    fn send_bank_move_item(
+        &mut self,
+        shared: bool,
+        vault_slot: i64,
+        inner_slot: i64,
+        to_cursor: bool,
+    ) -> bool {
+        // As above: no slot, no message (slot 0 would be swapped instead).
+        let Ok(vault_slot) = u32::try_from(vault_slot) else {
+            return false;
+        };
+        let msg = ClientWorldMsg::BankMoveItem {
+            shared,
+            vault_slot,
+            inner_slot: u32::try_from(inner_slot).ok(),
+            to_cursor,
         };
         self.send_app(CHANNEL_SYSTEM, &msg)
     }
@@ -1936,6 +1975,7 @@ enum Incoming {
     BankItemSnapshot {
         shared: bool,
         entries: Vec<(u32, String, u32)>,
+        bag_entries: Vec<(u32, u32, String, u32)>,
     },
     GroupInvited {
         from_id: i64,
@@ -2732,7 +2772,11 @@ impl NetClient {
                         &[GString::from(reason.as_str()).to_variant()],
                     );
                 }
-                Incoming::BankItemSnapshot { shared, entries } => {
+                Incoming::BankItemSnapshot {
+                    shared,
+                    entries,
+                    bag_entries,
+                } => {
                     let mut slots = PackedInt32Array::new();
                     let mut item_paths = PackedStringArray::new();
                     let mut counts = PackedInt32Array::new();
@@ -2741,6 +2785,16 @@ impl NetClient {
                         item_paths.push(&GString::from(path.as_str()));
                         counts.push(count as i32);
                     }
+                    let mut bag_slots = PackedInt32Array::new();
+                    let mut bag_inner_slots = PackedInt32Array::new();
+                    let mut bag_item_paths = PackedStringArray::new();
+                    let mut bag_counts = PackedInt32Array::new();
+                    for (vault_slot, inner_slot, path, count) in bag_entries {
+                        bag_slots.push(vault_slot as i32);
+                        bag_inner_slots.push(inner_slot as i32);
+                        bag_item_paths.push(&GString::from(path.as_str()));
+                        bag_counts.push(count as i32);
+                    }
                     self.base_mut().emit_signal(
                         "bank_item_snapshot",
                         &[
@@ -2748,6 +2802,10 @@ impl NetClient {
                             slots.to_variant(),
                             item_paths.to_variant(),
                             counts.to_variant(),
+                            bag_slots.to_variant(),
+                            bag_inner_slots.to_variant(),
+                            bag_item_paths.to_variant(),
+                            bag_counts.to_variant(),
                         ],
                     );
                 }
@@ -3268,9 +3326,15 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
             copper: coins.copper,
         },
         ServerWorldMsg::BankRejected { reason } => Incoming::BankRejected { reason },
-        ServerWorldMsg::BankItemSnapshot { shared, entries } => {
-            Incoming::BankItemSnapshot { shared, entries }
-        }
+        ServerWorldMsg::BankItemSnapshot {
+            shared,
+            entries,
+            bag_entries,
+        } => Incoming::BankItemSnapshot {
+            shared,
+            entries,
+            bag_entries,
+        },
         ServerWorldMsg::GroupInvited { from_id, from_name } => Incoming::GroupInvited {
             from_id: from_id as i64,
             from_name,

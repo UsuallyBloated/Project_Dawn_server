@@ -179,6 +179,7 @@ fn route_outcome(
         bank_exchange_intents,
         bank_store_item_intents,
         bank_withdraw_item_intents,
+        bank_move_item_intents,
         ..
     } = q;
     match outcome {
@@ -527,11 +528,28 @@ fn route_outcome(
             owner,
             shared,
             vault_slot,
+            inner_slot,
         } => {
             bank_withdraw_item_intents.push(BankWithdrawItemI {
                 owner,
                 shared,
                 vault_slot,
+                inner_slot,
+            });
+        }
+        Outcome::BankMoveItemIntent {
+            owner,
+            shared,
+            vault_slot,
+            inner_slot,
+            to_cursor,
+        } => {
+            bank_move_item_intents.push(BankMoveItemI {
+                owner,
+                shared,
+                vault_slot,
+                inner_slot,
+                to_cursor,
             });
         }
         Outcome::GroupInviteIntent {

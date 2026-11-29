@@ -294,6 +294,107 @@ pub(super) fn apply_item_bank(world: &mut WorldState, q: &mut Intents, _now: Ins
         bank_move_item_intents,
         ..
     } = q;
+    item_bank_step(
+        server,
+        connections,
+        trade_manager,
+        bank_store_item_intents,
+        bank_withdraw_item_intents,
+        bank_move_item_intents,
+    );
+}
+
+/// One item-vault intent, for the bank soak and fuzz entry (world/fuzzing.rs),
+/// which cannot name the tick's own intent types.
+#[cfg(any(test, feature = "fuzzing"))]
+#[derive(Debug, Clone)]
+pub(in crate::world) enum BankOp {
+    Store {
+        shared: bool,
+        src_location: String,
+        src_slot: u32,
+    },
+    Withdraw {
+        shared: bool,
+        vault_slot: u32,
+        inner_slot: Option<u32>,
+    },
+    Move {
+        shared: bool,
+        vault_slot: u32,
+        inner_slot: Option<u32>,
+        to_cursor: bool,
+    },
+}
+
+/// Run the item-vault step once for `owner` with `ops` as the tick's queue: the
+/// real step, applied by kind as a tick applies it (every store, then every
+/// withdraw, then every click), with no trade open.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) fn run_item_bank_ops(
+    server: &mut RenetServer,
+    connections: &mut HashMap<ClientId, PerConnection>,
+    owner: u64,
+    ops: Vec<BankOp>,
+) {
+    let trade_manager = crate::world::trade::TradeManager::new();
+    let (mut store, mut withdraw, mut click) = (Vec::new(), Vec::new(), Vec::new());
+    for op in ops {
+        match op {
+            BankOp::Store {
+                shared,
+                src_location,
+                src_slot,
+            } => store.push(BankStoreItemI {
+                owner,
+                src_location,
+                src_slot,
+                shared,
+            }),
+            BankOp::Withdraw {
+                shared,
+                vault_slot,
+                inner_slot,
+            } => withdraw.push(BankWithdrawItemI {
+                owner,
+                shared,
+                vault_slot,
+                inner_slot,
+            }),
+            BankOp::Move {
+                shared,
+                vault_slot,
+                inner_slot,
+                to_cursor,
+            } => click.push(BankMoveItemI {
+                owner,
+                shared,
+                vault_slot,
+                inner_slot,
+                to_cursor,
+            }),
+        }
+    }
+    item_bank_step(
+        server,
+        connections,
+        &trade_manager,
+        &mut store,
+        &mut withdraw,
+        &mut click,
+    );
+}
+
+/// The item-vault step itself, on the pieces of the world it touches (so the
+/// bank soak can run it without a whole world).
+fn item_bank_step(
+    server: &mut RenetServer,
+    connections: &mut HashMap<ClientId, PerConnection>,
+    trade_manager: &crate::world::trade::TradeManager,
+    bank_store_item_intents: &mut Vec<BankStoreItemI>,
+    bank_withdraw_item_intents: &mut Vec<BankWithdrawItemI>,
+    bank_move_item_intents: &mut Vec<BankMoveItemI>,
+) {
     // 4i-bank2. The item vaults (PD_W0016, and the cursor grammar of PD_W0032).
     //
     // Three intents, each with a banker in reach:

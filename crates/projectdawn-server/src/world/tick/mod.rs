@@ -96,6 +96,10 @@ use swing::{
 };
 use trading::trade_locked;
 
+// The item-vault step on its own, for the bank soak (world/fuzzing.rs).
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) use banking::{run_item_bank_ops, BankOp};
+
 /// Wall-clock unix seconds (the logout stamp for NO RENT items; the ledger's
 /// rows are stamped by the same clock).
 fn unix_now_secs() -> i64 {

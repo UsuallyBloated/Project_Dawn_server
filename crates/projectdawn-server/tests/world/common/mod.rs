@@ -128,13 +128,18 @@ async fn start_with(
             fizzles,
             panic_probe,
             // Every test that brings no ground of its own runs on the flat world
-            // it was written for (the 400 m plate at the floor), not the zone's
-            // compiled hills, which have their own tests (`height.rs`, and
-            // `world/terrain_content.rs` in the crate). The NPC and safe-area
-            // tables still stand on the compiled ground, whose town is flat.
+            // it was written for, not the zone's compiled hills, which have
+            // their own tests (`height.rs`, and `world/terrain_content.rs` in
+            // the crate): a plate at the floor as wide as the zone's own (4 km),
+            // because the tests run the zone's own camp file and walk to camps
+            // where the zone has them, and a body is held to the plate it stands
+            // on (`Terrain::hold_to_plate`). It was 400 m until that rule, when
+            // the walk from x = -200 to the Bonepile's spawn at -216 crossed its
+            // edge. The NPC and safe-area tables still stand on the compiled
+            // ground, whose town is flat.
             terrain: Some(terrain.unwrap_or_else(|| {
                 Arc::new(projectdawn_server::world::terrain::Terrain::flat(
-                    20, 20.0, 0.0,
+                    200, 20.0, 0.0,
                 ))
             })),
             // And with nothing standing on it: the zone's trees and walls have

@@ -240,7 +240,6 @@ enum ClientMsg {
     Attack,                                         // uses current_target
     CastSpell { spell_id: u32, target_id: Option<EntityId> },
     UseSkill { skill_id: u32, target_id: Option<EntityId> },
-    CancelCast,
 
     // Inventory (intent only — server validates and replies)
     MoveItem { from: SlotRef, to: SlotRef },
@@ -248,7 +247,6 @@ enum ClientMsg {
     UnequipItem { slot: EquipSlot },
     DropItem { slot: SlotRef, count: u32 },
     UseConsumable { slot: SlotRef },
-    StackAll,
 
     // World interaction
     Interact { entity_id: EntityId },               // NPC, station, mining node, corpse
@@ -261,7 +259,6 @@ enum ClientMsg {
     // Quests
     AcceptQuest { quest_id: String, giver_id: EntityId },
     AbandonQuest { quest_id: String },
-    TurnInQuest { quest_id: String, npc_id: EntityId },
 
     // Crafting & gathering
     StartCombine { recipe_id: String, station_id: EntityId },

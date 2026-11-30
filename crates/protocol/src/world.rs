@@ -182,6 +182,18 @@ use serde::{Deserialize, Serialize};
 /// `bag_entries` and `BankWithdrawItem` a trailing `inner_slot` (a quick
 /// withdraw from inside a banked bag). Shape changes on both directions: both
 /// sides move together.
+/// Riding the same bump (user, 2026-11-29: "remove the dead wire messages"):
+/// three `ClientWorldMsg` variants that were declared in the first scaffold
+/// and never sent or handled are gone, `CancelCast` (a cancelled cast is the
+/// client's own business: the server charges nothing until the release),
+/// `StackAll` (a stack-all is a run of `MoveItem`s) and `TurnInQuest` (the
+/// turn-in is `CompleteQuest`). They sat mid-enum, so every variant after
+/// `UseSkill` moved up by one, two or three places: this is a removal, not an
+/// append, and a wire layer built before it speaks a different language from
+/// `UseConsumable` onward. Such a client cannot get into the world (its
+/// `EnterWorld` byte is read as another variant and dropped, and every
+/// intent that changes anything is ignored outside the world); the clean
+/// refusal is the auth service's minimum client version, see the note above.
 pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3332; // "PD_W0032"
 
 pub type EntityId = u64;
@@ -632,7 +644,6 @@ pub enum ClientWorldMsg {
         skill_name: String,
         target_id: Option<EntityId>,
     },
-    CancelCast,
 
     // Track 13.2 inventory ops live further down. The scaffolded
     // SlotRef-based MoveItem / EquipItem / UnequipItem / DropItem
@@ -642,7 +653,6 @@ pub enum ClientWorldMsg {
     UseConsumable {
         slot: SlotRef,
     },
-    StackAll,
 
     // World interaction
     Interact {
@@ -697,12 +707,6 @@ pub enum ClientWorldMsg {
     /// reused dormant scaffold variant.
     AbandonQuest {
         quest_id: String,
-    },
-    /// Dormant scaffold — never sent. The live turn-in is `CompleteQuest`
-    /// (PD_W0023, tail of this enum). Kept only for positional stability.
-    TurnInQuest {
-        quest_id: String,
-        npc_id: EntityId,
     },
 
     // Crafting & gathering

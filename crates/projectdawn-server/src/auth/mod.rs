@@ -5,6 +5,7 @@
 //! message except `Register`/`Login` carries its own `session_token`.
 
 use crate::{
+    config::semver::Version,
     db,
     error::{AuthError, AuthResult},
     world, Config,
@@ -130,6 +131,80 @@ impl LoginRateLimiter {
 impl Default for LoginRateLimiter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ── The journal line for an out-of-date client ──────────────────────────────
+// A login refused for its version is told so on the player's screen, but the
+// generic "auth error" line is debug-level, so the operator saw nothing when a
+// tester on an old zip said they could not log in. The refusal gets an INFO
+// line. The version check runs BEFORE the login limiter (an old build is not a
+// credential guess), so the line has a budget of its own: without one, anyone
+// who can reach the port could write a journal line per message.
+
+/// Refused-version lines written per `VERSION_REFUSAL_LOG_WINDOW`. Past it a
+/// refusal is only counted, and the next line written says how many were.
+const VERSION_REFUSAL_LOGS_PER_WINDOW: u32 = 10;
+/// The window for `VERSION_REFUSAL_LOGS_PER_WINDOW`.
+const VERSION_REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(60);
+
+/// The budget for refused-version lines, shared by every connection: one
+/// window for the whole service, not one per address, so cycling source
+/// addresses buys no extra lines.
+struct RefusalLogBudget {
+    window_start: Option<Instant>,
+    logged: u32,
+    unlogged: u32,
+}
+
+impl RefusalLogBudget {
+    const fn new() -> Self {
+        Self {
+            window_start: None,
+            logged: 0,
+            unlogged: 0,
+        }
+    }
+
+    /// Counts one refusal. `Some(n)` means write its line, where `n` is how
+    /// many refusals went unwritten since the last line; `None` means the
+    /// window's lines are used up and this one is only counted.
+    fn note(&mut self, now: Instant) -> Option<u32> {
+        let window_over = self
+            .window_start
+            .is_none_or(|start| now.duration_since(start) >= VERSION_REFUSAL_LOG_WINDOW);
+        if window_over {
+            self.window_start = Some(now);
+            self.logged = 0;
+        }
+        if self.logged >= VERSION_REFUSAL_LOGS_PER_WINDOW {
+            self.unlogged = self.unlogged.saturating_add(1);
+            return None;
+        }
+        self.logged += 1;
+        Some(std::mem::take(&mut self.unlogged))
+    }
+}
+
+static VERSION_REFUSAL_LOG: Mutex<RefusalLogBudget> = Mutex::new(RefusalLogBudget::new());
+
+/// Writes the journal line for a login refused as out of date, within the
+/// budget. It takes the PARSED version: the string the client sent may carry
+/// anything after a `-` or `+` (the parser ignores it), a line break included,
+/// and must never reach the log.
+fn log_version_refusal(ip: IpAddr, client: &Version, min_client: &Version) {
+    let unlogged_before = VERSION_REFUSAL_LOG
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(Instant::now());
+    if let Some(unlogged_before) = unlogged_before {
+        tracing::info!(
+            ip = %ip,
+            client = %client,
+            min_client = %min_client,
+            unlogged_before,
+            "Login refused: the client is out of date"
+        );
     }
 }
 
@@ -301,6 +376,7 @@ async fn dispatch(
                 AuthError::InvalidInput(format!("client_version is not semver: {client_version}"))
             })?;
             if !cv.at_least(&cfg.min_client_version) {
+                log_version_refusal(client_ip, &cv, &cfg.min_client_version);
                 return Err(AuthError::VersionMismatch {
                     client: client_version,
                     required: cfg.min_client_version.to_string(),
@@ -474,5 +550,30 @@ mod tests {
         );
         // And Login is still freely available (its budget was cleared each time).
         assert!(lim.try_acquire(ip, Login, t));
+    }
+
+    /// A flood of out-of-date logins writes a bounded number of journal lines:
+    /// the window's lines, then nothing until the window rolls over, and the
+    /// first line after it says how many went unwritten.
+    #[test]
+    fn refused_version_lines_are_bounded_and_the_unwritten_are_counted() {
+        let mut budget = RefusalLogBudget::new();
+        let t = Instant::now();
+        for _ in 0..VERSION_REFUSAL_LOGS_PER_WINDOW {
+            assert_eq!(budget.note(t), Some(0), "the window's lines are written");
+        }
+        for _ in 0..3 {
+            assert_eq!(budget.note(t), None, "past the budget nothing is written");
+        }
+        let almost = t + VERSION_REFUSAL_LOG_WINDOW - Duration::from_millis(1);
+        assert_eq!(budget.note(almost), None, "the window has not rolled over");
+
+        let next = t + VERSION_REFUSAL_LOG_WINDOW;
+        assert_eq!(
+            budget.note(next),
+            Some(4),
+            "the next window's first line reports the four that went unwritten"
+        );
+        assert_eq!(budget.note(next), Some(0), "and the count starts again");
     }
 }

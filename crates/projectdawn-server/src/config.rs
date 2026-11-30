@@ -4,6 +4,49 @@
 use anyhow::Result;
 use std::env;
 
+/// The oldest client build this server lets log in, compiled in. The host's
+/// `PROJECTDAWN_MIN_CLIENT_VERSION` can raise the minimum above it and never
+/// lower it ([`effective_min_client_version`]), so a wire change that needs a
+/// cut-over cannot be deployed without one: the host ran at 0.1.0 for a month
+/// after 0.2.0 was asked for, because the line in its `.env` was a step
+/// somebody had to remember.
+///
+/// Raise it, together with the client's `NetProtocol.CLIENT_VERSION` (the
+/// client's `tools/check_constant_lockstep.gd` holds the two equal), with any
+/// change to a wire enum that is not a pure append. The world protocol id
+/// refuses nobody: the client takes it from the connect token this server
+/// mints (the note on `protocol::world::WORLD_PROTOCOL_ID`).
+///
+/// 0.3.0: PD_W0032 took three variants out of the middle of `ClientWorldMsg`
+/// (2026-11-29), so an older wire layer and this server disagree about every
+/// client message from `UseConsumable` onward.
+///
+/// The version is the client's own word, so this turns an honest out-of-date
+/// build away at login with a line it can show; it is not a security control.
+/// A client that lies about its version meets what a stale wire layer meets:
+/// it cannot get into the world.
+pub const MIN_CLIENT_VERSION: &str = "0.3.0";
+
+/// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
+/// or the host's setting when that is higher. A host setting that is not a
+/// version is an error, as it always was; one below the compiled minimum is
+/// overruled (`main` says so at boot).
+pub fn effective_min_client_version(host_setting: Option<&str>) -> Result<semver::Version> {
+    let compiled = semver::Version::parse(MIN_CLIENT_VERSION).ok_or_else(|| {
+        anyhow::anyhow!("MIN_CLIENT_VERSION is not a version: {MIN_CLIENT_VERSION}")
+    })?;
+    let Some(raw) = host_setting else {
+        return Ok(compiled);
+    };
+    let asked = semver::Version::parse(raw)
+        .ok_or_else(|| anyhow::anyhow!("invalid PROJECTDAWN_MIN_CLIENT_VERSION: {raw}"))?;
+    Ok(if asked.at_least(&compiled) {
+        asked
+    } else {
+        compiled
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub auth_bind: String,
@@ -15,6 +58,8 @@ pub struct Config {
     /// IP for friends-only alpha, public DNS later).
     pub world_endpoint: String,
     pub database_url: String,
+    /// The oldest client version the auth service lets log in. For a running
+    /// server, never below the compiled [`MIN_CLIENT_VERSION`].
     pub min_client_version: semver::Version,
     /// 32-byte private key for renet `Secure` connection tokens. Shared by
     /// the auth (mints tokens) and world (validates) services.
@@ -111,9 +156,8 @@ impl Config {
             env::var("PROJECTDAWN_WORLD_ENDPOINT").unwrap_or_else(|_| "127.0.0.1:7777".into());
         let database_url = env::var("PROJECTDAWN_DATABASE_URL")
             .unwrap_or_else(|_| "sqlite://world.db?mode=rwc".into());
-        let min_str = env::var("PROJECTDAWN_MIN_CLIENT_VERSION").unwrap_or_else(|_| "0.1.0".into());
-        let min_client_version = semver::Version::parse(&min_str)
-            .ok_or_else(|| anyhow::anyhow!("invalid PROJECTDAWN_MIN_CLIENT_VERSION: {min_str}"))?;
+        let host_min = env::var("PROJECTDAWN_MIN_CLIENT_VERSION").ok();
+        let min_client_version = effective_min_client_version(host_min.as_deref())?;
         let netcode_private_key = load_netcode_key()?;
 
         Ok(Self {
@@ -183,5 +227,46 @@ mod tests {
         let shown = format!("{cfg:?}");
         assert!(shown.contains("<redacted>"), "{shown}");
         assert!(!shown.contains("171"), "the key's bytes leaked: {shown}");
+    }
+
+    fn v(s: &str) -> semver::Version {
+        semver::Version::parse(s).expect("a version")
+    }
+
+    /// The host's setting can raise the minimum client version and never
+    /// lower it: a host that says nothing, or names something older, runs at
+    /// the compiled minimum. The R720 named 0.1.0 for a month while the
+    /// records said old builds were refused.
+    #[test]
+    fn the_host_can_raise_the_minimum_client_version_and_never_lower_it() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert_eq!(effective_min_client_version(None).expect("unset"), compiled);
+        assert_eq!(
+            effective_min_client_version(Some("0.1.0")).expect("lower"),
+            compiled,
+            "a host setting below the compiled minimum must be overruled"
+        );
+        assert_eq!(
+            effective_min_client_version(Some(MIN_CLIENT_VERSION)).expect("equal"),
+            compiled
+        );
+        assert_eq!(
+            effective_min_client_version(Some("9.0.0")).expect("higher"),
+            v("9.0.0"),
+            "a host may still ask for more than the compiled minimum"
+        );
+        assert!(
+            effective_min_client_version(Some("soon")).is_err(),
+            "a setting that is not a version is still an error, not a silent default"
+        );
+    }
+
+    /// The build before the three wire messages were removed said 0.2.0; the
+    /// compiled minimum has to be above it, or the cut-over refuses nobody.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_with_the_old_wire_enum() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.3.0")), "{compiled}");
+        assert!(!v("0.2.0").at_least(&compiled), "0.2.0 would still log in");
     }
 }

@@ -37,7 +37,8 @@ const WANTED: &[(&str, i32, &[&str])] = &[
 ];
 /// Locked out of no class (see the client's `LOCKED_COMBOS`).
 const RACE: &str = "Human";
-const CLIENT_VERSION: &str = "0.1.0";
+/// What this tool says it is at login: the oldest version the server lets in.
+const CLIENT_VERSION: &str = projectdawn_server::config::MIN_CLIENT_VERSION;
 const PASSWORD_LEN: usize = 16;
 
 type Ws =

@@ -162,7 +162,7 @@ Launcher → `Login { username, password, client_version }`.
 Server:
 1. Look up account by username.
 2. Verify password against argon2 hash.
-3. Check `client_version` against `MIN_CLIENT_VERSION` (config). On mismatch → `Error { code: "version_mismatch", msg: "Please update your launcher.", min_version }`.
+3. Check `client_version` against the minimum in force: `config::MIN_CLIENT_VERSION`, compiled into the server, or the host's `PROJECTDAWN_MIN_CLIENT_VERSION` when that is higher (it can raise the minimum, never lower it). On mismatch → `Error { code: "version_mismatch", msg }`, the message telling the player their copy is out of date. This is the only thing that turns an old build away: the world protocol id does not (the client takes it from the connect token).
 4. Create row in `sessions` table: random 256-bit token, account_id, issued_at, expires_at = now + 30 minutes, last_seen = now.
 5. Reply `LoginOk { session_token, account_id, characters: [...], world_endpoint, is_gm }`.
 

@@ -52,6 +52,20 @@ async fn run() -> anyhow::Result<()> {
         obstacles = %world::obstacles::compiled().describe(),
         "starting projectdawn-server"
     );
+    // The host's minimum client version can only raise the compiled one
+    // (`config::effective_min_client_version`). Say so when it tried to lower
+    // it, so a stale line in the host's `.env` is seen and removed.
+    if let Ok(asked) = std::env::var("PROJECTDAWN_MIN_CLIENT_VERSION") {
+        let below = projectdawn_server::config::semver::Version::parse(&asked)
+            .is_some_and(|a| !a.at_least(&cfg.min_client_version));
+        if below {
+            tracing::warn!(
+                asked = %asked,
+                in_force = %cfg.min_client_version,
+                "PROJECTDAWN_MIN_CLIENT_VERSION is below the minimum this build compiles in; the compiled minimum stands (the line can come out of .env)"
+            );
+        }
+    }
     if dev_cmds {
         tracing::warn!(
             "PD_DEV_CMDS=1: dev commands (/give, dev spawn, HealSelf, GrantQuestXp) are ENABLED for ALL clients; do not run a public server with this set"

@@ -14,7 +14,20 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
 
+/// The auth service on its own minimum of 0.1.0: these tests are about the
+/// flows, and say 0.1.0 at every login.
 async fn start_server() -> (String, TempDir) {
+    start_server_with_min(projectdawn_server::config::semver::Version {
+        major: 0,
+        minor: 1,
+        patch: 0,
+    })
+    .await
+}
+
+async fn start_server_with_min(
+    min_client_version: projectdawn_server::config::semver::Version,
+) -> (String, TempDir) {
     let tmp = TempDir::new().expect("tempdir");
     let db_path = tmp.path().join("auth_test.db");
     let url = format!("sqlite://{}?mode=rwc", db_path.display());
@@ -24,11 +37,7 @@ async fn start_server() -> (String, TempDir) {
         world_bind: "127.0.0.1:0".into(),
         world_endpoint: "127.0.0.1:7777".into(),
         database_url: url.clone(),
-        min_client_version: projectdawn_server::config::semver::Version {
-            major: 0,
-            minor: 1,
-            patch: 0,
-        },
+        min_client_version,
         // Fixed bytes — auth tests never actually mint a token, so the
         // value doesn't matter; we just need *some* 32-byte array.
         netcode_private_key: projectdawn_server::config::NetcodeKey([0xA5; 32]),
@@ -175,6 +184,63 @@ async fn rejects_old_client_version() {
     .await;
     assert_eq!(resp["type"], "Error");
     assert_eq!(resp["code"], "version_mismatch");
+}
+
+/// A server that runs at the minimum it compiles in, as the host does when its
+/// `.env` says nothing (or names something older): the build that went out
+/// before the three wire messages were removed says 0.2.0 and is turned away
+/// at login with a line that tells the player what to do; a build at the
+/// compiled minimum logs in. Without this the old build logs in and then sits
+/// at a world it can never enter, with nothing on screen.
+#[tokio::test]
+async fn the_compiled_minimum_turns_the_previous_build_away_at_login() {
+    use projectdawn_server::config::{effective_min_client_version, MIN_CLIENT_VERSION};
+    // What `Config::load` computes for a host whose `.env` still names 0.1.0.
+    let min = effective_min_client_version(Some("0.1.0")).expect("the compiled minimum");
+    let (url, _tmp) = start_server_with_min(min).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("connect");
+
+    rpc(
+        &mut ws,
+        serde_json::json!({
+            "type": "Register",
+            "username": "carol",
+            "password": "hunter2!",
+        }),
+    )
+    .await;
+
+    let old = rpc(
+        &mut ws,
+        serde_json::json!({
+            "type": "Login",
+            "username": "carol",
+            "password": "hunter2!",
+            "client_version": "0.2.0",
+        }),
+    )
+    .await;
+    assert_eq!(old["type"], "Error", "the previous build logged in: {old}");
+    assert_eq!(old["code"], "version_mismatch", "{old}");
+    let line = old["msg"].as_str().expect("a message");
+    assert!(
+        line.contains("out of date") && line.contains("0.2.0") && line.contains(MIN_CLIENT_VERSION),
+        "the refusal must say what is wrong and what is needed: {line}"
+    );
+
+    let new = rpc(
+        &mut ws,
+        serde_json::json!({
+            "type": "Login",
+            "username": "carol",
+            "password": "hunter2!",
+            "client_version": MIN_CLIENT_VERSION,
+        }),
+    )
+    .await;
+    assert_eq!(new["type"], "LoginOk", "a current build was refused: {new}");
 }
 
 #[tokio::test]

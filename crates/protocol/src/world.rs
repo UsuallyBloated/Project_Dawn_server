@@ -111,7 +111,10 @@ use serde::{Deserialize, Serialize};
 /// NOT by itself refuse a stale client — an old client still connects and simply
 /// ignores the unknown `ProcTriggered` (decode returns `Raw`, no crash). To
 /// actually refuse an out-of-date client, raise the auth `min_client_version` at
-/// deploy time alongside the new client build.
+/// deploy time alongside the new client build. (Since 2026-11-29 that minimum
+/// is compiled into the server, `config::MIN_CLIENT_VERSION`, and the host's
+/// setting can only raise it: raise the constant with the client's
+/// `CLIENT_VERSION` whenever a change here is not a pure append.)
 ///
 /// PD_W0026: `ConnectOk` gains `is_gm`, so the client learns its GM status from
 /// the world handshake instead of caching it from the auth `LoginOk`.
@@ -195,7 +198,8 @@ use serde::{Deserialize, Serialize};
 /// coin, bank, vendor, trade and group intent is ignored outside the world
 /// (worked out per message on 2026-11-29; a dragged item would otherwise have
 /// read as `DestroyItem`). That is failing closed, not a refusal: the clean
-/// refusal is the auth service's minimum client version, see the note above.
+/// refusal is the auth service's minimum client version, 0.3.0 from this
+/// bump on (`config::MIN_CLIENT_VERSION` in the server crate).
 pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3332; // "PD_W0032"
 
 pub type EntityId = u64;

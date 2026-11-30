@@ -377,6 +377,8 @@ Mismatches → `Error { code: "version_mismatch", min_version, max_version }` an
 
 SQLite for the alpha (`world.db`). Postgres migration is mechanical when load demands. All migrations under `migrations/` managed by `sqlx`.
 
+**A migration that a host has applied is never edited, not even a comment.** sqlx checksums each file by its bytes, and a server refuses to boot on a database that applied different ones ("migration N was previously applied but has been modified"); every test migrates a fresh database, so nothing else notices. `tests/migrations.rs` pins the hash of every shipped migration (`every_shipped_migration_keeps_its_bytes`) and fails on an edited one, a deleted one, or a new one with no line. A change goes in a new migration, and the new migration's line is added with it.
+
 ### Accounts (global, all shards eventually share)
 
 ```sql

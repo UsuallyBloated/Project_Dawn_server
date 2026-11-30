@@ -4,6 +4,10 @@
 //! every camp, with a near-vertical face (0.5 m cells) and the floor beyond. Every test
 //! here fails on the server before this slice, which pinned a player to the ground on
 //! every tick and knew no fall.
+//!
+//! The last two hold the plate's edge (`Terrain::hold_to_plate`): the one place a body
+//! may not walk or fall from, since past the mesh there is no map. They fail on the
+//! server before the hold, which kept only a flier on the plate.
 
 use crate::common::*;
 use projectdawn_server::world::{fall, terrain::Terrain};
@@ -36,9 +40,14 @@ fn ledge(height: f32) -> Terrain {
 /// A level 1 Human Warrior standing on the plateau, with the max HP the server told
 /// it on entering (a joiner is sent its own pools once).
 async fn walker_on_the_plateau(h: &Harness, user: &str) -> (WorldClient, i64, f32) {
+    walker_at(h, user, START_X).await
+}
+
+/// The same walker entering at (x, Z).
+async fn walker_at(h: &Harness, user: &str, x: f32) -> (WorldClient, i64, f32) {
     let (session, char_id, _stale) =
         provision_client(&h.auth_url, user, &format!("{user}a"), "Human", "Warrior").await;
-    seed_position(&h.db_url, char_id, START_X, Z).await;
+    seed_position(&h.db_url, char_id, x, Z).await;
     let token = request_world_token(&h.auth_url, &session, char_id).await;
     let mut c = WorldClient::start(token, &session, char_id).await;
     let health = c
@@ -307,4 +316,136 @@ async fn a_flung_gm_lands_for_the_formulas_damage() {
             "a plain account's fling writes no row"
         );
     }
+}
+
+/// The plate's edge, on a ground of its own: 8 x 8 cells of 1 m centred on the same spot
+/// (x from -144 to -136), an upper shelf west of x = -140 and a lower one east of
+/// x = -139, both well over the floor that lies past the mesh on every side. The zone's
+/// own plate ends the same way: mountains at its edge, the floor past them.
+const SHELF_EAST: f32 = -136.0;
+const SHELF_UPPER: f32 = 36.0;
+const SHELF_LOWER: f32 = 6.0;
+
+fn shelf() -> Terrain {
+    let mut heights = vec![SHELF_LOWER; 9 * 9];
+    for iz in 0..9 {
+        for ix in 0..=4 {
+            heights[iz * 9 + ix] = SHELF_UPPER;
+        }
+    }
+    Terrain::from_heights(8, 1.0, [EDGE_X, 0.0, Z], 0.0, heights).expect("a valid shelf")
+}
+
+/// Send Moves along `dir`, one a tick, reading the server's Position fan as they go (a
+/// walk of seconds left unread fills the unreliable channel).
+async fn walk_reading(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: u32) {
+    for _ in 0..ticks {
+        c.send_move(*seq, dir);
+        *seq += 1;
+        tick_one(&mut c.client, &mut c.transport);
+        c.drain_positions();
+        tokio::time::sleep(TICK_DT).await;
+    }
+}
+
+fn hit_the_ground(msgs: &[ServerWorldMsg]) -> Vec<String> {
+    system_lines(msgs)
+        .into_iter()
+        .filter(|l| l.starts_with("You hit the ground"))
+        .collect()
+}
+
+/// A walk to the plate's edge ends at the edge: the walker stands there on the mesh,
+/// unhurt, and a step at an angle runs along it. On the previous server only a flier was
+/// held to the plate; on foot a step past the mesh was an ordinary step downhill, so the
+/// walker dropped the 6 m to the floor outside the map and paid for the landing (on the
+/// zone's own ground the drop is the edge mountains' whole height: a GM's corpse lay out
+/// there on 2026-11-30, where nobody could reach it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_walk_to_the_plates_edge_ends_at_the_edge() {
+    let h = start_with_terrain(shelf()).await;
+    let (mut a, a_char_id, max_hp) = walker_at(&h, "edgewalker", SHELF_EAST - 1.5).await;
+    let mut seq: u32 = 1;
+    let before = own_position_now(&mut a, a_char_id).await;
+    assert!(
+        (before.y - SHELF_LOWER).abs() < 0.05,
+        "entering, the walker stands on the lower shelf: {before:?}"
+    );
+
+    // Two seconds east: 10 m of walking with 1.5 m of plate to walk on.
+    walk_reading(&mut a, &mut seq, EAST, 40).await;
+    let msgs = system_messages(&mut a, Duration::from_millis(1500)).await;
+    let at_the_edge = own_position_now(&mut a, a_char_id).await;
+    assert!(
+        (at_the_edge.x - SHELF_EAST).abs() < 0.01 && (at_the_edge.y - SHELF_LOWER).abs() < 0.05,
+        "held at the plate's edge, on the mesh: {at_the_edge:?}"
+    );
+    assert_eq!(
+        hit_the_ground(&msgs),
+        Vec::<String>::new(),
+        "nobody fell: {msgs:?}"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, ServerWorldMsg::HealthUpdate { id, hp, .. }
+            if *id == a_char_id as u64 && *hp < max_hp - 0.01)),
+        "and nobody was hurt: {msgs:?}"
+    );
+
+    // At an angle the part of the step along the edge is still taken.
+    let north_east = Vec3 {
+        x: 0.707,
+        y: 0.0,
+        z: 0.707,
+    };
+    walk_reading(&mut a, &mut seq, north_east, 8).await;
+    let along = own_position_now(&mut a, a_char_id).await;
+    assert!(
+        (along.x - SHELF_EAST).abs() < 0.01 && along.z > Z + 1.0,
+        "the walker slid north along the edge: {along:?}"
+    );
+    assert!(
+        (along.y - SHELF_LOWER).abs() < 0.05,
+        "still on the mesh: {along:?}"
+    );
+}
+
+/// A body falling toward the plate's edge comes down at the edge, on the map. The walker
+/// steps off the upper shelf heading east and keeps the heading all the way down: the
+/// 30 m fall takes 35 ticks and the edge is 16 ticks of travel away. It lands on the
+/// lower shelf at the edge for a 30 m landing. On the previous server it crossed the
+/// edge in the air and came down on the floor past the mesh, 36 m below where it began.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fall_toward_the_plates_edge_lands_on_the_plate() {
+    let h = start_with_terrain(shelf()).await;
+    let (mut a, a_char_id, max_hp) = walker_at(&h, "edgefaller", START_X).await;
+    let mut seq: u32 = 1;
+    let before = own_position_now(&mut a, a_char_id).await;
+    assert!(
+        (before.y - SHELF_UPPER).abs() < 0.05,
+        "entering, the walker stands on the upper shelf: {before:?}"
+    );
+
+    // Six ticks to the lip, thirty-five of falling, and some to spare.
+    walk_reading(&mut a, &mut seq, EAST, 60).await;
+    let msgs = system_messages(&mut a, Duration::from_millis(1500)).await;
+    let landed = own_position_now(&mut a, a_char_id).await;
+    assert!(
+        (landed.x - SHELF_EAST).abs() < 0.01 && (landed.y - SHELF_LOWER).abs() < 0.05,
+        "landed at the plate's edge, on the lower shelf: {landed:?}"
+    );
+    let expected = fall::damage(SHELF_UPPER - SHELF_LOWER, max_hp);
+    assert!(
+        expected > 0.0 && expected < max_hp,
+        "a 30 m landing hurts and is survived: {expected} of {max_hp}"
+    );
+    assert_eq!(
+        hit_the_ground(&msgs),
+        vec![format!(
+            "You hit the ground hard for {} damage.",
+            expected as i64
+        )],
+        "one landing, from the upper shelf to the lower: {msgs:?}"
+    );
 }

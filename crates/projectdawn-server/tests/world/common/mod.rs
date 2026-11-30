@@ -755,6 +755,41 @@ impl WorldClient {
         );
     }
 
+    pub fn send_group_leave(&mut self) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::GroupLeave,
+        );
+    }
+
+    pub fn send_group_kick(&mut self, name: &str) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::GroupKick {
+                name: name.to_string(),
+            },
+        );
+    }
+
+    /// Leader's loot mode: 0 Round Robin, 1 Free-for-all.
+    pub fn send_set_loot_mode(&mut self, mode: u8) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::SetGroupLootMode { mode },
+        );
+    }
+
+    pub fn send_autosplit(&mut self, on: bool) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::SetAutosplit { on },
+        );
+    }
+
     pub fn send_heartbeat(&mut self) {
         send_msg(&mut self.client, CHANNEL_SYSTEM, &ClientWorldMsg::Heartbeat);
     }
@@ -1102,6 +1137,35 @@ impl WorldClient {
         let msg = ClientWorldMsg::BankWithdrawItem {
             shared: false,
             vault_slot,
+            inner_slot: None,
+        };
+        send_msg(&mut self.client, CHANNEL_SYSTEM, &msg);
+    }
+
+    /// The quick withdraw from inside a banked bag (personal vault).
+    pub fn send_bank_withdraw_inner(&mut self, vault_slot: u32, inner_slot: u32) {
+        let msg = ClientWorldMsg::BankWithdrawItem {
+            shared: false,
+            vault_slot,
+            inner_slot: Some(inner_slot),
+        };
+        send_msg(&mut self.client, CHANNEL_SYSTEM, &msg);
+    }
+
+    /// One click on a vault cell (PD_W0032): `to_cursor` lifts it into the
+    /// hand, otherwise the hand is placed into it.
+    pub fn send_bank_move_item(
+        &mut self,
+        shared: bool,
+        vault_slot: u32,
+        inner_slot: Option<u32>,
+        to_cursor: bool,
+    ) {
+        let msg = ClientWorldMsg::BankMoveItem {
+            shared,
+            vault_slot,
+            inner_slot,
+            to_cursor,
         };
         send_msg(&mut self.client, CHANNEL_SYSTEM, &msg);
     }

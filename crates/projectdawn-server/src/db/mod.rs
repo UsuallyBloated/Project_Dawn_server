@@ -1895,11 +1895,14 @@ pub async fn apply_corpse_loot(
     Ok(())
 }
 
-/// Banker slice 2 — one stack in an item vault. No `location` column: the
-/// table it came from (bank_items vs account_bank_items) is the store, and
-/// the slot is a flat index into that store.
+/// Banker slice 2 — one stack in an item vault. The table it came from
+/// (bank_items vs account_bank_items) is the store. `bag_slot` is -1 for one
+/// of the vault's own slots (`slot` is then the vault slot), or the vault
+/// slot of a banked bag (`slot` is then the inner slot of that bag): migration
+/// 0020, the vault's analogue of `character_items.location`.
 #[derive(Debug, Clone, FromRow)]
 pub struct BankItemRow {
+    pub bag_slot: i32,
     pub slot: i32,
     pub item_path: String,
     pub count: i32,
@@ -1909,7 +1912,8 @@ pub struct BankItemRow {
 /// character that has never banked an item.
 pub async fn load_bank_items(pool: &SqlitePool, char_id: i64) -> DbResult<Vec<BankItemRow>> {
     let rows: Vec<BankItemRow> = sqlx::query_as(
-        "SELECT slot, item_path, count FROM bank_items WHERE char_id = ?1 ORDER BY slot",
+        "SELECT bag_slot, slot, item_path, count FROM bank_items
+         WHERE char_id = ?1 ORDER BY bag_slot, slot",
     )
     .bind(char_id)
     .fetch_all(pool)
@@ -1931,9 +1935,11 @@ pub async fn save_bank_items(
         .await?;
     for row in rows {
         sqlx::query(
-            "INSERT INTO bank_items (char_id, slot, item_path, count) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO bank_items (char_id, bag_slot, slot, item_path, count)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(char_id)
+        .bind(row.bag_slot)
         .bind(row.slot)
         .bind(&row.item_path)
         .bind(row.count)
@@ -1951,7 +1957,8 @@ pub async fn load_account_bank_items(
     account_id: i64,
 ) -> DbResult<Vec<BankItemRow>> {
     let rows: Vec<BankItemRow> = sqlx::query_as(
-        "SELECT slot, item_path, count FROM account_bank_items WHERE account_id = ?1 ORDER BY slot",
+        "SELECT bag_slot, slot, item_path, count FROM account_bank_items
+         WHERE account_id = ?1 ORDER BY bag_slot, slot",
     )
     .bind(account_id)
     .fetch_all(pool)
@@ -1973,10 +1980,11 @@ pub async fn save_account_bank_items(
         .await?;
     for row in rows {
         sqlx::query(
-            "INSERT INTO account_bank_items (account_id, slot, item_path, count)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO account_bank_items (account_id, bag_slot, slot, item_path, count)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(account_id)
+        .bind(row.bag_slot)
         .bind(row.slot)
         .bind(&row.item_path)
         .bind(row.count)
@@ -2081,9 +2089,11 @@ pub async fn save_stores_atomic(
             .await?;
         for row in rows {
             sqlx::query(
-                "INSERT INTO bank_items (char_id, slot, item_path, count) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO bank_items (char_id, bag_slot, slot, item_path, count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .bind(char_id)
+            .bind(row.bag_slot)
             .bind(row.slot)
             .bind(&row.item_path)
             .bind(row.count)
@@ -2099,10 +2109,11 @@ pub async fn save_stores_atomic(
             .await?;
         for row in rows {
             sqlx::query(
-                "INSERT INTO account_bank_items (account_id, slot, item_path, count)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO account_bank_items (account_id, bag_slot, slot, item_path, count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .bind(account_id)
+            .bind(row.bag_slot)
             .bind(row.slot)
             .bind(&row.item_path)
             .bind(row.count)

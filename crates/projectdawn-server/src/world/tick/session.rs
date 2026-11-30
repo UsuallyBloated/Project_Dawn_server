@@ -556,11 +556,11 @@ pub(super) async fn handle_transport_events(
                             conn.aoi_cell = aoi::cell_for(conn.pos.x, conn.pos.z);
                             conn.inventory = inventory::PlayerInventory::from_rows(&inv_rows);
                             conn.bank_items = inventory::ItemVault::from_rows(
-                                inventory::BANK_VAULT_SLOTS,
+                                inventory::VaultKind::Personal,
                                 &bank_item_rows,
                             );
                             conn.account_bank_items = inventory::ItemVault::from_rows(
-                                inventory::ACCOUNT_VAULT_SLOTS,
+                                inventory::VaultKind::Shared,
                                 &account_bank_item_rows,
                             );
                             let _ = inventory::recompute_equipped_stats(conn);

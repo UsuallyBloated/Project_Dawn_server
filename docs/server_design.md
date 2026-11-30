@@ -162,7 +162,7 @@ Launcher → `Login { username, password, client_version }`.
 Server:
 1. Look up account by username.
 2. Verify password against argon2 hash.
-3. Check `client_version` against `MIN_CLIENT_VERSION` (config). On mismatch → `Error { code: "version_mismatch", msg: "Please update your launcher.", min_version }`.
+3. Check `client_version` against the minimum in force: `config::MIN_CLIENT_VERSION`, compiled into the server, or the host's `PROJECTDAWN_MIN_CLIENT_VERSION` when that is higher (it can raise the minimum, never lower it). On mismatch → `Error { code: "version_mismatch", msg }`, the message telling the player their copy is out of date. This is the only thing that turns an old build away: the world protocol id does not (the client takes it from the connect token).
 4. Create row in `sessions` table: random 256-bit token, account_id, issued_at, expires_at = now + 30 minutes, last_seen = now.
 5. Reply `LoginOk { session_token, account_id, characters: [...], world_endpoint, is_gm }`.
 
@@ -240,7 +240,6 @@ enum ClientMsg {
     Attack,                                         // uses current_target
     CastSpell { spell_id: u32, target_id: Option<EntityId> },
     UseSkill { skill_id: u32, target_id: Option<EntityId> },
-    CancelCast,
 
     // Inventory (intent only — server validates and replies)
     MoveItem { from: SlotRef, to: SlotRef },
@@ -248,7 +247,6 @@ enum ClientMsg {
     UnequipItem { slot: EquipSlot },
     DropItem { slot: SlotRef, count: u32 },
     UseConsumable { slot: SlotRef },
-    StackAll,
 
     // World interaction
     Interact { entity_id: EntityId },               // NPC, station, mining node, corpse
@@ -261,7 +259,6 @@ enum ClientMsg {
     // Quests
     AcceptQuest { quest_id: String, giver_id: EntityId },
     AbandonQuest { quest_id: String },
-    TurnInQuest { quest_id: String, npc_id: EntityId },
 
     // Crafting & gathering
     StartCombine { recipe_id: String, station_id: EntityId },
@@ -562,6 +559,37 @@ task) folds rows older than 30 days into one `carry` row per character and
 item, prunes them, runs the check and logs `ledger swept` and `ledger check`
 (each mismatch at warn). `admin_report` shows the check and the newest rows. The
 design and the user's calls: `docs/design/item_log_research.md` (client repo).
+
+### The item vaults (`bank_items`, `account_bank_items`; migrations 0006 and 0020)
+
+```sql
+CREATE TABLE bank_items (
+    char_id   INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    bag_slot  INTEGER NOT NULL DEFAULT -1, -- -1: one of the vault's own slots.
+                                           -- k >= 0: an inner slot of the bag in vault slot k
+    slot      INTEGER NOT NULL,            -- the vault slot, or the bag's inner slot
+    item_path TEXT    NOT NULL,
+    count     INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (char_id, bag_slot, slot)
+);
+-- account_bank_items is the same, keyed by account_id: the 2-slot vault an
+-- account's characters share.
+```
+
+A vault follows the cursor grammar since PD_W0032 (2026-11-28): a click on a
+vault cell lifts it into the hand or places the hand into it, by the move,
+capped merge and swap law of every pair of inventory slots
+(`ItemVault::cursor_move`), and a bag rests in a vault slot with what it holds.
+A bag's contents are rows of the SAME table as the bag, under its vault slot, so
+the one transaction that writes a vault (`db::save_stores_atomic`) writes both
+and the ledger's conservation query counts them with no change. In memory they
+are `ItemVault::bags`, keyed by vault slot exactly as a carried bag's contents
+are keyed by its base slot and the held bag's by `CURSOR_BAG_KEY`: they move with
+their bag in the same step and never exist without it. Nothing in a vault is
+weighed or stripped at death. The shared vault takes no NO DROP item, loose or
+inside a bag, and the vault type enforces that itself (`VaultKind`). Migration
+0020 rebuilds both tables around `bag_slot` (SQLite cannot alter a primary key)
+and is forward-only: an older binary refuses to boot on a migrated database.
 
 ### Server config
 

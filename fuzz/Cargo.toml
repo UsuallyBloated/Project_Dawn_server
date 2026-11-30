@@ -30,5 +30,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "bank_sitting"
+path = "fuzz_targets/bank_sitting.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]

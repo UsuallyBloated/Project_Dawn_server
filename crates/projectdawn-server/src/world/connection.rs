@@ -884,10 +884,10 @@ impl PerConnection {
             inventory_dirty: false,
             coins_dirty: false,
             bank_dirty: false,
-            bank_items: super::inventory::ItemVault::new(super::inventory::BANK_VAULT_SLOTS),
+            bank_items: super::inventory::ItemVault::new(super::inventory::VaultKind::Personal),
             bank_items_dirty: false,
             account_bank_items: super::inventory::ItemVault::new(
-                super::inventory::ACCOUNT_VAULT_SLOTS,
+                super::inventory::VaultKind::Shared,
             ),
             account_bank_items_dirty: false,
             autosplit: true,

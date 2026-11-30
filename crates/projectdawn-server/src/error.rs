@@ -14,7 +14,9 @@ pub enum AuthError {
     /// existing `InvalidInput` wire code to avoid a protocol change.
     #[error("{0}")]
     RateLimited(String),
-    #[error("client version {client} below required {required}")]
+    /// Shown as is by the launcher, old builds included (they print the
+    /// server's line after the error code), so it says what to do.
+    #[error("this copy of the game is out of date (version {client}; the server needs {required} or newer). Please get the newest build.")]
     VersionMismatch { client: String, required: String },
     #[error("session token expired or unknown")]
     SessionExpired,

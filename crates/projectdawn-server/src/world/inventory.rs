@@ -82,8 +82,12 @@ pub enum MoveError {
     InventoryFull,
     #[error("bag does not exist at base index")]
     NoBagAtSlot,
+    #[error("no bag rests in that vault slot")]
+    NoBankedBag,
     #[error("destination bag does not exist")]
     NoDestinationBag,
+    #[error("a NO DROP item cannot go there")]
+    NoDrop,
     #[error("source bag does not exist")]
     NoSourceBag,
     #[error("item not equippable in this slot")]
@@ -102,6 +106,8 @@ pub enum MoveError {
     TooFewToSplit,
     #[error("unsupported location")]
     UnsupportedLocation,
+    #[error("vault slot out of range")]
+    VaultSlotOutOfRange,
     #[error("zero count")]
     ZeroCount,
 }
@@ -320,32 +326,177 @@ fn merge_capped(
     (merged, back)
 }
 
-/// Banker slice 2 — a flat, fixed-size item store with no bags/equip. Used
-/// for both the 10-slot per-character bank and the 2-slot account-shared
-/// bank (they differ only in size and persistence key). Reuses
-/// `InventoryEntry` and mirrors `PlayerInventory`'s row/snapshot helpers.
-#[derive(Debug, Clone)]
-pub struct ItemVault {
-    pub slots: Vec<Option<InventoryEntry>>,
+/// Which item vault a store is. The account-shared vault is how items pass
+/// between an account's characters, so it takes no NO DROP item, loose or
+/// inside a bag; the vault enforces that itself on every way in (`deposit`,
+/// `cursor_move`), so no caller can forget it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultKind {
+    Personal,
+    Shared,
 }
 
-impl ItemVault {
-    pub fn new(n: usize) -> Self {
-        Self {
-            slots: vec![None; n],
+impl VaultKind {
+    pub const fn from_shared(shared: bool) -> Self {
+        if shared {
+            VaultKind::Shared
+        } else {
+            VaultKind::Personal
         }
     }
 
-    /// NO RENT: empty every slot holding a NO RENT item. Returns the stacks
-    /// that went, (item path, count), for the ledger.
+    pub const fn slots(self) -> usize {
+        match self {
+            VaultKind::Personal => BANK_VAULT_SLOTS,
+            VaultKind::Shared => ACCOUNT_VAULT_SLOTS,
+        }
+    }
+
+    /// The `detail` of this vault's ledger rows.
+    pub const fn ledger_detail(self) -> &'static str {
+        match self {
+            VaultKind::Personal => "vault",
+            VaultKind::Shared => "account vault",
+        }
+    }
+}
+
+/// One cell of an item vault: one of the vault's own slots, or an inner slot
+/// of the bag resting in one (`Inner(vault slot, inner slot)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultCell {
+    Slot(usize),
+    Inner(usize, usize),
+}
+
+impl VaultCell {
+    /// From the wire's `(vault_slot, inner_slot)` pair.
+    pub fn from_wire(vault_slot: u32, inner_slot: Option<u32>) -> Self {
+        match inner_slot {
+            Some(i) => VaultCell::Inner(vault_slot as usize, i as usize),
+            None => VaultCell::Slot(vault_slot as usize),
+        }
+    }
+}
+
+/// A vault's contents in wire shape: `entries` is `(slot, item_path, count)`
+/// for the vault's own filled slots, `bag_entries` is `(vault slot, inner
+/// slot, item_path, count)` for what the bags resting in it hold.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VaultSnapshot {
+    pub entries: Vec<(u32, String, u32)>,
+    pub bag_entries: Vec<(u32, u32, String, u32)>,
+}
+
+/// What one `ItemVault::cursor_move` did, for the caller's deltas and ledger
+/// rows. A move that changed nothing (a merge with no room) has both lists
+/// empty.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VaultMove {
+    /// Stacks that went INTO the vault: a bag first, then what it holds.
+    pub banked: Vec<(String, u32)>,
+    /// Stacks that came OUT of the vault into the hand, same order.
+    pub taken: Vec<(String, u32)>,
+    /// Inventory coordinates to re-send, the host first: `("cursor", 0)`,
+    /// then the held bag's inner slots (`bag_255`), before and after.
+    pub touched: Vec<(String, u32)>,
+}
+
+impl VaultMove {
+    pub fn moved(&self) -> bool {
+        !self.banked.is_empty() || !self.taken.is_empty()
+    }
+}
+
+/// A stack and, when it is a bag, the stacks inside it: what crosses when the
+/// stack does.
+fn stack_with_contents(
+    entry: &InventoryEntry,
+    contents: Option<&Vec<Option<InventoryEntry>>>,
+) -> Vec<(String, u32)> {
+    let mut out = vec![(entry.item_path.clone(), entry.count)];
+    for inner in contents.into_iter().flatten().flatten() {
+        out.push((inner.item_path.clone(), inner.count));
+    }
+    out
+}
+
+/// Banker slice 2 — a fixed-size item store with no equipment: the 10-slot
+/// per-character bank and the 2-slot account-shared bank (they differ in
+/// size, persistence key and the NO DROP rule, `VaultKind`).
+///
+/// Since PD_W0032 a vault follows the cursor grammar and holds bags WITH
+/// their contents (user, 2026-11-09: a banked bag's slots are the vault's
+/// extra room, EQ's model). A bag's contents live in `bags`, keyed by the
+/// vault slot the bag rests in, exactly as `PlayerInventory::bags` keys a
+/// carried bag's by its base slot and the held bag's by `CURSOR_BAG_KEY`:
+/// they follow their bag on every move and never exist without it. Nothing
+/// in a vault is weighed (`encumbrance.rs` reads the inventory alone) and
+/// nothing in it is stripped at death.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemVault {
+    pub kind: VaultKind,
+    pub slots: Vec<Option<InventoryEntry>>,
+    /// Contents of each bag resting in a vault slot, keyed by that slot. A
+    /// key exists exactly when its slot holds a bag (`sync_bag`), and its
+    /// Vec is as long as the bag has slots.
+    pub bags: HashMap<u8, Vec<Option<InventoryEntry>>>,
+}
+
+impl ItemVault {
+    pub fn new(kind: VaultKind) -> Self {
+        Self {
+            kind,
+            slots: vec![None; kind.slots()],
+            bags: HashMap::new(),
+        }
+    }
+
+    /// Would this vault refuse `item_path` on the NO DROP rule?
+    pub fn refuses(&self, item_path: &str) -> bool {
+        self.kind == VaultKind::Shared && items::is_no_drop(item_path)
+    }
+
+    /// Keep `bags[slot]` in step with what `slots[slot]` holds: an empty
+    /// contents Vec for a bag that has none yet, no entry for anything else.
+    /// The vault's `ensure_bag_init`. Contents travel with their bag, so this
+    /// only ever drops an entry whose bag has already taken its Vec along.
+    fn sync_bag(&mut self, slot: usize) {
+        let key = slot as u8;
+        let slots_in_bag = self
+            .slots
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .and_then(|e| items::bag_num_slots(&e.item_path));
+        match slots_in_bag {
+            Some(n) => {
+                self.bags
+                    .entry(key)
+                    .or_insert_with(|| vec![None; n as usize]);
+            }
+            None => {
+                self.bags.remove(&key);
+            }
+        }
+    }
+
+    /// The vault slots holding a bag, in slot order (HashMap order is
+    /// random, and placement and rows must be deterministic).
+    fn bag_keys(&self) -> Vec<u8> {
+        let mut keys: Vec<u8> = self.bags.keys().copied().collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// NO RENT: empty every cell holding a NO RENT item, inside banked bags
+    /// too. Returns the stacks that went, (item path, count), for the ledger.
     pub fn purge_no_rent(&mut self) -> Vec<(String, u32)> {
+        let doomed = |e: &InventoryEntry| items::is_no_rent(&e.item_path);
         let mut gone = Vec::new();
-        for slot in self.slots.iter_mut() {
-            if slot
-                .as_ref()
-                .is_some_and(|e| super::items::is_no_rent(&e.item_path))
-            {
-                if let Some(e) = slot.take() {
+        let inner_cells = self.bags.values_mut().flat_map(|arr| arr.iter_mut());
+        for cell in self.slots.iter_mut().chain(inner_cells) {
+            if cell.as_ref().is_some_and(doomed) {
+                if let Some(e) = cell.take() {
                     gone.push((e.item_path, e.count));
                 }
             }
@@ -353,78 +504,171 @@ impl ItemVault {
         gone
     }
 
-    /// Hydrate from DB rows; out-of-range / empty rows are dropped (same
-    /// tolerance as `PlayerInventory::from_rows`).
-    pub fn from_rows(n: usize, rows: &[BankItemRow]) -> Self {
-        let mut v = Self::new(n);
-        for row in rows {
-            if row.count <= 0 || row.item_path.is_empty() {
-                continue;
-            }
+    /// Hydrate from DB rows, the vault's own slots first so each bag's
+    /// contents Vec exists (sized from the registry) before its inner rows
+    /// land. A row out of range, empty, pointing at a slot that holds no bag,
+    /// or putting a bag inside a bag is dropped (same tolerance as
+    /// `PlayerInventory::from_rows`).
+    pub fn from_rows(kind: VaultKind, rows: &[BankItemRow]) -> Self {
+        let mut v = Self::new(kind);
+        let usable = |row: &&BankItemRow| row.count > 0 && !row.item_path.is_empty();
+        // A dropped row is an item that is gone at the next save, so each one
+        // is said where an operator will read it. None is written by this
+        // server; one appears when the registry changes under a stored vault
+        // (a bag renamed, or given fewer slots).
+        let dropped = |row: &BankItemRow, why: &str| {
+            tracing::warn!(
+                vault = kind.ledger_detail(),
+                bag_slot = row.bag_slot,
+                slot = row.slot,
+                item_path = %row.item_path,
+                count = row.count,
+                why,
+                "vault row dropped at load"
+            );
+        };
+        for row in rows.iter().filter(usable).filter(|r| r.bag_slot < 0) {
             let s = row.slot as usize;
-            if s < n {
+            if row.slot >= 0 && s < v.slots.len() {
                 v.slots[s] = Some(InventoryEntry {
                     item_path: row.item_path.clone(),
                     count: row.count as u32,
                 });
+                v.sync_bag(s);
+            } else {
+                dropped(row, "past the vault's slots");
+            }
+        }
+        for row in rows.iter().filter(usable).filter(|r| r.bag_slot >= 0) {
+            if is_bag_item(&row.item_path) {
+                dropped(row, "a bag inside a bag");
+                continue;
+            }
+            let Some(arr) = u8::try_from(row.bag_slot)
+                .ok()
+                .and_then(|k| v.bags.get_mut(&k))
+            else {
+                dropped(row, "no bag rests in that vault slot");
+                continue;
+            };
+            let s = row.slot as usize;
+            if row.slot >= 0 && s < arr.len() {
+                arr[s] = Some(InventoryEntry {
+                    item_path: row.item_path.clone(),
+                    count: row.count as u32,
+                });
+            } else {
+                dropped(row, "past the bag's slots");
             }
         }
         v
     }
 
-    /// Project filled slots to DB rows.
+    /// Project filled cells to DB rows: the vault's own slots (`bag_slot`
+    /// -1), then each banked bag's contents under its vault slot.
     pub fn to_rows(&self) -> Vec<BankItemRow> {
-        self.slots
+        let mut out: Vec<BankItemRow> = self
+            .slots
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| {
                 slot.as_ref().map(|e| BankItemRow {
+                    bag_slot: -1,
                     slot: i as i32,
                     item_path: e.item_path.clone(),
                     count: e.count as i32,
                 })
             })
-            .collect()
+            .collect();
+        for key in self.bag_keys() {
+            for (i, cell) in self.bags[&key].iter().enumerate() {
+                if let Some(e) = cell {
+                    out.push(BankItemRow {
+                        bag_slot: i32::from(key),
+                        slot: i as i32,
+                        item_path: e.item_path.clone(),
+                        count: e.count as i32,
+                    });
+                }
+            }
+        }
+        out
     }
 
-    /// Wire snapshot entries `(slot, item_path, count)` for filled slots.
-    pub fn to_snapshot_entries(&self) -> Vec<(u32, String, u32)> {
-        self.slots
+    /// The whole vault in wire shape (`BankItemSnapshot`).
+    pub fn to_snapshot(&self) -> VaultSnapshot {
+        let entries = self
+            .slots
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| {
                 slot.as_ref()
                     .map(|e| (i as u32, e.item_path.clone(), e.count))
             })
-            .collect()
-    }
-
-    /// Deposit `count` of `item_path`: top up same-item stacks (capped at
-    /// `items::max_stack`), then claim empty slots. Returns `(touched slots,
-    /// leftover)` like `add_item_locating` — leftover lets the caller refund
-    /// the remainder rather than vanishing it.
-    pub fn deposit(&mut self, item_path: &str, count: u32) -> (Vec<usize>, u32) {
-        let n = self.slots.len();
-        let cap = items::max_stack(item_path);
-        let mut remaining = count;
-        let mut touched: Vec<usize> = Vec::new();
-        // Pass 1 — top up existing same-item stacks.
-        for i in 0..n {
-            if remaining == 0 {
-                break;
-            }
-            if let Some(e) = self.slots[i].as_mut() {
-                if e.item_path == item_path && e.count < cap {
-                    let space = cap - e.count;
-                    let put = remaining.min(space);
-                    e.count = e.count.saturating_add(put);
-                    remaining -= put;
-                    touched.push(i);
+            .collect();
+        let mut bag_entries = Vec::new();
+        for key in self.bag_keys() {
+            for (i, cell) in self.bags[&key].iter().enumerate() {
+                if let Some(e) = cell {
+                    bag_entries.push((u32::from(key), i as u32, e.item_path.clone(), e.count));
                 }
             }
         }
-        // Pass 2 — claim empty slots, each capped at max_stack.
-        for i in 0..n {
+        VaultSnapshot {
+            entries,
+            bag_entries,
+        }
+    }
+
+    /// Every stack in the vault, inside banked bags too, as (item path,
+    /// count).
+    pub fn all_stacks(&self) -> Vec<(String, u32)> {
+        let inner_cells = self.bags.values().flat_map(|arr| arr.iter());
+        self.slots
+            .iter()
+            .chain(inner_cells)
+            .flatten()
+            .map(|e| (e.item_path.clone(), e.count))
+            .collect()
+    }
+
+    /// The vault's placer, for a quick deposit: put `count` of `item_path`
+    /// wherever it goes, in the order `PlayerInventory::add_item_locating`
+    /// uses. Top up same-item stacks (the vault's own slots, then inside
+    /// banked bags, each capped at `items::max_stack`), then claim empty
+    /// slots, then empty slots inside banked bags. A bag never lands inside a
+    /// bag, and the shared vault places no NO DROP item. Returns `(touched
+    /// cells, leftover)`: the leftover never left the caller, who keeps it.
+    pub fn deposit(&mut self, item_path: &str, count: u32) -> (Vec<VaultCell>, u32) {
+        let mut touched: Vec<VaultCell> = Vec::new();
+        if item_path.is_empty() || self.refuses(item_path) {
+            return (touched, count);
+        }
+        let cap = items::max_stack(item_path);
+        let mut remaining = count;
+        let bag_keys = self.bag_keys();
+        // Pass 1 — top up existing same-item stacks.
+        for (i, cell) in self.slots.iter_mut().enumerate() {
+            if let Some(put) = top_up(cell, item_path, cap, &mut remaining) {
+                if put > 0 {
+                    touched.push(VaultCell::Slot(i));
+                }
+            }
+        }
+        for key in &bag_keys {
+            let Some(arr) = self.bags.get_mut(key) else {
+                continue;
+            };
+            for (i, cell) in arr.iter_mut().enumerate() {
+                if let Some(put) = top_up(cell, item_path, cap, &mut remaining) {
+                    if put > 0 {
+                        touched.push(VaultCell::Inner(usize::from(*key), i));
+                    }
+                }
+            }
+        }
+        // Pass 2 — claim empty slots, the vault's own first.
+        for i in 0..self.slots.len() {
             if remaining == 0 {
                 break;
             }
@@ -435,60 +679,261 @@ impl ItemVault {
                     count: put,
                 });
                 remaining -= put;
-                touched.push(i);
+                touched.push(VaultCell::Slot(i));
+                self.sync_bag(i);
+            }
+        }
+        if !is_bag_item(item_path) {
+            for key in &bag_keys {
+                let Some(arr) = self.bags.get_mut(key) else {
+                    continue;
+                };
+                for (i, cell) in arr.iter_mut().enumerate() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    if cell.is_none() {
+                        let put = remaining.min(cap);
+                        *cell = Some(InventoryEntry {
+                            item_path: item_path.to_string(),
+                            count: put,
+                        });
+                        remaining -= put;
+                        touched.push(VaultCell::Inner(usize::from(*key), i));
+                    }
+                }
             }
         }
         (touched, remaining)
     }
 
-    /// Remove the whole stack at `slot`, returning `(item_path, count)`.
-    /// `None` if the slot is empty or out of range.
-    pub fn take_all(&mut self, slot: usize) -> Option<(String, u32)> {
-        if slot >= self.slots.len() {
+    /// How many of `count` units of `item_path` a deposit would place. Asked
+    /// of the real placer on a copy, so the answer and the placement cannot
+    /// disagree (the `can_accept` rule): the caller takes exactly this many
+    /// out of the inventory before depositing them.
+    pub fn room_for(&self, item_path: &str, count: u32) -> u32 {
+        let (_, leftover) = self.clone().deposit(item_path, count);
+        count - leftover
+    }
+
+    fn cell_ref(&self, cell: VaultCell) -> Option<&Option<InventoryEntry>> {
+        match cell {
+            VaultCell::Slot(s) => self.slots.get(s),
+            VaultCell::Inner(s, i) => u8::try_from(s)
+                .ok()
+                .and_then(|k| self.bags.get(&k))
+                .and_then(|arr| arr.get(i)),
+        }
+    }
+
+    fn cell_mut(&mut self, cell: VaultCell) -> Option<&mut Option<InventoryEntry>> {
+        match cell {
+            VaultCell::Slot(s) => self.slots.get_mut(s),
+            VaultCell::Inner(s, i) => u8::try_from(s)
+                .ok()
+                .and_then(|k| self.bags.get_mut(&k))
+                .and_then(|arr| arr.get_mut(i)),
+        }
+    }
+
+    /// The entry in `cell`, if the cell exists and holds one.
+    pub fn peek(&self, cell: VaultCell) -> Option<&InventoryEntry> {
+        self.cell_ref(cell).and_then(|c| c.as_ref())
+    }
+
+    /// Remove the whole stack in `cell` for a quick withdraw, returning
+    /// `(item_path, count)`. `None` for an empty or missing cell, and for a
+    /// BAG: a bag leaves the vault only by `cursor_move`, which takes its
+    /// contents along, so this can never orphan them.
+    pub fn take(&mut self, cell: VaultCell) -> Option<(String, u32)> {
+        if self.peek(cell).is_none_or(|e| is_bag_item(&e.item_path)) {
             return None;
         }
-        self.slots[slot].take().map(|e| (e.item_path, e.count))
+        self.cell_mut(cell)
+            .and_then(|c| c.take())
+            .map(|e| (e.item_path, e.count))
     }
 
-    /// Peek the entry at `slot` without removing it.
-    pub fn peek(&self, slot: usize) -> Option<&InventoryEntry> {
-        self.slots.get(slot).and_then(|s| s.as_ref())
-    }
-
-    /// Put `count` of `item_path` directly into `slot`, overwriting it. Used to
-    /// refund a withdraw overflow back into the slot it came from: `take_all`
-    /// just emptied that slot and it held at least this much, so this always
-    /// fits and bypasses the per-slot `max_stack` cap (no item loss even for an
-    /// oddly-sized stored stack). No-op for an out-of-range slot or zero count.
-    pub fn restore(&mut self, slot: usize, item_path: &str, count: u32) {
-        if slot < self.slots.len() && count > 0 {
-            self.slots[slot] = Some(InventoryEntry {
+    /// Put `count` of `item_path` straight back into `cell`, overwriting it:
+    /// the refund of a withdraw the inventory had no room for. `take` just
+    /// emptied that cell of at least this much, so it always fits and no
+    /// stack cap applies. No-op for a missing cell or a zero count.
+    pub fn restore(&mut self, cell: VaultCell, item_path: &str, count: u32) {
+        if count == 0 {
+            return;
+        }
+        if let Some(c) = self.cell_mut(cell) {
+            *c = Some(InventoryEntry {
                 item_path: item_path.to_string(),
                 count,
             });
         }
     }
 
-    /// Total room for `item_path`: free space in same-item stacks (up to
-    /// `items::max_stack`) plus empty slots. Lets a deposit be sized without
-    /// mutating, so the caller removes exactly what fits from the source.
-    pub fn capacity_for(&self, item_path: &str) -> u32 {
-        let cap = items::max_stack(item_path);
-        let mut total: u32 = 0;
-        for slot in &self.slots {
-            match slot {
-                Some(e) if e.item_path == item_path => {
-                    total = total.saturating_add(cap.saturating_sub(e.count));
-                }
-                None => total = total.saturating_add(cap),
-                _ => {}
+    /// The cursor grammar against one vault cell (PD_W0032): what a click on
+    /// the cell does, by the same law as every pair of inventory slots.
+    /// `to_cursor` lifts the cell into the hand; otherwise the hand is placed
+    /// into the cell.
+    ///
+    /// * An empty hand lifts the stack; a held stack goes into an empty cell.
+    /// * The same item merges up to its stack size, into the hand on a lift
+    ///   and into the cell on a place; what does not fit stays where it was.
+    /// * A different item swaps.
+    ///
+    /// A bag moves WITH its contents, which re-key between the vault slot and
+    /// `CURSOR_BAG_KEY`. Two rules guard what enters the vault: a bag never
+    /// goes into a banked bag's inner slot, and the shared vault takes no NO
+    /// DROP item, loose or inside a bag.
+    ///
+    /// Every refusal is decided before anything moves, and what follows
+    /// cannot fail, so a refused move leaves both stores exactly as they
+    /// were: there is no half of a swap.
+    pub fn cursor_move(
+        &mut self,
+        inv: &mut PlayerInventory,
+        cell: VaultCell,
+        to_cursor: bool,
+    ) -> Result<VaultMove, MoveError> {
+        enum Kind {
+            Lift,
+            Place,
+            MergeIntoHand,
+            MergeIntoCell,
+            Swap,
+        }
+        let (slot, inner) = match cell {
+            VaultCell::Slot(s) => (s, None),
+            VaultCell::Inner(s, i) => (s, Some(i)),
+        };
+        if slot >= self.slots.len() {
+            return Err(MoveError::VaultSlotOutOfRange);
+        }
+        if let Some(i) = inner {
+            let arr = self.bags.get(&(slot as u8)).ok_or(MoveError::NoBankedBag)?;
+            if i >= arr.len() {
+                return Err(MoveError::BagSlotOutOfRange);
             }
         }
-        total
+        let kind = match (to_cursor, self.peek(cell), inv.cursor.as_ref()) {
+            (true, None, _) | (false, _, None) => return Err(MoveError::SourceEmpty),
+            (true, Some(_), None) => Kind::Lift,
+            (false, None, Some(_)) => Kind::Place,
+            (_, Some(c), Some(h)) if c.item_path == h.item_path && !is_bag_item(&h.item_path) => {
+                if to_cursor {
+                    Kind::MergeIntoHand
+                } else {
+                    Kind::MergeIntoCell
+                }
+            }
+            (_, Some(_), Some(_)) => Kind::Swap,
+        };
+        // On every kind but a lift and a merge into the hand, what the hand
+        // holds enters the vault.
+        if matches!(kind, Kind::Place | Kind::MergeIntoCell | Kind::Swap) {
+            if let Some(held) = inv.cursor.as_ref() {
+                if inner.is_some() && is_bag_item(&held.item_path) {
+                    return Err(MoveError::BagInsideBag);
+                }
+                let entering = stack_with_contents(held, inv.bags.get(&CURSOR_BAG_KEY));
+                if entering.iter().any(|(path, _)| self.refuses(path)) {
+                    return Err(MoveError::NoDrop);
+                }
+            }
+        }
+
+        // Nothing below can fail.
+        let key = slot as u8;
+        let pre_held = inv.occupied_inner_slots(CURSOR_BAG_KEY);
+        let held = inv.cursor.take();
+        let in_cell = self.cell_mut(cell).and_then(|c| c.take());
+        // A contents Vec travels with a BAG and with nothing else. An empty
+        // one can be left under the hand's key by a hand that no longer
+        // holds a bag; carried along with a loaf, it would be written over
+        // the contents of the banked bag the loaf was placed into. So each
+        // side's Vec is taken only for a bag (anything else there is dropped),
+        // and only a vault slot, never an inner one, has a Vec to give.
+        let is_bag =
+            |e: &Option<InventoryEntry>| e.as_ref().is_some_and(|e| is_bag_item(&e.item_path));
+        let held_vec = inv.bags.remove(&CURSOR_BAG_KEY).filter(|_| is_bag(&held));
+        let cell_vec = if inner.is_none() {
+            self.bags.remove(&key).filter(|_| is_bag(&in_cell))
+        } else {
+            None
+        };
+        let mut out = VaultMove::default();
+        let (new_cell, new_cell_vec, new_held, new_held_vec) = match (kind, in_cell, held) {
+            (Kind::Lift, Some(c), None) => {
+                out.taken = stack_with_contents(&c, cell_vec.as_ref());
+                (None, None, Some(c), cell_vec)
+            }
+            (Kind::Place, None, Some(h)) => {
+                out.banked = stack_with_contents(&h, held_vec.as_ref());
+                (Some(h), held_vec, None, None)
+            }
+            (Kind::MergeIntoHand, Some(c), Some(h)) => {
+                let before = h.count;
+                let (merged, leftover) = merge_capped(h, c);
+                if merged.count > before {
+                    out.taken = vec![(merged.item_path.clone(), merged.count - before)];
+                }
+                (leftover, cell_vec, Some(merged), held_vec)
+            }
+            (Kind::MergeIntoCell, Some(c), Some(h)) => {
+                let before = c.count;
+                let (merged, leftover) = merge_capped(c, h);
+                if merged.count > before {
+                    out.banked = vec![(merged.item_path.clone(), merged.count - before)];
+                }
+                (Some(merged), cell_vec, leftover, held_vec)
+            }
+            (Kind::Swap, Some(c), Some(h)) => {
+                out.banked = stack_with_contents(&h, held_vec.as_ref());
+                out.taken = stack_with_contents(&c, cell_vec.as_ref());
+                (Some(h), held_vec, Some(c), cell_vec)
+            }
+            // `kind` was derived from these same two options, so no other
+            // pairing exists; put everything back exactly as it was.
+            (_, c, h) => (c, cell_vec, h, held_vec),
+        };
+        if let Some(c) = self.cell_mut(cell) {
+            *c = new_cell;
+        }
+        if let (None, Some(v)) = (inner, new_cell_vec) {
+            self.bags.insert(key, v);
+        }
+        inv.cursor = new_held;
+        if let Some(v) = new_held_vec {
+            inv.bags.insert(CURSOR_BAG_KEY, v);
+        }
+        if inner.is_none() {
+            self.sync_bag(slot);
+        }
+        out.touched = vec![("cursor".to_string(), 0)];
+        inv.push_inner_union(CURSOR_BAG_KEY, &pre_held, &mut out.touched);
+        Ok(out)
     }
 }
 
-#[derive(Debug, Clone)]
+/// Top one cell up with `item_path` toward `cap`, taking from `remaining`.
+/// `None` when the cell is not a stack of that item with room; otherwise how
+/// many went in.
+fn top_up(
+    cell: &mut Option<InventoryEntry>,
+    item_path: &str,
+    cap: u32,
+    remaining: &mut u32,
+) -> Option<u32> {
+    let entry = cell.as_mut()?;
+    if entry.item_path != item_path || entry.count >= cap {
+        return None;
+    }
+    let put = (*remaining).min(cap - entry.count);
+    entry.count += put;
+    *remaining -= put;
+    Some(put)
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlayerInventory {
     /// 8 base slots, parallel to the client's `Inventory.base_slots`.
     /// `None` is an empty slot.
@@ -1401,6 +1846,8 @@ impl PlayerInventory {
                 entry.count -= to_remove;
                 if entry.count == 0 {
                     self.cursor = None;
+                    // An empty bag's (empty) contents store goes with it.
+                    self.bags.remove(&CURSOR_BAG_KEY);
                 }
                 Ok((path, to_remove))
             }
@@ -2095,81 +2542,571 @@ mod tests {
         );
     }
 
-    // ── Banker slice 2: ItemVault ──
+    // ── The item vaults (Banker slice 2, and the cursor grammar of PD_W0032) ──
     const VAULT_ITEM: &str = "res://data/loot/items/minor_healing_potion.tres"; // stack_size 10
+    const WATER: &str = "res://data/loot/items/water_flask.tres"; // stack_size 20
+    const NO_DROP_SHIRT: &str = "res://data/loot/items/ragged_shirt.tres";
+    const NO_RENT_BREAD: &str = "res://data/loot/items/conjured_bread.tres";
+
+    fn entry(path: &str, count: u32) -> Option<InventoryEntry> {
+        Some(InventoryEntry {
+            item_path: path.into(),
+            count,
+        })
+    }
+
+    fn at(v: &ItemVault, cell: VaultCell) -> Option<(&str, u32)> {
+        v.peek(cell).map(|e| (e.item_path.as_str(), e.count))
+    }
+
+    fn held(inv: &PlayerInventory) -> Option<(&str, u32)> {
+        inv.cursor.as_ref().map(|e| (e.item_path.as_str(), e.count))
+    }
+
+    /// A personal vault with a pouch in slot 3 holding bread and water.
+    fn vault_with_a_full_pouch() -> ItemVault {
+        ItemVault::from_rows(
+            VaultKind::Personal,
+            &[
+                vault_row(-1, 3, POUCH, 1),
+                vault_row(3, 0, BREAD, 5),
+                vault_row(3, 2, WATER, 2),
+            ],
+        )
+    }
+
+    fn vault_row(bag_slot: i32, slot: i32, path: &str, count: i32) -> BankItemRow {
+        BankItemRow {
+            bag_slot,
+            slot,
+            item_path: path.into(),
+            count,
+        }
+    }
+
+    /// Every stack in both stores, summed by item: what no vault move may
+    /// change.
+    fn holdings(
+        inv: &PlayerInventory,
+        vault: &ItemVault,
+    ) -> std::collections::BTreeMap<String, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        for (path, count) in inv.all_stacks().into_iter().chain(vault.all_stacks()) {
+            *out.entry(path).or_insert(0) += u64::from(count);
+        }
+        out
+    }
 
     #[test]
-    fn item_vault_rows_roundtrip_and_take_all() {
-        let mut v = ItemVault::new(BANK_VAULT_SLOTS);
-        v.slots[0] = Some(InventoryEntry {
-            item_path: "a".into(),
-            count: 3,
-        });
-        v.slots[2] = Some(InventoryEntry {
-            item_path: "b".into(),
-            count: 1,
-        });
-        let v2 = ItemVault::from_rows(BANK_VAULT_SLOTS, &v.to_rows());
-        assert_eq!(
-            v2.peek(0).map(|e| (e.item_path.as_str(), e.count)),
-            Some(("a", 3))
-        );
-        assert_eq!(
-            v2.peek(2).map(|e| (e.item_path.as_str(), e.count)),
-            Some(("b", 1))
-        );
-        assert!(v2.peek(1).is_none());
+    fn item_vault_rows_roundtrip_and_take() {
+        let mut v = ItemVault::new(VaultKind::Personal);
+        v.slots[0] = entry("a", 3);
+        v.slots[2] = entry("b", 1);
+        let v2 = ItemVault::from_rows(VaultKind::Personal, &v.to_rows());
+        assert_eq!(at(&v2, VaultCell::Slot(0)), Some(("a", 3)));
+        assert_eq!(at(&v2, VaultCell::Slot(2)), Some(("b", 1)));
+        assert!(v2.peek(VaultCell::Slot(1)).is_none());
         let mut v3 = v2.clone();
-        assert_eq!(v3.take_all(0), Some(("a".to_string(), 3)));
-        assert!(v3.peek(0).is_none());
-        assert_eq!(v3.take_all(0), None, "second take on an empty slot is None");
+        assert_eq!(v3.take(VaultCell::Slot(0)), Some(("a".to_string(), 3)));
+        assert!(v3.peek(VaultCell::Slot(0)).is_none());
+        assert_eq!(
+            v3.take(VaultCell::Slot(0)),
+            None,
+            "second take on an empty slot is None"
+        );
     }
 
     #[test]
     fn item_vault_from_rows_drops_out_of_range_and_empty() {
         let rows = vec![
-            BankItemRow {
-                slot: 0,
-                item_path: "a".into(),
-                count: 2,
-            },
-            BankItemRow {
-                slot: 99,
-                item_path: "b".into(),
-                count: 1,
-            }, // out of range
-            BankItemRow {
-                slot: 1,
-                item_path: "c".into(),
-                count: 0,
-            }, // empty
+            vault_row(-1, 0, "a", 2),
+            vault_row(-1, 99, "b", 1), // out of range
+            vault_row(-1, 1, "c", 0),  // empty
         ];
-        let v = ItemVault::from_rows(ACCOUNT_VAULT_SLOTS, &rows);
+        let v = ItemVault::from_rows(VaultKind::Shared, &rows);
         assert_eq!(v.slots.len(), ACCOUNT_VAULT_SLOTS);
-        assert_eq!(v.peek(0).map(|e| e.count), Some(2));
-        assert!(v.peek(1).is_none());
+        assert_eq!(at(&v, VaultCell::Slot(0)), Some(("a", 2)));
+        assert!(v.peek(VaultCell::Slot(1)).is_none());
     }
 
     #[test]
     fn item_vault_deposit_stacks_then_claims_slots() {
         // stack_size 10: 25 = one full stack of 10, another 10, then 5.
-        let mut v = ItemVault::new(BANK_VAULT_SLOTS);
+        let mut v = ItemVault::new(VaultKind::Personal);
         let (touched, leftover) = v.deposit(VAULT_ITEM, 25);
         assert_eq!(leftover, 0);
         assert_eq!(touched.len(), 3);
-        assert_eq!(v.peek(0).map(|e| e.count), Some(10));
-        assert_eq!(v.peek(1).map(|e| e.count), Some(10));
-        assert_eq!(v.peek(2).map(|e| e.count), Some(5));
+        assert_eq!(at(&v, VaultCell::Slot(0)), Some((VAULT_ITEM, 10)));
+        assert_eq!(at(&v, VaultCell::Slot(1)), Some((VAULT_ITEM, 10)));
+        assert_eq!(at(&v, VaultCell::Slot(2)), Some((VAULT_ITEM, 5)));
     }
 
     #[test]
-    fn item_vault_capacity_caps_deposit_and_reports_leftover() {
+    fn item_vault_room_caps_deposit_and_reports_leftover() {
         // A 2-slot vault holds at most 20 of a stack-10 item.
-        let mut v = ItemVault::new(ACCOUNT_VAULT_SLOTS);
-        assert_eq!(v.capacity_for(VAULT_ITEM), 20);
+        let mut v = ItemVault::new(VaultKind::Shared);
+        assert_eq!(v.room_for(VAULT_ITEM, 25), 20);
+        assert_eq!(v.room_for(VAULT_ITEM, 7), 7);
         let (_t, leftover) = v.deposit(VAULT_ITEM, 25);
         assert_eq!(leftover, 5, "only 20 fit; 5 left over");
-        assert_eq!(v.capacity_for(VAULT_ITEM), 0, "full now");
+        assert_eq!(v.room_for(VAULT_ITEM, 25), 0, "full now");
+    }
+
+    #[test]
+    fn a_banked_bag_round_trips_with_its_contents() {
+        let v = vault_with_a_full_pouch();
+        assert_eq!(at(&v, VaultCell::Slot(3)), Some((POUCH, 1)));
+        assert_eq!(at(&v, VaultCell::Inner(3, 0)), Some((BREAD, 5)));
+        assert_eq!(at(&v, VaultCell::Inner(3, 2)), Some((WATER, 2)));
+        assert!(v.peek(VaultCell::Inner(3, 1)).is_none());
+        let again = ItemVault::from_rows(VaultKind::Personal, &v.to_rows());
+        assert_eq!(again, v, "rows carry the bag and what is inside it");
+        let snap = v.to_snapshot();
+        assert_eq!(snap.entries, vec![(3, POUCH.to_string(), 1)]);
+        assert_eq!(
+            snap.bag_entries,
+            vec![(3, 0, BREAD.to_string(), 5), (3, 2, WATER.to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn vault_rows_for_a_bag_that_is_not_there_are_dropped() {
+        let v = ItemVault::from_rows(
+            VaultKind::Personal,
+            &[
+                vault_row(-1, 0, SWORD, 1),
+                vault_row(0, 0, BREAD, 5), // slot 0 holds a sword, not a bag
+                vault_row(5, 0, BREAD, 5), // slot 5 is empty
+                vault_row(-1, 1, POUCH, 1),
+                vault_row(1, 9, BREAD, 5), // past the pouch's four slots
+                vault_row(1, 0, POUCH, 1), // a bag inside a bag
+                vault_row(1, 1, WATER, 3),
+            ],
+        );
+        assert_eq!(
+            v.all_stacks().len(),
+            3,
+            "the sword, the pouch and the one row that fits it"
+        );
+        assert_eq!(at(&v, VaultCell::Inner(1, 1)), Some((WATER, 3)));
+        assert!(v.peek(VaultCell::Inner(1, 0)).is_none());
+    }
+
+    #[test]
+    fn the_vault_placer_fills_banked_bags_after_its_own_slots() {
+        // The shared vault: two slots, one a pouch holding 15 bread.
+        let mut v = ItemVault::from_rows(
+            VaultKind::Shared,
+            &[vault_row(-1, 0, POUCH, 1), vault_row(0, 1, BREAD, 15)],
+        );
+        // 20 a stack: 5 top up the stack in the pouch, 20 take the free vault
+        // slot, then the pouch's three empty slots take 20 each.
+        assert_eq!(v.room_for(BREAD, 500), 5 + 20 + 60);
+        let (_, leftover) = v.deposit(BREAD, 30);
+        assert_eq!(leftover, 0);
+        assert_eq!(at(&v, VaultCell::Inner(0, 1)), Some((BREAD, 20)));
+        assert_eq!(at(&v, VaultCell::Slot(1)), Some((BREAD, 20)));
+        assert_eq!(at(&v, VaultCell::Inner(0, 0)), Some((BREAD, 5)));
+        // A bag has only the vault's own slots to go to, and both are taken.
+        assert_eq!(v.room_for(POUCH, 1), 0, "a bag never lands in a banked bag");
+    }
+
+    #[test]
+    fn an_empty_hand_lifts_from_the_vault_and_a_held_stack_goes_into_an_empty_cell() {
+        let mut v = ItemVault::new(VaultKind::Personal);
+        v.slots[4] = entry(BREAD, 7);
+        let mut inv = PlayerInventory::new();
+        let before = holdings(&inv, &v);
+
+        let lift = v
+            .cursor_move(&mut inv, VaultCell::Slot(4), true)
+            .expect("lift");
+        assert_eq!(lift.taken, vec![(BREAD.to_string(), 7)]);
+        assert!(lift.banked.is_empty());
+        assert_eq!(lift.touched, vec![("cursor".to_string(), 0)]);
+        assert_eq!(held(&inv), Some((BREAD, 7)));
+        assert!(v.peek(VaultCell::Slot(4)).is_none());
+
+        let place = v
+            .cursor_move(&mut inv, VaultCell::Slot(9), false)
+            .expect("place");
+        assert_eq!(place.banked, vec![(BREAD.to_string(), 7)]);
+        assert!(inv.cursor.is_none());
+        assert_eq!(at(&v, VaultCell::Slot(9)), Some((BREAD, 7)));
+        assert_eq!(holdings(&inv, &v), before);
+    }
+
+    #[test]
+    fn a_click_on_an_occupied_vault_cell_swaps_the_two() {
+        let mut v = ItemVault::new(VaultKind::Personal);
+        v.slots[0] = entry(SWORD, 1);
+        let mut inv = PlayerInventory::new();
+        inv.cursor = entry(BREAD, 4);
+        let before = holdings(&inv, &v);
+
+        // Placing onto a different item swaps...
+        let swap = v
+            .cursor_move(&mut inv, VaultCell::Slot(0), false)
+            .expect("swap");
+        assert_eq!(swap.banked, vec![(BREAD.to_string(), 4)]);
+        assert_eq!(swap.taken, vec![(SWORD.to_string(), 1)]);
+        assert_eq!(held(&inv), Some((SWORD, 1)));
+        assert_eq!(at(&v, VaultCell::Slot(0)), Some((BREAD, 4)));
+        // ...and so does lifting with a different item already in hand.
+        v.cursor_move(&mut inv, VaultCell::Slot(0), true)
+            .expect("swap back");
+        assert_eq!(held(&inv), Some((BREAD, 4)));
+        assert_eq!(at(&v, VaultCell::Slot(0)), Some((SWORD, 1)));
+        assert_eq!(holdings(&inv, &v), before);
+    }
+
+    #[test]
+    fn the_same_item_merges_up_to_its_stack_size_and_the_rest_stays_put() {
+        let mut v = ItemVault::new(VaultKind::Personal);
+        v.slots[0] = entry(BREAD, 15);
+        let mut inv = PlayerInventory::new();
+        inv.cursor = entry(BREAD, 12);
+        let before = holdings(&inv, &v);
+
+        // Into the cell: 5 fit a stack of 20, 7 stay in hand.
+        let place = v
+            .cursor_move(&mut inv, VaultCell::Slot(0), false)
+            .expect("merge into the cell");
+        assert_eq!(place.banked, vec![(BREAD.to_string(), 5)]);
+        assert!(place.taken.is_empty());
+        assert_eq!(at(&v, VaultCell::Slot(0)), Some((BREAD, 20)));
+        assert_eq!(held(&inv), Some((BREAD, 7)));
+
+        // Into the hand: 13 fit, 7 stay in the cell.
+        let lift = v
+            .cursor_move(&mut inv, VaultCell::Slot(0), true)
+            .expect("merge into the hand");
+        assert_eq!(lift.taken, vec![(BREAD.to_string(), 13)]);
+        assert_eq!(held(&inv), Some((BREAD, 20)));
+        assert_eq!(at(&v, VaultCell::Slot(0)), Some((BREAD, 7)));
+
+        // A full hand takes nothing more: the move happens and changes nothing.
+        let none = v
+            .cursor_move(&mut inv, VaultCell::Slot(0), true)
+            .expect("a merge with no room");
+        assert!(!none.moved());
+        assert_eq!(holdings(&inv, &v), before);
+    }
+
+    #[test]
+    fn a_bag_moves_between_the_hand_and_the_vault_with_its_contents() {
+        let mut v = vault_with_a_full_pouch();
+        let mut inv = PlayerInventory::new();
+        let before = holdings(&inv, &v);
+
+        // Lift: the pouch is in hand and its contents under CURSOR_BAG_KEY.
+        let lift = v
+            .cursor_move(&mut inv, VaultCell::Slot(3), true)
+            .expect("lift the pouch");
+        assert_eq!(
+            lift.taken,
+            vec![
+                (POUCH.to_string(), 1),
+                (BREAD.to_string(), 5),
+                (WATER.to_string(), 2)
+            ]
+        );
+        assert_eq!(
+            lift.touched,
+            vec![
+                ("cursor".to_string(), 0),
+                (format!("bag_{CURSOR_BAG_KEY}"), 0),
+                (format!("bag_{CURSOR_BAG_KEY}"), 2),
+            ],
+            "the hand first, then the held bag's inner slots"
+        );
+        assert_eq!(held(&inv), Some((POUCH, 1)));
+        assert_eq!(
+            inv.bags.get(&CURSOR_BAG_KEY).map(|a| a[0].clone()),
+            Some(entry(BREAD, 5))
+        );
+        assert!(v.bags.is_empty(), "nothing of the bag stays behind");
+        assert!(v.all_stacks().is_empty());
+        assert_eq!(holdings(&inv, &v), before);
+
+        // Place into another slot: the contents follow to that slot's key.
+        let place = v
+            .cursor_move(&mut inv, VaultCell::Slot(7), false)
+            .expect("place the pouch");
+        assert_eq!(place.banked.len(), 3);
+        assert!(inv.cursor.is_none());
+        assert!(!inv.bags.contains_key(&CURSOR_BAG_KEY));
+        assert_eq!(at(&v, VaultCell::Inner(7, 0)), Some((BREAD, 5)));
+        assert_eq!(at(&v, VaultCell::Inner(7, 2)), Some((WATER, 2)));
+        assert!(!v.bags.contains_key(&3));
+        assert_eq!(holdings(&inv, &v), before);
+    }
+
+    #[test]
+    fn two_bags_swap_with_their_own_contents() {
+        let mut v = vault_with_a_full_pouch();
+        let mut inv = PlayerInventory::new();
+        inv.cursor = entry(POUCH, 1);
+        inv.bags
+            .insert(CURSOR_BAG_KEY, vec![None, entry(SWORD, 1), None, None]);
+        let before = holdings(&inv, &v);
+
+        // Bags never merge, whichever way the click goes.
+        let swap = v
+            .cursor_move(&mut inv, VaultCell::Slot(3), false)
+            .expect("swap the pouches");
+        assert_eq!(
+            swap.banked,
+            vec![(POUCH.to_string(), 1), (SWORD.to_string(), 1)]
+        );
+        assert_eq!(swap.taken.len(), 3);
+        assert_eq!(at(&v, VaultCell::Inner(3, 1)), Some((SWORD, 1)));
+        assert!(v.peek(VaultCell::Inner(3, 0)).is_none());
+        assert_eq!(
+            inv.bags.get(&CURSOR_BAG_KEY),
+            Some(&vec![entry(BREAD, 5), None, entry(WATER, 2), None])
+        );
+        // Every inner slot either bag had filled is re-sent, so the client
+        // clears what left the hand and learns what came into it.
+        let mut inner: Vec<u32> = swap.touched[1..].iter().map(|(_, s)| *s).collect();
+        inner.sort_unstable();
+        assert_eq!(inner, vec![0, 1, 2]);
+        assert_eq!(holdings(&inv, &v), before);
+    }
+
+    #[test]
+    fn a_banked_bags_inner_slots_follow_the_same_law() {
+        let mut v = vault_with_a_full_pouch();
+        let mut inv = PlayerInventory::new();
+        let before = holdings(&inv, &v);
+
+        v.cursor_move(&mut inv, VaultCell::Inner(3, 0), true)
+            .expect("lift from inside the pouch");
+        assert_eq!(held(&inv), Some((BREAD, 5)));
+        // Onto the water: a swap.
+        v.cursor_move(&mut inv, VaultCell::Inner(3, 2), false)
+            .expect("swap inside the pouch");
+        assert_eq!(held(&inv), Some((WATER, 2)));
+        assert_eq!(at(&v, VaultCell::Inner(3, 2)), Some((BREAD, 5)));
+        // Into an empty inner slot.
+        v.cursor_move(&mut inv, VaultCell::Inner(3, 1), false)
+            .expect("place inside the pouch");
+        assert!(inv.cursor.is_none());
+        assert_eq!(at(&v, VaultCell::Inner(3, 1)), Some((WATER, 2)));
+        assert_eq!(holdings(&inv, &v), before);
+    }
+
+    /// An empty contents store left under the hand's key (by a hand that held
+    /// an empty bag and no longer does) must never be carried into the vault
+    /// with something that is not a bag: placed into a banked bag's inner
+    /// slot, it used to replace that bag's contents with nothing.
+    #[test]
+    fn a_stale_hand_store_never_overwrites_a_banked_bag() {
+        for (cell, to_cursor) in [
+            (VaultCell::Inner(3, 1), false), // into an empty inner slot
+            (VaultCell::Inner(3, 0), false), // onto the bread inside: a swap
+            (VaultCell::Slot(3), false),     // onto the pouch itself: a swap
+            (VaultCell::Slot(0), false),     // into an empty vault slot
+        ] {
+            let mut v = vault_with_a_full_pouch();
+            let mut inv = PlayerInventory::new();
+            inv.cursor = entry(SWORD, 1);
+            inv.bags.insert(CURSOR_BAG_KEY, vec![None; 4]);
+            let before = holdings(&inv, &v);
+            v.cursor_move(&mut inv, cell, to_cursor).expect("the click");
+            assert_eq!(holdings(&inv, &v), before, "after {cell:?}");
+            if inv.cursor.as_ref().is_none_or(|e| e.item_path != POUCH) {
+                assert!(
+                    !inv.bags.contains_key(&CURSOR_BAG_KEY),
+                    "no store stays under a hand without a bag, after {cell:?}"
+                );
+            }
+        }
+        // And the hand leaves none behind when an empty held bag is destroyed.
+        let mut inv = PlayerInventory::new();
+        inv.cursor = entry(POUCH, 1);
+        inv.bags.insert(CURSOR_BAG_KEY, vec![None; 4]);
+        inv.destroy_at("cursor", 0, 0)
+            .expect("destroy the empty pouch");
+        assert!(inv.cursor.is_none() && !inv.bags.contains_key(&CURSOR_BAG_KEY));
+    }
+
+    #[test]
+    fn a_bag_never_goes_inside_a_banked_bag() {
+        let mut v = vault_with_a_full_pouch();
+        let mut inv = PlayerInventory::new();
+        inv.cursor = entry(POUCH, 1);
+        inv.bags.insert(CURSOR_BAG_KEY, vec![None; 4]);
+        let (v0, inv0) = (v.clone(), inv.clone());
+        for (cell, to_cursor) in [
+            (VaultCell::Inner(3, 1), false), // into an empty inner slot
+            (VaultCell::Inner(3, 0), false), // onto the bread: a swap
+            (VaultCell::Inner(3, 0), true),  // lifting the bread: a swap
+        ] {
+            assert_eq!(
+                v.cursor_move(&mut inv, cell, to_cursor),
+                Err(MoveError::BagInsideBag)
+            );
+            assert_eq!((&v, &inv), (&v0, &inv0), "a refusal moves nothing");
+        }
+    }
+
+    #[test]
+    fn the_shared_vault_takes_no_no_drop_item_loose_or_inside_a_bag() {
+        let mut shared = ItemVault::from_rows(
+            VaultKind::Shared,
+            &[vault_row(-1, 0, POUCH, 1), vault_row(0, 0, BREAD, 3)],
+        );
+        // Loose, in hand.
+        let mut inv = PlayerInventory::new();
+        inv.cursor = entry(NO_DROP_SHIRT, 1);
+        let (v0, inv0) = (shared.clone(), inv.clone());
+        for (cell, to_cursor) in [
+            (VaultCell::Slot(1), false),     // an empty slot
+            (VaultCell::Slot(0), false),     // onto the pouch: a swap
+            (VaultCell::Slot(0), true),      // lifting the pouch: a swap
+            (VaultCell::Inner(0, 1), false), // into the banked pouch
+            (VaultCell::Inner(0, 0), true),  // lifting from it: a swap
+        ] {
+            assert_eq!(
+                shared.cursor_move(&mut inv, cell, to_cursor),
+                Err(MoveError::NoDrop)
+            );
+            assert_eq!((&shared, &inv), (&v0, &inv0), "a refusal moves nothing");
+        }
+        // Inside a held bag: the bag is refused for what it carries.
+        let mut inv = PlayerInventory::new();
+        inv.cursor = entry(POUCH, 1);
+        inv.bags.insert(
+            CURSOR_BAG_KEY,
+            vec![entry(BREAD, 1), None, entry(NO_DROP_SHIRT, 1), None],
+        );
+        let inv0 = inv.clone();
+        for (cell, to_cursor) in [(VaultCell::Slot(1), false), (VaultCell::Slot(0), true)] {
+            assert_eq!(
+                shared.cursor_move(&mut inv, cell, to_cursor),
+                Err(MoveError::NoDrop)
+            );
+            assert_eq!((&shared, &inv), (&v0, &inv0), "a refusal moves nothing");
+        }
+        // The placer refuses it too.
+        assert_eq!(shared.room_for(NO_DROP_SHIRT, 1), 0);
+        assert_eq!(shared.deposit(NO_DROP_SHIRT, 1), (Vec::new(), 1));
+        assert_eq!(shared, v0);
+        // The character's own vault takes it, loose and in the bag.
+        let mut own = ItemVault::new(VaultKind::Personal);
+        own.cursor_move(&mut inv, VaultCell::Slot(0), false)
+            .expect("the bag into the character's own vault");
+        assert_eq!(at(&own, VaultCell::Inner(0, 2)), Some((NO_DROP_SHIRT, 1)));
+        assert_eq!(own.room_for(NO_DROP_SHIRT, 1), 1);
+    }
+
+    #[test]
+    fn a_vault_click_on_nothing_is_refused_and_moves_nothing() {
+        let mut v = vault_with_a_full_pouch();
+        let mut inv = PlayerInventory::new();
+        let (v0, inv0) = (v.clone(), inv.clone());
+        for (cell, to_cursor, want) in [
+            (VaultCell::Slot(0), true, MoveError::SourceEmpty), // nothing to lift
+            (VaultCell::Slot(0), false, MoveError::SourceEmpty), // nothing held
+            (VaultCell::Inner(3, 1), true, MoveError::SourceEmpty),
+            (VaultCell::Slot(10), true, MoveError::VaultSlotOutOfRange),
+            (
+                VaultCell::Slot(usize::MAX),
+                false,
+                MoveError::VaultSlotOutOfRange,
+            ),
+            (VaultCell::Inner(0, 0), true, MoveError::NoBankedBag), // no bag there
+            (VaultCell::Inner(3, 4), true, MoveError::BagSlotOutOfRange),
+            (
+                VaultCell::Inner(300, 0),
+                true,
+                MoveError::VaultSlotOutOfRange,
+            ),
+        ] {
+            assert_eq!(v.cursor_move(&mut inv, cell, to_cursor), Err(want));
+            assert_eq!((&v, &inv), (&v0, &inv0));
+        }
+    }
+
+    #[test]
+    fn the_quick_withdraw_never_takes_a_bag() {
+        let mut v = vault_with_a_full_pouch();
+        let v0 = v.clone();
+        assert_eq!(
+            v.take(VaultCell::Slot(3)),
+            None,
+            "a bag leaves by the hand, with its contents"
+        );
+        assert_eq!(v, v0);
+        // What is inside it comes out a stack at a time, and an overflow goes
+        // back where it was.
+        assert_eq!(v.take(VaultCell::Inner(3, 0)), Some((BREAD.to_string(), 5)));
+        v.restore(VaultCell::Inner(3, 0), BREAD, 2);
+        assert_eq!(at(&v, VaultCell::Inner(3, 0)), Some((BREAD, 2)));
+        assert_eq!(v.take(VaultCell::Inner(3, 9)), None);
+    }
+
+    #[test]
+    fn no_rent_is_purged_inside_a_banked_bag() {
+        let mut v = ItemVault::from_rows(
+            VaultKind::Personal,
+            &[
+                vault_row(-1, 0, NO_RENT_BREAD, 4),
+                vault_row(-1, 1, POUCH, 1),
+                vault_row(1, 0, NO_RENT_BREAD, 6),
+                vault_row(1, 1, BREAD, 2),
+            ],
+        );
+        let mut gone = v.purge_no_rent();
+        gone.sort();
+        assert_eq!(
+            gone,
+            vec![
+                (NO_RENT_BREAD.to_string(), 4),
+                (NO_RENT_BREAD.to_string(), 6)
+            ]
+        );
+        assert_eq!(
+            v.all_stacks().len(),
+            2,
+            "the pouch and the ordinary bread stay"
+        );
+    }
+
+    /// The whole vault is sent after a change, so its largest form has to stay
+    /// a small message: every slot the largest bag in the game, every inner
+    /// slot the longest item path. Fails when a bag big enough to matter is
+    /// added, which is the day to send a vault in parts.
+    #[test]
+    fn the_largest_vault_snapshot_is_a_small_message() {
+        let all = items::all_paths();
+        let (bag, bag_slots) = all
+            .iter()
+            .filter_map(|p| items::bag_num_slots(p).map(|n| (*p, n)))
+            .max_by_key(|(_, n)| *n)
+            .expect("the registry has a bag");
+        let longest = all
+            .iter()
+            .max_by_key(|p| p.len())
+            .expect("the registry has items");
+        let mut v = ItemVault::new(VaultKind::Personal);
+        for s in 0..v.slots.len() {
+            v.slots[s] = entry(bag, 1);
+            v.bags
+                .insert(s as u8, vec![entry(longest, u32::MAX); bag_slots as usize]);
+        }
+        let snap = v.to_snapshot();
+        let bytes: usize = snap
+            .entries
+            .iter()
+            .map(|(_, p, _)| p.len() + 16)
+            .chain(snap.bag_entries.iter().map(|(_, _, p, _)| p.len() + 24))
+            .sum();
+        assert!(
+            bytes < 8 * 1024,
+            "a full vault is {bytes} bytes on the wire (an upper bound); the system channel holds 64 KiB"
+        );
     }
 
     #[test]
@@ -3736,6 +4673,14 @@ mod move_properties {
         "res://data/loot/items/small_pouch.tres",
     ];
 
+    const BREAD: &str = PATHS[0];
+    const WATER: &str = PATHS[1];
+    const POUCH: &str = PATHS[3];
+    const NO_DROP: &str = "res://data/loot/items/ragged_shirt.tres";
+    /// What the vault property starts with: the four above, twice the pouches
+    /// (bags are where a vault dupe would hide), and a NO DROP item.
+    const VAULT_PATHS: [&str; 6] = [BREAD, WATER, PATHS[2], POUCH, POUCH, NO_DROP];
+
     fn totals(inv: &PlayerInventory) -> BTreeMap<String, u64> {
         let mut out = BTreeMap::new();
         for (path, count) in inv.all_stacks() {
@@ -3754,7 +4699,166 @@ mod move_properties {
         ]
     }
 
+    /// One step of the vault property: an inventory move, or a click on a
+    /// vault cell (which vault, which cell, lift or place).
+    #[derive(Debug, Clone)]
+    enum Step {
+        Move((String, u32), (String, u32)),
+        Vault(bool, VaultCell, bool),
+        /// An empty contents store left under the hand's key while the hand
+        /// holds no bag: what destroying an empty held bag used to leave.
+        StaleHandStore,
+    }
+
+    fn vault_cell() -> impl Strategy<Value = VaultCell> {
+        prop_oneof![
+            3 => (0usize..BANK_VAULT_SLOTS + 1).prop_map(VaultCell::Slot),
+            2 => (0usize..BANK_VAULT_SLOTS, 0usize..5).prop_map(|(s, i)| VaultCell::Inner(s, i)),
+        ]
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            1 => (location(), location()).prop_map(|(a, b)| Step::Move(a, b)),
+            4 => (any::<bool>(), vault_cell(), any::<bool>())
+                .prop_map(|(shared, cell, to_cursor)| Step::Vault(shared, cell, to_cursor)),
+            1 => Just(Step::StaleHandStore),
+        ]
+    }
+
+    /// The inventory less an EMPTY contents store under a hand that holds no
+    /// bag: nothing is saved of one, so it is not a difference.
+    fn without_stale_store(inv: &PlayerInventory) -> PlayerInventory {
+        let mut out = inv.clone();
+        if !out
+            .cursor
+            .as_ref()
+            .is_some_and(|e| is_bag_item(&e.item_path))
+            && !out.bag_key_is_nonempty(CURSOR_BAG_KEY)
+        {
+            out.bags.remove(&CURSOR_BAG_KEY);
+        }
+        out
+    }
+
+    /// A vault holds only what its rules allow: a contents Vec exactly where a
+    /// bag rests, as long as the bag has slots, with no bag inside it, and
+    /// nothing NO DROP in the shared vault.
+    fn vault_is_sound(v: &ItemVault) -> Result<(), TestCaseError> {
+        for (i, slot) in v.slots.iter().enumerate() {
+            let bag_slots = slot
+                .as_ref()
+                .and_then(|e| items::bag_num_slots(&e.item_path));
+            let contents = v.bags.get(&(i as u8));
+            prop_assert_eq!(
+                bag_slots.map(|n| n as usize),
+                contents.map(Vec::len),
+                "slot {}",
+                i
+            );
+            for inner in contents.into_iter().flatten().flatten() {
+                prop_assert!(
+                    !is_bag_item(&inner.item_path),
+                    "a bag inside the bag in slot {}",
+                    i
+                );
+            }
+        }
+        prop_assert!(v.bags.keys().all(|k| usize::from(*k) < v.slots.len()));
+        for (path, _) in v.all_stacks() {
+            prop_assert!(!v.refuses(&path), "{} in a vault that refuses it", path);
+        }
+        Ok(())
+    }
+
     proptest! {
+        /// The vault in the cursor grammar (PD_W0032): whatever is clicked, in
+        /// whatever order, between the bags, the hand and both vaults, every
+        /// item that existed still exists exactly once, a refused click
+        /// changes nothing, and each vault stays sound.
+        #[test]
+        fn vault_clicks_never_create_or_destroy_items(
+            contents in proptest::collection::vec((0usize..VAULT_PATHS.len(), 1i32..15), BASE_SLOT_COUNT),
+            banked in proptest::collection::vec((0usize..VAULT_PATHS.len(), 1i32..15), 6),
+            steps in proptest::collection::vec(step(), 1..80),
+        ) {
+            let stack = |p: usize, count: i32| if VAULT_PATHS[p] == BREAD || VAULT_PATHS[p] == WATER { count } else { 1 };
+            let mut rows: Vec<InventoryRow> = Vec::new();
+            for (slot, (p, count)) in contents.iter().enumerate() {
+                rows.push(InventoryRow {
+                    location: "base".into(),
+                    slot: slot as i32,
+                    item_path: VAULT_PATHS[*p].into(),
+                    count: stack(*p, *count),
+                });
+                if VAULT_PATHS[*p] == POUCH {
+                    // A carried pouch starts with food and the NO DROP shirt in
+                    // it, so the shared vault's rule is tried from inside a bag.
+                    rows.push(InventoryRow { location: format!("bag_{slot}"), slot: 0, item_path: BREAD.into(), count: *count });
+                    rows.push(InventoryRow { location: format!("bag_{slot}"), slot: 2, item_path: NO_DROP.into(), count: 1 });
+                }
+            }
+            let mut vault_rows: Vec<BankItemRow> = Vec::new();
+            for (slot, (p, count)) in banked.iter().enumerate() {
+                vault_rows.push(BankItemRow { bag_slot: -1, slot: slot as i32, item_path: VAULT_PATHS[*p].into(), count: stack(*p, *count) });
+                if VAULT_PATHS[*p] == POUCH {
+                    vault_rows.push(BankItemRow { bag_slot: slot as i32, slot: 1, item_path: WATER.into(), count: *count });
+                }
+            }
+            let mut inv = PlayerInventory::from_rows(&rows);
+            let mut personal = ItemVault::from_rows(VaultKind::Personal, &vault_rows);
+            let mut shared = ItemVault::new(VaultKind::Shared);
+            let all = |inv: &PlayerInventory, a: &ItemVault, b: &ItemVault| {
+                let mut out = totals(inv);
+                for (path, count) in a.all_stacks().into_iter().chain(b.all_stacks()) {
+                    *out.entry(path).or_insert(0) += u64::from(count);
+                }
+                out
+            };
+            let before = all(&inv, &personal, &shared);
+            for step in steps {
+                match &step {
+                    Step::Move((src_loc, src_slot), (dst_loc, dst_slot)) => {
+                        let _ = inv.move_across(src_loc, *src_slot, dst_loc, *dst_slot);
+                    }
+                    Step::StaleHandStore => {
+                        if !inv.cursor.as_ref().is_some_and(|e| is_bag_item(&e.item_path)) {
+                            inv.bags.insert(CURSOR_BAG_KEY, vec![None; 4]);
+                        }
+                    }
+                    Step::Vault(to_shared, cell, to_cursor) => {
+                        let vault = if *to_shared { &mut shared } else { &mut personal };
+                        let (vault_before, inv_before) = (vault.clone(), inv.clone());
+                        match vault.cursor_move(&mut inv, *cell, *to_cursor) {
+                            Ok(moved) => {
+                                // A change it does not report would never be
+                                // marked dirty, so never saved. (The reverse
+                                // does not hold: swapping two identical
+                                // pouches moves both and changes nothing. And
+                                // a stale store dropped from under the hand is
+                                // not a change to anything that is saved.)
+                                if *vault != vault_before || without_stale_store(&inv) != without_stale_store(&inv_before) {
+                                    prop_assert!(moved.moved(), "an unreported change after {:?}", &step);
+                                }
+                            }
+                            Err(_) => {
+                                prop_assert_eq!(&*vault, &vault_before, "a refused {:?} changed the vault", &step);
+                                prop_assert_eq!(&inv, &inv_before, "a refused {:?} changed the inventory", &step);
+                            }
+                        }
+                    }
+                }
+                prop_assert_eq!(all(&inv, &personal, &shared), before.clone(), "after {:?}", &step);
+                vault_is_sound(&personal)?;
+                vault_is_sound(&shared)?;
+                // The hand's contents exist exactly while the hand holds a bag
+                // (an empty Vec for an empty bag is fine).
+                if !inv.cursor.as_ref().is_some_and(|e| is_bag_item(&e.item_path)) {
+                    prop_assert!(!inv.bag_key_is_nonempty(CURSOR_BAG_KEY), "contents in hand with no bag, after {:?}", &step);
+                }
+            }
+        }
+
         #[test]
         fn moves_never_create_or_destroy_items(
             contents in proptest::collection::vec((0usize..PATHS.len(), 1i32..6), BASE_SLOT_COUNT),

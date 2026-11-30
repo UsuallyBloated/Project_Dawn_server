@@ -111,7 +111,10 @@ use serde::{Deserialize, Serialize};
 /// NOT by itself refuse a stale client — an old client still connects and simply
 /// ignores the unknown `ProcTriggered` (decode returns `Raw`, no crash). To
 /// actually refuse an out-of-date client, raise the auth `min_client_version` at
-/// deploy time alongside the new client build.
+/// deploy time alongside the new client build. (Since 2026-11-29 that minimum
+/// is compiled into the server, `config::MIN_CLIENT_VERSION`, and the host's
+/// setting can only raise it: raise the constant with the client's
+/// `CLIENT_VERSION` whenever a change here is not a pure append.)
 ///
 /// PD_W0026: `ConnectOk` gains `is_gm`, so the client learns its GM status from
 /// the world handshake instead of caching it from the auth `LoginOk`.
@@ -172,7 +175,32 @@ use serde::{Deserialize, Serialize};
 /// members become `GroupMember { id, name, level, class }` (a shape change
 /// inside the Vec, not an append), and the server re-sends the roster to the
 /// group whenever a member's level moves, up or down. Both sides move together.
-pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3331; // "PD_W0031"
+///
+/// PD_W0032: the vault in the cursor grammar (user, 2026-11-06 and 11-09: lift
+/// from the vault, swap on an occupied cell, full bags in the bank).
+/// `BankMoveItem` is appended at the END of `ClientWorldMsg`: one click on a
+/// vault cell, lifting it into the hand or placing the hand into it, by the
+/// same move, merge and swap law as every pair of inventory slots. A bag rests
+/// in a vault slot WITH its contents, so `BankItemSnapshot` gains a trailing
+/// `bag_entries` and `BankWithdrawItem` a trailing `inner_slot` (a quick
+/// withdraw from inside a banked bag). Shape changes on both directions: both
+/// sides move together.
+/// Riding the same bump (user, 2026-11-29: "remove the dead wire messages"):
+/// three `ClientWorldMsg` variants that were declared in the first scaffold
+/// and never sent or handled are gone, `CancelCast` (a cancelled cast is the
+/// client's own business: the server charges nothing until the release),
+/// `StackAll` (a stack-all is a run of `MoveItem`s) and `TurnInQuest` (the
+/// turn-in is `CompleteQuest`). They sat mid-enum, so every variant after
+/// `UseSkill` moved up by one, two or three places: this is a removal, not an
+/// append, and a wire layer built before it speaks a different language from
+/// `UseConsumable` onward. Such a client cannot get into the world: its
+/// `EnterWorld` byte is read as another variant and dropped, and every item,
+/// coin, bank, vendor, trade and group intent is ignored outside the world
+/// (worked out per message on 2026-11-29; a dragged item would otherwise have
+/// read as `DestroyItem`). That is failing closed, not a refusal: the clean
+/// refusal is the auth service's minimum client version, 0.3.0 from this
+/// bump on (`config::MIN_CLIENT_VERSION` in the server crate).
+pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3332; // "PD_W0032"
 
 pub type EntityId = u64;
 
@@ -622,7 +650,6 @@ pub enum ClientWorldMsg {
         skill_name: String,
         target_id: Option<EntityId>,
     },
-    CancelCast,
 
     // Track 13.2 inventory ops live further down. The scaffolded
     // SlotRef-based MoveItem / EquipItem / UnequipItem / DropItem
@@ -632,7 +659,6 @@ pub enum ClientWorldMsg {
     UseConsumable {
         slot: SlotRef,
     },
-    StackAll,
 
     // World interaction
     Interact {
@@ -687,12 +713,6 @@ pub enum ClientWorldMsg {
     /// reused dormant scaffold variant.
     AbandonQuest {
         quest_id: String,
-    },
-    /// Dormant scaffold — never sent. The live turn-in is `CompleteQuest`
-    /// (PD_W0023, tail of this enum). Kept only for positional stability.
-    TurnInQuest {
-        quest_id: String,
-        npc_id: EntityId,
     },
 
     // Crafting & gathering
@@ -999,8 +1019,10 @@ pub enum ClientWorldMsg {
     /// vault: `shared = false` is the 10-slot per-character vault, `true` is the
     /// 2-slot account-shared vault. The server merges into same-item stacks then
     /// claims free vault slots; any remainder stays in inventory. The location
-    /// may be `"cursor"` (slot 0): the held stack, from a click on a vault slot
-    /// while holding (2026-10-30); bags are refused from anywhere.
+    /// may be `"cursor"` (slot 0): the held stack. Since PD_W0032 the vault's
+    /// room includes the inner slots of the bags banked in it. A BAG is refused
+    /// from anywhere: a bag goes into the vault by hand (`BankMoveItem`), which
+    /// takes its contents along.
     BankStoreItem {
         src_location: String,
         src_slot: u32,
@@ -1009,10 +1031,13 @@ pub enum ClientWorldMsg {
     /// PD_W0016 — Banker, slice 2. Quick-transfer (withdraw) the whole stack at
     /// `vault_slot` back into the player's inventory (`shared` selects which
     /// vault). The server merges into inventory; a remainder with no room stays
-    /// in the vault.
+    /// in the vault. PD_W0032: `inner_slot` names an inner slot of the bag
+    /// banked in `vault_slot` instead of the slot itself; a bag itself is
+    /// refused (it leaves by hand, `BankMoveItem`).
     BankWithdrawItem {
         shared: bool,
         vault_slot: u32,
+        inner_slot: Option<u32>,
     },
 
     /// PD_W0017 — Camp, slice B. Begin a voluntary `/camp` logout. The server
@@ -1160,6 +1185,23 @@ pub enum ClientWorldMsg {
     /// (0, `MAX_FLING_HEIGHT`], is ignored silently.
     DevFling {
         height: f32,
+    },
+    /// PD_W0032 — the vault in the cursor grammar: one click on a cell of an
+    /// item vault (`shared` selects which). The cell is vault slot
+    /// `vault_slot`, or with `inner_slot` an inner slot of the bag banked in
+    /// it. `to_cursor = true` lifts the cell into the hand; `false` places
+    /// what the hand holds into the cell. Either way the law is the one every
+    /// pair of inventory slots follows: an empty side takes the stack, the
+    /// same item merges up to its stack size (the rest stays put), a different
+    /// item swaps. A bag moves with its contents. Refused for a bag into a
+    /// banked bag, and for a NO DROP item (loose or inside a bag) into the
+    /// shared vault. The server answers with `InventoryDelta`s for the hand
+    /// and a `BankItemSnapshot`, or a `BankRejected`. Appended last.
+    BankMoveItem {
+        shared: bool,
+        vault_slot: u32,
+        inner_slot: Option<u32>,
+        to_cursor: bool,
     },
 }
 
@@ -1585,9 +1627,13 @@ pub enum ServerWorldMsg {
     /// count)` for filled slots only. The vaults are tiny (10 / 2 slots), so a
     /// full snapshot is re-fanned after each store/withdraw (and on enter-world)
     /// rather than per-slot deltas — same approach as the coin `BankSnapshot`.
+    /// PD_W0032: `bag_entries` is `(vault slot, inner slot, item_path, count)`
+    /// for what the bags banked in the vault hold (a bag is an `entries` row;
+    /// its contents are here).
     BankItemSnapshot {
         shared: bool,
         entries: Vec<(u32, String, u32)>,
+        bag_entries: Vec<(u32, u32, String, u32)>,
     },
 
     /// PD_W0017 — Camp, slice B. Server confirm for the `/camp` countdown so the

@@ -57,6 +57,15 @@ impl LootMode {
             _ => LootMode::RoundRobin,
         }
     }
+
+    /// The mode's name in a chat line (the client's `/loot` readout spells
+    /// them the same way).
+    pub fn name(self) -> &'static str {
+        match self {
+            LootMode::RoundRobin => "Round Robin",
+            LootMode::FreeForAll => "Free-for-all",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -329,6 +329,16 @@ pub(super) struct BankWithdrawItemI {
     pub(super) owner: u64,
     pub(super) shared: bool,
     pub(super) vault_slot: u32,
+    pub(super) inner_slot: Option<u32>,
+}
+
+// PD_W0032 — the vault in the cursor grammar: one click on a vault cell.
+pub(super) struct BankMoveItemI {
+    pub(super) owner: u64,
+    pub(super) shared: bool,
+    pub(super) vault_slot: u32,
+    pub(super) inner_slot: Option<u32>,
+    pub(super) to_cursor: bool,
 }
 
 /// One tick's queues, filled by the message drain (step 3) and emptied by the
@@ -436,6 +446,7 @@ pub(super) struct Intents {
     pub(super) bank_exchange_intents: Vec<BankExchangeI>,
     pub(super) bank_store_item_intents: Vec<BankStoreItemI>,
     pub(super) bank_withdraw_item_intents: Vec<BankWithdrawItemI>,
+    pub(super) bank_move_item_intents: Vec<BankMoveItemI>,
     // EQ's eating emote for the people near anyone who eats or drinks this tick
     // (by hand in the consumable step, on their own at the regen step), fanned
     // once both steps have run.

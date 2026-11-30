@@ -190,9 +190,11 @@ use serde::{Deserialize, Serialize};
 /// turn-in is `CompleteQuest`). They sat mid-enum, so every variant after
 /// `UseSkill` moved up by one, two or three places: this is a removal, not an
 /// append, and a wire layer built before it speaks a different language from
-/// `UseConsumable` onward. Such a client cannot get into the world (its
-/// `EnterWorld` byte is read as another variant and dropped, and every
-/// intent that changes anything is ignored outside the world); the clean
+/// `UseConsumable` onward. Such a client cannot get into the world: its
+/// `EnterWorld` byte is read as another variant and dropped, and every item,
+/// coin, bank, vendor, trade and group intent is ignored outside the world
+/// (worked out per message on 2026-11-29; a dragged item would otherwise have
+/// read as `DestroyItem`). That is failing closed, not a refusal: the clean
 /// refusal is the auth service's minimum client version, see the note above.
 pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3332; // "PD_W0032"
 

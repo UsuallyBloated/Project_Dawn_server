@@ -13,19 +13,27 @@ use std::env;
 ///
 /// Raise it, together with the client's `NetProtocol.CLIENT_VERSION` (the
 /// client's `tools/check_constant_lockstep.gd` holds the two equal), with any
-/// change to a wire enum that is not a pure append. The world protocol id
-/// refuses nobody: the client takes it from the connect token this server
-/// mints (the note on `protocol::world::WORLD_PROTOCOL_ID`).
+/// change to a wire enum that is not a pure append, and with any change to
+/// what stands where in the zone that an older client would draw wrongly. The
+/// client draws the ground and the scenery from files of its own, and nothing
+/// on the wire compares them with this server's (`data/terrain.toml`,
+/// `data/obstacles.bin`): an older client would show the old world while this
+/// server stops its body at the new one's walls, which nobody can see. The
+/// world protocol id refuses nobody: the client takes it from the connect
+/// token this server mints (the note on `protocol::world::WORLD_PROTOCOL_ID`).
 ///
 /// 0.3.0: PD_W0032 took three variants out of the middle of `ClientWorldMsg`
 /// (2026-11-29), so an older wire layer and this server disagree about every
 /// client message from `UseConsumable` onward.
 ///
+/// 0.4.0: the town rebuilt at 100 m (2026-12-01). A 0.3.0 client draws the
+/// old 180 m town, walls and houses and all, over this server's.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.3.0";
+pub const MIN_CLIENT_VERSION: &str = "0.4.0";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -268,5 +276,15 @@ mod tests {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.3.0")), "{compiled}");
         assert!(!v("0.2.0").at_least(&compiled), "0.2.0 would still log in");
+    }
+
+    /// The last build that draws the old town says 0.3.0; the compiled
+    /// minimum has to be above it, or that build logs in and shows a town
+    /// this server does not hold.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_with_the_old_town() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.4.0")), "{compiled}");
+        assert!(!v("0.3.0").at_least(&compiled), "0.3.0 would still log in");
     }
 }

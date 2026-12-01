@@ -187,11 +187,12 @@ async fn rejects_old_client_version() {
 }
 
 /// A server that runs at the minimum it compiles in, as the host does when its
-/// `.env` says nothing (or names something older): the build that went out
-/// before the three wire messages were removed says 0.2.0 and is turned away
-/// at login with a line that tells the player what to do; a build at the
-/// compiled minimum logs in. Without this the old build logs in and then sits
-/// at a world it can never enter, with nothing on screen.
+/// `.env` says nothing (or names something older): the previous build (0.3.0,
+/// the last one that draws the old town; the one before it, 0.2.0, spoke an
+/// older wire enum) is turned away at login with a line that tells the player
+/// what to do; a build at the compiled minimum logs in. Without this the old
+/// build logs in and plays in a world it draws wrongly, or sits at one it can
+/// never enter, with nothing on screen to say why.
 #[tokio::test]
 async fn the_compiled_minimum_turns_the_previous_build_away_at_login() {
     use projectdawn_server::config::{effective_min_client_version, MIN_CLIENT_VERSION};
@@ -218,7 +219,7 @@ async fn the_compiled_minimum_turns_the_previous_build_away_at_login() {
             "type": "Login",
             "username": "carol",
             "password": "hunter2!",
-            "client_version": "0.2.0",
+            "client_version": "0.3.0",
         }),
     )
     .await;
@@ -226,7 +227,7 @@ async fn the_compiled_minimum_turns_the_previous_build_away_at_login() {
     assert_eq!(old["code"], "version_mismatch", "{old}");
     let line = old["msg"].as_str().expect("a message");
     assert!(
-        line.contains("out of date") && line.contains("0.2.0") && line.contains(MIN_CLIENT_VERSION),
+        line.contains("out of date") && line.contains("0.3.0") && line.contains(MIN_CLIENT_VERSION),
         "the refusal must say what is wrong and what is needed: {line}"
     );
 

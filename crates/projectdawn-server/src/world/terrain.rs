@@ -15,6 +15,7 @@
 
 use super::connection::Vec3f;
 use super::obstacles::Obstacles;
+use super::water::Waters;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
@@ -66,6 +67,9 @@ pub struct Terrain {
     /// What stands on this ground (`with_obstacles`); nothing, for a terrain
     /// built on its own.
     obstacles: Arc<Obstacles>,
+    /// The still water lying on this ground (`with_waters`); none, for a
+    /// terrain built on its own.
+    waters: Arc<Waters>,
 }
 
 /// Where one tick of a player's movement ends (`Terrain::player_step`), and
@@ -135,7 +139,31 @@ impl Terrain {
             floor_y,
             heights,
             obstacles: Arc::new(Obstacles::empty()),
+            waters: Arc::new(Waters::empty()),
         })
+    }
+
+    /// The same ground with `waters` lying on it. The compiled ground carries
+    /// the compiled waters; a ground a test builds has none unless it asks.
+    pub fn with_waters(mut self, waters: Arc<Waters>) -> Self {
+        self.waters = waters;
+        self
+    }
+
+    /// The still water on this ground.
+    pub fn waters(&self) -> &Waters {
+        &self.waters
+    }
+
+    /// The level of the water over (x, z), where there is any (world/water.rs).
+    pub fn water_level(&self, x: f32, z: f32) -> Option<f32> {
+        self.waters.level_over(x, z, self.ground(x, z))
+    }
+
+    /// The height a floating body's feet ride at over (x, z): `Some` where the
+    /// water is swimming depth, `None` where it is waded or dry.
+    pub fn float_height(&self, x: f32, z: f32) -> Option<f32> {
+        self.waters.float_height(x, z, self.ground(x, z))
     }
 
     /// The same ground with `obstacles` standing on it: what the world runs
@@ -630,6 +658,7 @@ pub fn compiled() -> &'static Terrain {
     TERRAIN.get_or_init(|| {
         Terrain::parse(TERRAIN_TOML)
             .unwrap_or_else(|e| panic!("terrain.toml must be valid; fix the embedded file: {e}"))
+            .with_waters(Arc::clone(super::water::compiled()))
     })
 }
 

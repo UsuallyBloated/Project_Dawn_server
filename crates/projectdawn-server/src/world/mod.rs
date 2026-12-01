@@ -63,6 +63,7 @@ pub mod terrain;
 mod terrain_content;
 mod tick;
 mod trade;
+pub mod water;
 mod zones;
 
 use crate::Config;

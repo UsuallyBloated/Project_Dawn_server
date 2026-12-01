@@ -184,9 +184,16 @@ fn walk_from_town(t: &Terrain) -> Walk {
     let cell = t.cell_size();
     let half = gs as f32 * cell * 0.5;
     let limit = SLOPE_LIMIT_DEG.to_radians().tan() * (1.0 + SLOPE_SLACK);
+    // Water is a road (the client repo's water_and_swimming.md, ledger 4): a
+    // swimmer crosses swimming-depth water whatever its bed does, riding at
+    // the floating height, and lands wherever the ground rises out of it at
+    // a slope it could walk. So a vertex under swimming depth stands at the
+    // floating height in this reading, and every shore of a water is reached
+    // from every other.
     let h = |ix: usize, iz: usize| {
-        t.mesh_height(-half + ix as f32 * cell, -half + iz as f32 * cell)
-            .expect("a grid vertex is on the mesh")
+        let (x, z) = (-half + ix as f32 * cell, -half + iz as f32 * cell);
+        let ground = t.mesh_height(x, z).expect("a grid vertex is on the mesh");
+        t.float_height(x, z).unwrap_or(ground).max(ground)
     };
     let mut walk = Walk {
         gs,

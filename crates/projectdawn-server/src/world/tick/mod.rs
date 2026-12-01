@@ -192,6 +192,7 @@ pub async fn run(
         .clone()
         .unwrap_or_else(|| Arc::clone(super::obstacles::compiled()));
     tracing::info!(obstacles = %obstacles.describe(), "what stands on the ground");
+    tracing::info!(waters = %terrain.waters().describe(), "still water");
     let terrain = Arc::new((*terrain).clone().with_obstacles(obstacles));
     // Wandering wildlife (world/roam.rs): the roam map is the ground an
     // animal may stand on, flooded once from the town (the starter spawn)

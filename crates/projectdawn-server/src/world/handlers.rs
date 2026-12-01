@@ -847,12 +847,24 @@ pub fn handle_message(
                     z: direction.z,
                 }
                 .clamp_length(super::FLY_BOOST)
+            } else if conn.swimming {
+                // A swimmer dives and rises (world/water.rs): the vertical is
+                // its own while the movement step has it in swimming-depth
+                // water, the whole direction clamped to one length so a
+                // diagonal is no faster. The step clamps where it goes: never
+                // above the floating height, never under the bed.
+                Vec3f {
+                    x: direction.x,
+                    y: direction.y,
+                    z: direction.z,
+                }
+                .clamp_length(1.0)
             } else {
                 // Only the XZ direction is the client's. Nothing vertical is ever
                 // read from it: the ground decides height (the height model,
                 // `terrain::player_step` pins every player each tick), and there
-                // is no gravity or jumping to simulate. (A GM in flight is the
-                // one exception, above.)
+                // is no gravity or jumping to simulate. (A GM in flight and a
+                // swimmer are the two exceptions, above.)
                 let v = Vec3f {
                     x: direction.x,
                     y: 0.0,
@@ -1837,6 +1849,12 @@ pub fn handle_message(
             // off on movement integration too, in case the Stand intent
             // dropped on the wire.
             if !conn.ready {
+                return Outcome::Continue;
+            }
+            // Nobody sits in swimming-depth water (so nobody meditates or
+            // camps there either): swim to a bank first.
+            if conn.swimming {
+                send_refusal(server, client_id, "You cannot sit while swimming.");
                 return Outcome::Continue;
             }
             if !conn.is_sitting {

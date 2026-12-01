@@ -1,0 +1,15 @@
+# Still water (world/water.rs; the client repo's docs/design/water_and_swimming.md).
+# One table per lake: its name, its centre and the height of its surface, and
+# the radius of its shore before the outline's wobble. A point is in the water
+# where the ground is below the level within WATER_REACH radii of the centre.
+#
+# World coordinates (north is -z), metres. The client's data/zone_layout.gd
+# WATERS holds the same waters in map coordinates (z the other way round), and
+# the terrain author digs each bed from data/terrain_features.toml's [[lake]];
+# tools/check_water_lockstep.gd (in check_all.ps1) fails when the two differ.
+
+[[water]]
+name = "Scar Tarn"
+center = [890.0, -478.0]
+level = 29.0
+radius = 75.0

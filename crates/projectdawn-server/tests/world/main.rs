@@ -27,5 +27,6 @@ mod roam;
 mod smoke;
 mod songs;
 mod spells;
+mod swimming;
 mod trade;
 mod vault;

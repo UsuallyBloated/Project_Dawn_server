@@ -838,6 +838,23 @@ impl Entity {
             y: to.y,
             z: end.z,
         };
+        // Water (world/water.rs): a land creature wades and does not swim.
+        // A step into swimming depth is refused as a step up a face is, so
+        // the stuck clock starts and the evade rule holds at a shore exactly
+        // as it holds below a cliff: the water is an escape and never a
+        // place to kill from. A pet is carried instead: it swims with its
+        // owner, riding at the floating height.
+        if let Some(float) = terrain.float_height(to.x, to.z) {
+            if !self.is_pet() {
+                return false;
+            }
+            self.pos = Vec3f {
+                x: to.x,
+                y: float,
+                z: to.z,
+            };
+            return on_its_way;
+        }
         if !terrain.slope_ok(self.pos, to) {
             return false;
         }
@@ -3580,5 +3597,118 @@ mod tests {
         );
         let walk = e.roam.expect("a wanderer");
         assert!(walk.solo_until.is_none() && walk.goal.is_none());
+    }
+
+    // --- Water (world/water.rs) --------------------------------------------------
+
+    /// The lake of the movement tests: dry ground at 10 m in the west, a bank,
+    /// a bed at 4 m under water whose level is 9 m (swimming depth from about
+    /// x = -3.7), a face at the east.
+    fn lake() -> crate::world::terrain::Terrain {
+        let profile = [10.0, 10.0, 9.5, 8.0, 6.0, 4.0, 4.0, 4.0, 4.0, 12.0, 12.0];
+        let mut heights = Vec::with_capacity(11 * 11);
+        for _ in 0..11 {
+            heights.extend_from_slice(&profile);
+        }
+        let waters = crate::world::water::Waters::new(vec![crate::world::water::Water {
+            name: "the test lake".into(),
+            center: [0.0, 0.0],
+            level: 9.0,
+            radius: 10.0,
+        }])
+        .unwrap();
+        crate::world::terrain::Terrain::from_heights(10, 2.0, [0.0; 3], 0.0, heights)
+            .unwrap()
+            .with_waters(std::sync::Arc::new(waters))
+    }
+
+    /// A land mob chasing a swimmer wades and stops where the water deepens:
+    /// it never stands in swimming depth, the stuck clock runs there as below
+    /// a cliff, so after a second it is evading (the swimmer cannot hurt it),
+    /// and after `MOB_STUCK_SECS` it gives the swimmer up. The water is an
+    /// escape and never a place to kill from.
+    #[test]
+    fn a_land_mob_stops_at_swimming_depth_and_evades_there() {
+        let t = lake();
+        let start = Instant::now();
+        let swimmer: EntityId = 1;
+        let afloat = Vec3f {
+            x: 2.0,
+            y: 7.7,
+            z: 0.0,
+        };
+        let shore = Vec3f {
+            x: -9.0,
+            y: 10.0,
+            z: 0.0,
+        };
+        let mut e = Entity::from_spawn(0, shore, template(), start);
+        e.threat.insert(swimmer, 10.0);
+        e.target = Some(swimmer);
+        e.transition(EnemyState::Chase, start);
+        let targets = vec![(swimmer, afloat)];
+        let at_shore = until_stuck(&mut e, &targets, &[], &t, start);
+        assert!(
+            t.float_height(e.pos.x, e.pos.z).is_none() && e.pos.x > -5.5 && e.pos.x < -3.5,
+            "it waded in and stopped where the water deepens: {:?}",
+            e.pos
+        );
+        // Ticks at 20 Hz for `secs`, the mob never in swimming depth.
+        let run = |e: &mut Entity, secs: f32, from: Instant| {
+            let mut now = from;
+            for _ in 0..(secs / 0.05).round() as u32 {
+                now += Duration::from_millis(50);
+                let _ = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+                assert!(
+                    t.float_height(e.pos.x, e.pos.z).is_none(),
+                    "a land mob in swimming depth: {:?}",
+                    e.pos
+                );
+            }
+            now
+        };
+        let now = run(&mut e, crate::world::EVADE_GRACE_SECS + 0.3, at_shore);
+        assert!(e.is_evading(now), "held at the shore, it takes no damage");
+        run(&mut e, crate::world::MOB_STUCK_SECS, now);
+        assert!(
+            !matches!(e.state, EnemyState::Chase),
+            "it gave the swimmer up: {:?}",
+            e.state
+        );
+    }
+
+    /// A pet is carried: stepping into swimming depth it rides at the floating
+    /// height, where a land mob's step is refused.
+    #[test]
+    fn a_pet_swims_where_a_land_mob_does_not() {
+        let t = lake();
+        let start = Instant::now();
+        let edge = Vec3f {
+            x: -4.0,
+            y: 8.0,
+            z: 0.0,
+        };
+        let middle = Vec3f {
+            x: 2.0,
+            y: 7.7,
+            z: 0.0,
+        };
+        let mut mob = Entity::from_spawn(0, edge, template(), start);
+        let mut pet = Entity::from_spawn(1, edge, template(), start);
+        pet.owner = Some(7);
+        for _ in 0..40 {
+            mob.step_on(&t, middle, 0.25);
+            pet.step_on(&t, middle, 0.25);
+        }
+        assert!(
+            t.float_height(mob.pos.x, mob.pos.z).is_none(),
+            "the mob stays out of swimming depth: {:?}",
+            mob.pos
+        );
+        assert!(
+            (pet.pos.x - 2.0).abs() < 0.3 && (pet.pos.y - 7.7).abs() < 1e-3,
+            "the pet swam to the middle at the floating height: {:?}",
+            pet.pos
+        );
     }
 }

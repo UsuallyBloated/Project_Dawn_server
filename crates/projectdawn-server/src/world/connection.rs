@@ -257,6 +257,11 @@ pub struct PerConnection {
     /// load lands the body standing (a move onto lower ground is never a
     /// fall), settling a fall in progress first.
     pub vertical: super::fall::Vertical,
+    /// Whether the body is in swimming-depth water this tick (afloat or
+    /// under): set by the movement step every tick, read by the Move handler
+    /// (a swimmer's vertical is its own) and the Sit handler (nobody sits in
+    /// water). Never persisted: a login finds out again on its first tick.
+    pub swimming: bool,
     /// GM flight: `Some` while a GM flies (`GmCommand` `fly <m/s>`). The
     /// movement step moves a flier in three dimensions above the ground;
     /// mobs do not see one, and one cannot fight. Every server move of the
@@ -749,6 +754,7 @@ impl PerConnection {
             last_damaged_at: None,
             vertical: super::fall::Vertical::default(),
             flight: None,
+            swimming: false,
             last_attack_at: None,
             bind: spawn.bind,
             last_swing_at: [None, None],

@@ -22,6 +22,12 @@ const POCKET_CELL: f32 = 0.2;
 /// walks between them.
 const BODY_WIDTH: f32 = 2.0 * BODY_RADIUS;
 
+/// How far the town's wall stands from the arrival point on each side (100 m
+/// wall to wall since 2026-11-30; 180 m before). LOCKSTEP with the client's
+/// `ZoneLayout.TOWN_HALF`, which draws the wall: `check_constant_lockstep.gd`
+/// holds the two together, and the gate test below walks the compiled wall.
+const TOWN_WALL_HALF: f32 = 50.0;
+
 fn walk_prisms(o: &Obstacles) -> Vec<Prism> {
     (0..o.len())
         .filter_map(|i| o.prism(i))
@@ -316,9 +322,9 @@ fn the_four_gates_are_open_and_the_wall_beside_them_is_not() {
         }
         xz(at)
     };
-    // The town's wall is a square 90 m from the middle (ZoneLayout.TOWN_HALF),
-    // a gate in the middle of each side.
-    let wall = 90.0;
+    // The town's wall is a square `TOWN_WALL_HALF` from the middle, a gate in
+    // the middle of each side.
+    let wall = TOWN_WALL_HALF;
     for (name, out) in [
         ("east", (1.0f32, 0.0f32)),
         ("west", (-1.0, 0.0)),

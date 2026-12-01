@@ -640,89 +640,14 @@ fn route_outcome(
             dev_despawn_intents.push((requester, pos));
         }
         Outcome::DevFlingIntent { requester, height } => {
-            // Straight up from where the GM is, then the ordinary fall: the
-            // movement step runs every ready connection each tick, Move or
-            // none, so the body falls from the next tick and `land` charges
-            // the landing. The Teleport puts the client's own body in the air,
-            // where its own gravity takes it down as the server's does. A GM
-            // already falling keeps the height it left the ground at, if higher.
             if let Some(conn) = connections.get_mut(&requester) {
-                if conn.hp > 0.0 && !conn.death_processed {
-                    // A GM flinging from flight stops flying: the fling's fall
-                    // is the real test of a fall and costs what it costs.
-                    conn.end_flight();
-                    conn.pos.y += height;
-                    let from_y = if conn.vertical.airborne {
-                        conn.vertical.from_y.max(conn.pos.y)
-                    } else {
-                        conn.pos.y
-                    };
-                    conn.vertical = crate::world::fall::Vertical {
-                        airborne: true,
-                        vy: 0.0,
-                        from_y,
-                        harmless: false,
-                    };
-                    handlers::send_teleport(&mut *server, requester, conn.pos);
-                }
+                apply_fling(&mut *server, requester, conn, height);
             }
         }
         Outcome::FlyIntent { requester, speed } => {
-            // GM flight (docs/design/handoff_gm_flight.md). The handler
-            // already checked the gate, the speed and that the GM is alive.
             if let Some(conn) = connections.get_mut(&requester) {
-                match (speed, conn.flight.as_mut()) {
-                    (Some(speed), Some(flight)) => {
-                        flight.speed = speed;
-                        handlers::send_system_line(
-                            &mut *server,
-                            requester,
-                            &format!("You fly at {speed:.0} m/s."),
-                        );
-                    }
-                    (Some(speed), None) => {
-                        // Takeoff catches a fall already in progress (a GM
-                        // power, invariant D1). The mobs forget the flier, the
-                        // flier's pets stand down and their song stops in the
-                        // spawning step, where the enemies map is; the fight
-                        // is over for them here as for a port, so the pet
-                        // pre-pass cannot hand their pet the old target back.
-                        conn.vertical = crate::world::fall::Vertical::default();
-                        conn.flight = Some(crate::world::connection::Flight {
-                            speed,
-                            ground_y: terrain.ground(conn.pos.x, conn.pos.z),
-                        });
-                        conn.last_attacked_enemy = None;
-                        conn.last_attacked_at = None;
-                        fly_takeoffs.push(requester);
-                        tracing::info!(
-                            char_id = conn.char_id,
-                            speed,
-                            x = conn.pos.x,
-                            y = conn.pos.y,
-                            z = conn.pos.z,
-                            "fly on"
-                        );
-                        handlers::send_system_line(
-                            &mut *server,
-                            requester,
-                            &format!("You take to the air ({speed:.0} m/s). /fly off to land."),
-                        );
-                    }
-                    (None, _) => {
-                        // Let go where the body is: it falls as any body
-                        // does and lands for nothing (the user's call 4).
-                        conn.end_flight();
-                        conn.vertical = crate::world::fall::harmless_drop(conn.pos.y);
-                        tracing::info!(
-                            char_id = conn.char_id,
-                            x = conn.pos.x,
-                            y = conn.pos.y,
-                            z = conn.pos.z,
-                            "fly off"
-                        );
-                        handlers::send_system_line(&mut *server, requester, "You stop flying.");
-                    }
+                if apply_fly(&mut *server, requester, conn, terrain, speed) {
+                    fly_takeoffs.push(requester);
                 }
             }
         }
@@ -759,6 +684,110 @@ fn route_outcome(
         }
         Outcome::Continue => {}
     }
+}
+
+/// The fling (`DevFling`) applied to the GM who asked for it; the handler
+/// already checked the gate and the height.
+///
+/// Straight up from where the GM is, then the ordinary fall: the
+/// movement step runs every ready connection each tick, Move or
+/// none, so the body falls from the next tick and `land` charges
+/// the landing. The Teleport puts the client's own body in the air,
+/// where its own gravity takes it down as the server's does. A GM
+/// already falling keeps the height it left the ground at, if higher.
+pub(in crate::world) fn apply_fling(
+    server: &mut RenetServer,
+    requester: ClientId,
+    conn: &mut PerConnection,
+    height: f32,
+) {
+    if conn.hp > 0.0 && !conn.death_processed {
+        // A GM flinging from flight stops flying: the fling's fall
+        // is the real test of a fall and costs what it costs.
+        conn.end_flight();
+        conn.pos.y += height;
+        let from_y = if conn.vertical.airborne {
+            conn.vertical.from_y.max(conn.pos.y)
+        } else {
+            conn.pos.y
+        };
+        conn.vertical = crate::world::fall::Vertical {
+            airborne: true,
+            vy: 0.0,
+            from_y,
+            harmless: false,
+        };
+        handlers::send_teleport(&mut *server, requester, conn.pos);
+    }
+}
+
+/// A `fly` command applied to the GM who gave it: a new speed for a flier,
+/// a takeoff, or `fly off` (`speed` is `None`). GM flight
+/// (docs/design/handoff_gm_flight.md); the handler already checked the
+/// gate, the speed and that the GM is alive. Returns whether the GM took
+/// off, which the caller queues for the spawning step.
+pub(in crate::world) fn apply_fly(
+    server: &mut RenetServer,
+    requester: ClientId,
+    conn: &mut PerConnection,
+    terrain: &crate::world::terrain::Terrain,
+    speed: Option<f32>,
+) -> bool {
+    let mut took_off = false;
+    match (speed, conn.flight.as_mut()) {
+        (Some(speed), Some(flight)) => {
+            flight.speed = speed;
+            handlers::send_system_line(
+                &mut *server,
+                requester,
+                &format!("You fly at {speed:.0} m/s."),
+            );
+        }
+        (Some(speed), None) => {
+            // Takeoff catches a fall already in progress (a GM
+            // power, invariant D1). The mobs forget the flier, the
+            // flier's pets stand down and their song stops in the
+            // spawning step, where the enemies map is; the fight
+            // is over for them here as for a port, so the pet
+            // pre-pass cannot hand their pet the old target back.
+            conn.vertical = crate::world::fall::Vertical::default();
+            conn.flight = Some(crate::world::connection::Flight {
+                speed,
+                ground_y: terrain.ground(conn.pos.x, conn.pos.z),
+            });
+            conn.last_attacked_enemy = None;
+            conn.last_attacked_at = None;
+            took_off = true;
+            tracing::info!(
+                char_id = conn.char_id,
+                speed,
+                x = conn.pos.x,
+                y = conn.pos.y,
+                z = conn.pos.z,
+                "fly on"
+            );
+            handlers::send_system_line(
+                &mut *server,
+                requester,
+                &format!("You take to the air ({speed:.0} m/s). /fly off to land."),
+            );
+        }
+        (None, _) => {
+            // Let go where the body is: it falls as any body
+            // does and lands for nothing (the user's call 4).
+            conn.end_flight();
+            conn.vertical = crate::world::fall::harmless_drop(conn.pos.y);
+            tracing::info!(
+                char_id = conn.char_id,
+                x = conn.pos.x,
+                y = conn.pos.y,
+                z = conn.pos.z,
+                "fly off"
+            );
+            handlers::send_system_line(&mut *server, requester, "You stop flying.");
+        }
+    }
+    took_off
 }
 
 #[cfg(test)]

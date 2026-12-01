@@ -12,6 +12,7 @@ went down for everyone).
 | `handle_arbitrary` | A well-formed message of any type, built from the bytes. The useful one. |
 | `decode_and_handle` | Raw bytes as they arrive on the wire, decoded first. Mostly exercises the decoder. |
 | `bank_sitting` | A character at the banker (bags, hand, both vaults) and a run of moves, destroys and bank intents, through the real item-vault step. |
+| `walk` | A small ground with solids on it and a GM stood there, then ticks of the real movement step under Moves, silences, flight, flings, deaths and dropped links. |
 
 The first two look for panics in the message handler, which only queues most
 intents. `bank_sitting` goes where a bank intent is applied
@@ -20,12 +21,20 @@ lost, every changed store marked for saving, the ledger rows exactly what
 crossed into and out of each vault, and each vault what a save and a load of
 it give back. A failure there is a dupe or a loss, not only a crash.
 
+`walk` goes where a Move is taken (`tick/movement.rs`) and holds every tick
+to the rules of where a body may be: on the plate it stood on, on or above
+the ground, out of every solid, no faster than a run, up no face and down
+none unhurt, the dead still, a flier inside its speed and under its
+ceiling, and a fall costing exactly what its height costs. A failure there
+is a way off the map, through a wall, up a cliff or out of a fall.
+
 The entry points are `crates/projectdawn-server/src/world/fuzzing.rs`, built
 only with the server's `fuzzing` feature, so none of it reaches the deployed
 server. The same code runs as short seeded soaks in every `cargo test`
 (`random_client_messages_never_panic_the_handler`,
-`random_bank_sittings_never_make_or_lose_an_item`); this folder is the long,
-coverage-guided version.
+`random_bank_sittings_never_make_or_lose_an_item`,
+`random_walks_never_break_the_rules_of_where_a_body_may_be`); this folder is
+the long, coverage-guided version.
 
 ## Running
 

@@ -37,5 +37,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "walk"
+path = "fuzz_targets/walk.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]

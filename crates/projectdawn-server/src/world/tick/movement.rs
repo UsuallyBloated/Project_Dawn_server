@@ -48,7 +48,8 @@ pub(super) fn land(
 /// One body's tick of movement (step 5 for one connection): the direction
 /// the Move handler stored, at the speed the server decides, taken as the
 /// body's state has it (dead, flying, falling or on the ground).
-/// `run_movement` calls it for every ready connection.
+/// `run_movement` calls it for every ready connection, and the walk soak
+/// (world/fuzzing.rs) through `run_body_step`.
 fn move_body(
     server: &mut RenetServer,
     client_id: ClientId,
@@ -145,7 +146,14 @@ fn move_body(
         let met = terrain.ground(x, z);
         if met > falling_to && !fall::is_floor(terrain.gradient(x, z)) {
             (x, z) = terrain.slide_clear(x, z, falling_to, fall::floor_tan());
-        } else if met > before.y {
+        }
+        // Ground above the body is never where a fall takes it: a floor
+        // above it blocks the step, and so does a slide that found nowhere
+        // lower to go. In a fold between two faces the slide is passed from
+        // one wall to the other and ends up one of them, higher than the
+        // body the faster it fell (the walk soak's first find, 2026-11-30:
+        // a falling body could be set down metres above where it was).
+        if terrain.ground(x, z) > before.y {
             (x, z) = (before.x, before.z);
         }
         // What stands on the ground is a column of any height
@@ -162,10 +170,16 @@ fn move_body(
         }
         // A slide down a face or a turn round a trunk that would carry
         // the body past the plate's edge ends at the edge, or where the
-        // body is when the ground at the edge stands above it.
+        // body is when the ground at the edge stands above it, or when a
+        // solid stands there (the point at the edge is one no step was
+        // taken to, so nothing has asked the solids about it; the walk
+        // soak's second find: a body turned past the edge by a rock was
+        // set down at the edge inside the rock).
         if terrain.leaves_plate(before, x, z) {
             let (hx, hz) = terrain.hold_to_plate(before, x, z);
-            (x, z) = if terrain.ground(hx, hz) > before.y {
+            let into_a_solid = obstacles.is_free(P2::of(before), BODY_RADIUS)
+                && !obstacles.is_free(P2::new(hx, hz), BODY_RADIUS);
+            (x, z) = if terrain.ground(hx, hz) > before.y || into_a_solid {
                 (before.x, before.z)
             } else {
                 (hx, hz)
@@ -249,6 +263,32 @@ fn move_body(
             land(&mut *server, client_id, conn, landing, now);
         }
     }
+}
+
+/// One tick of one body through the real step, for the walk soak and fuzz
+/// entry (world/fuzzing.rs), which cannot build a `WorldState`. Returns
+/// whether the slope rule refused the step.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) fn run_body_step(
+    server: &mut RenetServer,
+    client_id: ClientId,
+    conn: &mut PerConnection,
+    terrain: &crate::world::terrain::Terrain,
+    now: Instant,
+    dt: f32,
+) -> bool {
+    let mut tick_health = crate::world::health::TickHealth::default();
+    move_body(
+        server,
+        client_id,
+        conn,
+        terrain,
+        &mut tick_health,
+        now,
+        dt,
+        &[client_id],
+    );
+    tick_health.take_report().slope_refusals > 0
 }
 
 pub(super) fn run_movement(
@@ -424,5 +464,140 @@ pub(super) fn run_movement(
                 handlers::send_entity_despawn(&mut *server, *mover_id, peer_entity);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::obstacles::{Obstacles, Prism};
+    use crate::world::terrain::Terrain;
+    use std::sync::Arc;
+
+    const CLIENT: ClientId = 1;
+
+    /// A living body in the world at `pos`, falling at `vy` from `from_y`.
+    fn faller(pos: Vec3f, vy: f32, from_y: f32) -> (RenetServer, PerConnection) {
+        let mut server = RenetServer::new(crate::world::connection_config());
+        server.add_connection(CLIENT);
+        let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), Instant::now());
+        conn.ready = true;
+        conn.in_world = true;
+        conn.pos = pos;
+        conn.vertical = fall::Vertical {
+            airborne: true,
+            vy,
+            from_y,
+            harmless: false,
+        };
+        (server, conn)
+    }
+
+    fn tick(server: &mut RenetServer, conn: &mut PerConnection, terrain: &Terrain, now: Instant) {
+        run_body_step(server, CLIENT, conn, terrain, now, TICK_DT.as_secs_f32());
+    }
+
+    /// The walk soak's first find (2026-11-30). A fold between two faces: a
+    /// wall of 66 degrees down to a line at 2 m, a wall of 56 degrees up from
+    /// it, and no floor anywhere. A body falling fast onto the steeper wall
+    /// near the line would be under the fold's bottom by the tick's end, so
+    /// the slide has nowhere lower to take it: each wall passes it to the
+    /// other, and it ended 0.8 m up the steeper one, 1.4 m above where it had
+    /// been. A fall never takes a body upward: it keeps its place, rests
+    /// against the wall and slides to the bottom of the fold, the fall still
+    /// the one that began.
+    #[test]
+    fn a_body_falling_into_a_fold_between_two_faces_is_never_carried_up() {
+        #[rustfmt::skip]
+        let heights = vec![
+            6.5, 6.5, 6.5,
+            2.0, 2.0, 2.0,
+            5.0, 5.0, 5.0,
+        ];
+        let terrain = Terrain::from_heights(2, 2.0, [0.0; 3], 0.0, heights).unwrap();
+        let start = Vec3f {
+            x: 0.3,
+            y: 2.35,
+            z: -0.1,
+        };
+        assert!(terrain.ground(start.x, start.z) < start.y);
+        let (mut server, mut conn) = faller(start, -30.0, 40.0);
+        let began = Instant::now();
+        let mut y = start.y;
+        for n in 0..120u32 {
+            tick(&mut server, &mut conn, &terrain, began + TICK_DT * n);
+            assert!(
+                conn.pos.y <= y + 1e-4,
+                "tick {n}: the fall carried the body up from {y} to {:?}",
+                conn.pos
+            );
+            assert!(conn.pos.y >= terrain.ground(conn.pos.x, conn.pos.z) - 1e-3);
+            y = conn.pos.y;
+        }
+        // No floor to land on: it lies in the bottom of the fold, the fall open.
+        assert!(
+            y < 2.2,
+            "it never slid to the bottom of the fold: {:?}",
+            conn.pos
+        );
+        assert!(conn.vertical.airborne && conn.vertical.from_y == 40.0);
+        assert_eq!(
+            conn.hp, conn.max_hp,
+            "nothing is charged until a floor is reached"
+        );
+    }
+
+    /// The walk soak's second find (2026-11-30), in the plate's edge hold of
+    /// the same day. A column stands 0.7 m inside the plate's north edge. A
+    /// body falling along the edge is turned round the column, outward, past
+    /// the edge; the hold then set it down at the edge, a point no step had
+    /// been taken to, inside the column. A turn past the edge is not taken, in
+    /// the air as on foot: the body stops at the column.
+    #[test]
+    fn a_falling_body_turned_past_the_edge_by_a_solid_is_not_set_down_inside_it() {
+        let column = Prism::round(0.0, 9.3, 0.5, 8, 0.0, 3.0);
+        let obstacles = Obstacles::from_prisms(&[column]).unwrap();
+        let terrain = Terrain::flat(4, 5.0, 0.0).with_obstacles(Arc::new(obstacles));
+        let start = Vec3f {
+            x: -2.0,
+            y: 6.0,
+            z: 10.0,
+        };
+        assert!(terrain.on_plate(start.x, start.z) && !terrain.on_plate(start.x, 10.01));
+        let (mut server, mut conn) = faller(start, 0.0, 6.0);
+        let began = Instant::now();
+        let mut furthest = start.x;
+        for n in 0..12u32 {
+            let now = began + TICK_DT * n;
+            // East along the edge, as a held key keeps saying.
+            conn.latest_direction = Vec3f {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            };
+            conn.last_move_received = Some(now);
+            tick(&mut server, &mut conn, &terrain, now);
+            assert!(
+                terrain.on_plate(conn.pos.x, conn.pos.z),
+                "tick {n}: off the plate at {:?}",
+                conn.pos
+            );
+            assert!(
+                terrain.obstacles().is_free(P2::of(conn.pos), BODY_RADIUS),
+                "tick {n}: set down inside the column at {:?}",
+                conn.pos
+            );
+            furthest = furthest.max(conn.pos.x);
+        }
+        assert!(
+            conn.vertical.airborne,
+            "the test is about a body in the air"
+        );
+        // It ran up to the column and was held there: the column's own reach
+        // (its radius and the body's) begins 0.57 m short of its middle.
+        assert!(
+            (-1.0..-0.5).contains(&furthest),
+            "the body stopped at x {furthest}, not at the column"
+        );
     }
 }

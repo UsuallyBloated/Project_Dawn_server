@@ -17,6 +17,10 @@ const Z: f32 = 100.0;
 const EDGE_X: f32 = -140.0;
 /// Where each walker starts, on the plateau, six ticks from the edge.
 const START_X: f32 = -141.5;
+/// A ledge whose landing takes nearly all of a level 1 Human Warrior's 28 hit points and
+/// leaves it alive (27 points), and one that costs far more than it has (346).
+const QUIT_LEDGE: f32 = 15.5;
+const DEADLY_LEDGE: f32 = 50.0;
 const EAST: Vec3 = Vec3 {
     x: 1.0,
     y: 0.0,
@@ -115,11 +119,12 @@ async fn walk_east_until_airborne(c: &mut WorldClient, char_id: i64, plateau: f3
     }
 }
 
-/// Off a 10 m ledge the landing costs a fifth of max HP (2.5% a metre past the 2 m
-/// safe drop), says so, and the walker ends on the floor past the face. On the previous
-/// server the walker stepped down the face pinned to the ground and lost nothing.
+/// Off a 10 m ledge the landing costs what ten metres cost (10 points: 0.15 times the
+/// square of the 8 m past the safe drop), whatever the walker's hit points, says so, and
+/// the walker ends on the floor past the face. On the server before falls the walker
+/// stepped down the face pinned to the ground and lost nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_walk_off_a_ten_metre_ledge_costs_a_fifth_of_max_hp() {
+async fn a_walk_off_a_ten_metre_ledge_costs_what_ten_metres_cost() {
     let h = start_with_terrain(ledge(10.0)).await;
     let (mut a, a_char_id, max_hp) = walker_on_the_plateau(&h, "ledgewalker").await;
     let mut seq: u32 = 1;
@@ -134,8 +139,11 @@ async fn a_walk_off_a_ten_metre_ledge_costs_a_fifth_of_max_hp() {
     walk_dir(&mut a, &mut seq, EAST, 2.0).await;
     let msgs = system_messages(&mut a, Duration::from_secs(2)).await;
 
-    let expected = fall::damage(10.0, max_hp);
-    assert!(expected > 0.0, "a 10 m drop hurts");
+    let expected = fall::damage(10.0);
+    assert!(
+        expected == 10.0 && expected < max_hp,
+        "a 10 m drop costs 10 points and a level 1 Warrior lives: {expected} of {max_hp}"
+    );
     let line = format!("You hit the ground hard for {} damage.", expected as i64);
     assert!(
         msgs.iter()
@@ -160,11 +168,13 @@ async fn a_walk_off_a_ten_metre_ledge_costs_a_fifth_of_max_hp() {
 /// previous server the clean leave reaped the body at once, in the air, unhurt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quit_in_mid_air_still_takes_the_landing() {
-    let h = start_with_terrain(ledge(30.0)).await;
+    // High enough to take nearly all of a level 1 Warrior's hit points and
+    // leave it alive, so the save can be told from an unhurt one.
+    let h = start_with_terrain(ledge(QUIT_LEDGE)).await;
     let (mut a, a_char_id, max_hp) = walker_on_the_plateau(&h, "midairquit").await;
-    let in_the_air = walk_east_until_airborne(&mut a, a_char_id, 30.0).await;
+    let in_the_air = walk_east_until_airborne(&mut a, a_char_id, QUIT_LEDGE).await;
     assert!(
-        in_the_air.y > 20.0,
+        in_the_air.y > QUIT_LEDGE - 6.0,
         "quit early in the fall: {in_the_air:?}"
     );
     a.send_disconnect();
@@ -180,11 +190,15 @@ async fn a_quit_in_mid_air_still_takes_the_landing() {
             .fetch_one(&pool)
             .await
             .expect("the character row");
-    let expected = fall::damage(30.0, max_hp);
-    // Regen during the linger gives a few points back; the landing took
-    // seventy percent.
+    let expected = fall::damage(QUIT_LEDGE);
     assert!(
-        (hp as f32) < max_hp - expected / 2.0,
+        expected < max_hp && expected > max_hp * 0.8,
+        "the ledge takes most of the walker's hit points and not all: {expected} of {max_hp}"
+    );
+    // Regen during the linger gives a few points back; the landing took
+    // nearly everything.
+    assert!(
+        (hp as f32) > 0.0 && (hp as f32) < max_hp - expected / 2.0,
         "saved with the landing's damage: hp {hp} of {max_hp}, the landing cost {expected}"
     );
     assert!(
@@ -193,12 +207,18 @@ async fn a_quit_in_mid_air_still_takes_the_landing() {
     );
 }
 
-/// A fall past the lethal height kills, and the corpse lies where the body landed, on
-/// the floor past the face. On the previous server nobody died of a fall.
+/// A fall that costs more than the faller has kills, and the corpse lies where the body
+/// landed, on the floor past the face. No height kills by rule: 50 m costs 346 points,
+/// which a level 1 Warrior does not have. On the server before falls nobody died of one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fall_to_zero_leaves_the_corpse_where_the_body_landed() {
-    let h = start_with_terrain(ledge(fall::LETHAL_DROP + 8.0)).await;
-    let (mut a, a_char_id, _max_hp) = walker_on_the_plateau(&h, "ledgedeath").await;
+    let h = start_with_terrain(ledge(DEADLY_LEDGE)).await;
+    let (mut a, a_char_id, max_hp) = walker_on_the_plateau(&h, "ledgedeath").await;
+    assert!(
+        fall::damage(DEADLY_LEDGE) > max_hp,
+        "the ledge costs more than the walker has: {} of {max_hp}",
+        fall::damage(DEADLY_LEDGE)
+    );
     let mut seq: u32 = 1;
 
     walk_dir(&mut a, &mut seq, EAST, 2.0).await;
@@ -217,8 +237,8 @@ async fn a_fall_to_zero_leaves_the_corpse_where_the_body_landed() {
     );
 }
 
-/// The GM fling tool: a GM flung 20 m on flat ground is put in the air by a Teleport,
-/// falls and lands for the formula's damage (45% of max HP) with the line, and one audit
+/// The GM fling tool: a GM flung 12 m on flat ground is put in the air by a Teleport,
+/// falls and lands for the formula's damage (15 points) with the line, and one audit
 /// row records it. A forged NaN from the GM, and a plain account's fling, move nobody and
 /// record nothing. On the server before the tool, nobody was ever flung.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -266,14 +286,15 @@ async fn a_flung_gm_lands_for_the_formulas_damage() {
         "a refused fling writes no row"
     );
 
-    gm.send_dev_fling(20.0);
+    gm.send_dev_fling(12.0);
     let msgs = system_messages(&mut gm, Duration::from_secs(3)).await;
     assert!(
         msgs.iter()
-            .any(|m| matches!(m, ServerWorldMsg::Teleport { pos } if (pos.y - 20.0).abs() < 0.05)),
-        "the GM is put 20 m up; got {msgs:?}"
+            .any(|m| matches!(m, ServerWorldMsg::Teleport { pos } if (pos.y - 12.0).abs() < 0.05)),
+        "the GM is put 12 m up; got {msgs:?}"
     );
-    let expected = fall::damage(20.0, max_hp);
+    let expected = fall::damage(12.0);
+    assert!(expected < max_hp, "the GM lives: {expected} of {max_hp}");
     let line = format!("You hit the ground hard for {} damage.", expected as i64);
     assert!(
         msgs.iter()
@@ -323,7 +344,7 @@ async fn a_flung_gm_lands_for_the_formulas_damage() {
 /// x = -139, both well over the floor that lies past the mesh on every side. The zone's
 /// own plate ends the same way: mountains at its edge, the floor past them.
 const SHELF_EAST: f32 = -136.0;
-const SHELF_UPPER: f32 = 36.0;
+const SHELF_UPPER: f32 = 20.0;
 const SHELF_LOWER: f32 = 6.0;
 
 fn shelf() -> Terrain {
@@ -413,9 +434,10 @@ async fn a_walk_to_the_plates_edge_ends_at_the_edge() {
 
 /// A body falling toward the plate's edge comes down at the edge, on the map. The walker
 /// steps off the upper shelf heading east and keeps the heading all the way down: the
-/// 30 m fall takes 35 ticks and the edge is 16 ticks of travel away. It lands on the
-/// lower shelf at the edge for a 30 m landing. On the previous server it crossed the
-/// edge in the air and came down on the floor past the mesh, 36 m below where it began.
+/// 14 m fall takes 24 ticks and the edge is 16 ticks of travel away. It lands on the
+/// lower shelf at the edge for a 14 m landing. On the server before the hold it crossed
+/// the edge in the air and came down on the floor past the mesh, 20 m below where it
+/// began.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fall_toward_the_plates_edge_lands_on_the_plate() {
     let h = start_with_terrain(shelf()).await;
@@ -427,7 +449,7 @@ async fn a_fall_toward_the_plates_edge_lands_on_the_plate() {
         "entering, the walker stands on the upper shelf: {before:?}"
     );
 
-    // Six ticks to the lip, thirty-five of falling, and some to spare.
+    // Six ticks to the lip, twenty-four of falling, and some to spare.
     walk_reading(&mut a, &mut seq, EAST, 60).await;
     let msgs = system_messages(&mut a, Duration::from_millis(1500)).await;
     let landed = own_position_now(&mut a, a_char_id).await;
@@ -435,10 +457,10 @@ async fn a_fall_toward_the_plates_edge_lands_on_the_plate() {
         (landed.x - SHELF_EAST).abs() < 0.01 && (landed.y - SHELF_LOWER).abs() < 0.05,
         "landed at the plate's edge, on the lower shelf: {landed:?}"
     );
-    let expected = fall::damage(SHELF_UPPER - SHELF_LOWER, max_hp);
+    let expected = fall::damage(SHELF_UPPER - SHELF_LOWER);
     assert!(
         expected > 0.0 && expected < max_hp,
-        "a 30 m landing hurts and is survived: {expected} of {max_hp}"
+        "a 14 m landing hurts and is survived: {expected} of {max_hp}"
     );
     assert_eq!(
         hit_the_ground(&msgs),

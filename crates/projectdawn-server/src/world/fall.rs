@@ -7,10 +7,11 @@
 //! that it has walked off an edge and falls at `GRAVITY` until a floor catches
 //! it. Ground too steep to stand on is a wall: a falling body rests against
 //! it for a tick and slides down it (the movement step moves it clear), the
-//! fall still open from where it began. The landing's damage is a share of
-//! max HP by the height fallen (the user's call of 2026-10-24: a drop near
-//! 2 m is safe, and the rule hurts every level alike); nothing a client sends
-//! enters it. The jump stays cosmetic: it never adds to a fall. Mobs and pets
+//! fall still open from where it began. The landing's damage is set by the
+//! height fallen alone (the user's call of 2026-12-01: no height is a
+//! guaranteed kill, and a character with more hit points than the fall costs
+//! walks away; until then it was a share of max HP, which killed everyone at
+//! 42 m); a drop near 2 m is safe, and nothing a client sends enters it. The jump stays cosmetic: it never adds to a fall. Mobs and pets
 //! never fall (they are pinned to the ground as they move).
 //!
 //! The pure rules live here with their unit tests; `tick/movement.rs` applies
@@ -28,9 +29,12 @@ pub const FLOOR_MAX_ANGLE_DEG: f32 = 55.0;
 pub const FLOOR_SNAP_LENGTH: f32 = 0.5;
 /// A drop this high or less hurts nobody (the design's safe drop).
 pub const SAFE_DROP: f32 = 2.0;
-/// A drop this high takes all of max HP; between the two the share is linear
-/// (2.5% of max HP a metre). A tuning knob with `SAFE_DROP`.
-pub const LETHAL_DROP: f32 = 42.0;
+/// The landing's damage is this times the square of the metres fallen past
+/// the safe drop: 10 points at 10 m, 49 at 20 m, 118 at 30 m, 505 at 60 m. It
+/// grows faster than the height, so a great drop stays dangerous to a
+/// character with thousands of hit points while a small one soon stops
+/// mattering. A tuning knob with `SAFE_DROP`.
+pub const FALL_DAMAGE_PER_M2: f32 = 0.15;
 
 /// The vertical state a player carries between ticks: standing on the ground
 /// (the default) or in the air, with a vertical speed (negative is down) and
@@ -177,18 +181,21 @@ pub fn harmless_drop(y: f32) -> Vertical {
     }
 }
 
-/// The landing's damage: nothing up to `SAFE_DROP`, all of `max_hp` from
-/// `LETHAL_DROP`, linear between, never less than a point once it hurts. No
-/// armor, evasion or shield enters it (the user's call), and no attacker.
-pub fn damage(drop: f32, max_hp: f32) -> f32 {
+/// The landing's damage: nothing up to `SAFE_DROP`, then
+/// `FALL_DAMAGE_PER_M2` times the square of the metres past it, never less
+/// than a point once it hurts. The height alone sets it: the faller's hit
+/// points do not, so no height kills by rule and a tougher character survives
+/// a higher drop. No armor, evasion or shield enters it (the user's call),
+/// and no attacker.
+pub fn damage(drop: f32) -> f32 {
     if !drop.is_finite() {
         return 0.0;
     }
-    let share = ((drop - SAFE_DROP) / (LETHAL_DROP - SAFE_DROP)).clamp(0.0, 1.0);
-    if share <= 0.0 {
+    let past = drop - SAFE_DROP;
+    if past <= 0.0 {
         return 0.0;
     }
-    (share * max_hp).round().max(1.0)
+    (FALL_DAMAGE_PER_M2 * past * past).round().max(1.0)
 }
 
 #[cfg(test)]
@@ -332,16 +339,28 @@ mod tests {
     }
 
     #[test]
-    fn the_damage_is_a_share_of_max_hp() {
-        assert_eq!(damage(0.0, 100.0), 0.0);
-        assert_eq!(damage(SAFE_DROP, 100.0), 0.0);
-        assert_eq!(damage(SAFE_DROP + 20.0, 100.0), 50.0);
-        assert_eq!(damage(LETHAL_DROP, 100.0), 100.0);
-        assert_eq!(damage(90.0, 100.0), 100.0);
-        // A Warrior 1 (28 HP) off a 3 m drop: 2.5% is 0.7, so one point.
-        assert_eq!(damage(3.0, 28.0), 1.0);
-        assert_eq!(damage(10.0, 28.0), 6.0);
-        assert_eq!(damage(f32::NAN, 100.0), 0.0);
+    fn the_damage_is_set_by_the_height_alone() {
+        assert_eq!(damage(0.0), 0.0);
+        assert_eq!(damage(SAFE_DROP), 0.0);
+        // Just past the safe drop it is a point, never nothing.
+        assert_eq!(damage(SAFE_DROP + 0.1), 1.0);
+        assert_eq!(damage(3.0), 1.0);
+        // The design's table: 10, 20, 30 and 60 m.
+        assert_eq!(damage(10.0), 10.0);
+        assert_eq!(damage(20.0), 49.0);
+        assert_eq!(damage(30.0), 118.0);
+        assert_eq!(damage(60.0), 505.0);
+        assert_eq!(damage(f32::NAN), 0.0);
+        // It never stops growing: no height is a fixed kill, and each further
+        // metre costs more than the one before it.
+        let mut last = 0.0;
+        let mut last_step = 0.0;
+        for metres in (5..=400).step_by(5) {
+            let d = damage(metres as f32);
+            assert!(d > last && d - last >= last_step, "{metres} m: {d}");
+            last_step = d - last;
+            last = d;
+        }
     }
 
     #[test]

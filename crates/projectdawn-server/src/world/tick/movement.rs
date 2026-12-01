@@ -23,7 +23,7 @@ pub(super) fn land(
     if landing.harmless {
         return;
     }
-    let damage = fall::damage(landing.drop, conn.max_hp);
+    let damage = fall::damage(landing.drop);
     if damage <= 0.0 {
         return;
     }

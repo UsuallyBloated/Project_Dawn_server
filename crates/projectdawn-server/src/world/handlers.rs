@@ -520,9 +520,10 @@ pub const MAX_CHAT_CHARS: usize = 250;
 /// client wrote.
 pub const CAST_CANCELLED_RELAY: &str = "cancelled";
 
-/// The highest a GM may fling themselves (`DevFling`): past
-/// `fall::LETHAL_DROP`, so a lethal fall can be tested, and bounded, so no
-/// height a client sends puts a body wherever it likes.
+/// The highest a GM may fling themselves (`DevFling`): high enough that the
+/// landing kills most characters (1,441 points), so a deadly fall can be
+/// tested, and bounded, so no height a client sends puts a body wherever it
+/// likes.
 pub const MAX_FLING_HEIGHT: f32 = 100.0;
 
 /// The refusal a GM in flight gets for a cast or a skill: a flier does not

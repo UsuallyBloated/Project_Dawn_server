@@ -602,15 +602,17 @@ struct FallBook {
     harmless: bool,
 }
 
-/// The design's cost of a landing (docs/design/server_fall_damage.md):
-/// nothing up to the safe drop, all of max HP from the lethal one, linear
-/// between, never less than a point once it hurts.
-fn landing_cost(drop: f32, max_hp: f32) -> f32 {
-    let share = ((drop - fall::SAFE_DROP) / (fall::LETHAL_DROP - fall::SAFE_DROP)).clamp(0.0, 1.0);
-    if share <= 0.0 {
+/// The design's cost of a landing (docs/design/server_fall_damage.md, as
+/// changed 2026-12-01): nothing up to the safe drop, then 0.15 times the
+/// square of the metres past it, never less than a point once it hurts. The
+/// faller's hit points do not enter it. Written out again here, not called
+/// from `fall`, so a change to one that the other does not share shows.
+fn landing_cost(drop: f32) -> f32 {
+    let past = drop - fall::SAFE_DROP;
+    if past <= 0.0 {
         return 0.0;
     }
-    (share * max_hp).round().max(1.0)
+    (0.15 * past * past).round().max(1.0)
 }
 
 /// A small ground: a grid of two to six cells a side, shaped one of six ways
@@ -1035,9 +1037,7 @@ on {terrain:?}"
                     what()
                 );
                 let cost = match self.fall.take() {
-                    Some(book) if !book.harmless => {
-                        landing_cost((book.from_y - after.y).max(0.0), self.conn.max_hp)
-                    }
+                    Some(book) if !book.harmless => landing_cost((book.from_y - after.y).max(0.0)),
                     _ => 0.0,
                 };
                 assert!(

@@ -1,7 +1,8 @@
 //! The zone's compiled obstacles held to the content that stands among them
 //! (`docs/design/obstacle_collision.md`): the town's people, the arrival
-//! points and every camp's spawns on free ground, the town's four gates open,
-//! and no pocket: no free ground a body could be put on and never leave. The
+//! points and every camp's spawns on free ground, the town's four gates open
+//! and its wall shut everywhere else, and no pocket: no free ground a body
+//! could be put on and never leave. The
 //! client's exporter bakes the scenery; these hold it on the server side, so
 //! a wall drawn across a gate, a tent pitched on a spawn or a fence closed
 //! all the way round fails here before anyone meets it.
@@ -27,6 +28,17 @@ const BODY_WIDTH: f32 = 2.0 * BODY_RADIUS;
 /// `ZoneLayout.TOWN_HALF`, which draws the wall: `check_constant_lockstep.gd`
 /// holds the two together, and the gate test below walks the compiled wall.
 const TOWN_WALL_HALF: f32 = 50.0;
+/// The plug the seal test puts in each gate: this far either side of the
+/// gate's middle along the wall (the opening is 9 m, between piers 3.4 m
+/// wide, so the plug ends inside the piers), and this far in front of and
+/// behind the wall's line.
+const GATE_PLUG_HALF: f32 = 6.0;
+const GATE_PLUG_DEPTH: f32 = 4.0;
+/// The seal test's cell, metres: a gap a body passes with less than this to
+/// spare reads as shut.
+const SEAL_CELL: f32 = 0.1;
+/// How far outside the wall's line the seal test looks for a way out.
+const SEAL_MARGIN: f32 = 12.0;
 
 fn walk_prisms(o: &Obstacles) -> Vec<Prism> {
     (0..o.len())
@@ -354,6 +366,124 @@ fn the_four_gates_are_open_and_the_wall_beside_them_is_not() {
             "a body walked through the {name} wall: reached {held:?}"
         );
     }
+}
+
+/// How far from the middle (the larger of |x| and |z|) a body can get, and
+/// where, walking the free ground from the middle of a square walled `half`
+/// from it on each side, looking no further than `margin` past the wall. With
+/// `plugged`, the middle of each side (a gate) is stopped up first. Two free
+/// points a cell apart have no solid between them: a solid is grown by the
+/// body's radius, so the thinnest wall bars a band wider than a cell.
+fn furthest_walk(o: &Obstacles, half: f32, margin: f32, cell: f32, plugged: bool) -> (f32, P2) {
+    let n = ((half + margin) / cell) as i32;
+    let side = (2 * n + 1) as usize;
+    let index = |i: i32, j: i32| (i + n) as usize * side + (j + n) as usize;
+    let at = |i: i32, j: i32| P2::new(i as f32 * cell, j as f32 * cell);
+    let open = |p: P2| {
+        let in_a_gate = |along: f32, across: f32| {
+            along.abs() <= GATE_PLUG_HALF && (across.abs() - half).abs() <= GATE_PLUG_DEPTH
+        };
+        !(plugged && (in_a_gate(p.z, p.x) || in_a_gate(p.x, p.z))) && o.is_free(p, BODY_RADIUS)
+    };
+    let mut seen = vec![false; side * side];
+    let mut queue = std::collections::VecDeque::from([(0i32, 0i32)]);
+    seen[index(0, 0)] = true;
+    let mut furthest = (0.0f32, at(0, 0));
+    while let Some((i, j)) = queue.pop_front() {
+        let here = at(i, j);
+        let out = here.x.abs().max(here.z.abs());
+        if out > furthest.0 {
+            furthest = (out, here);
+        }
+        for (di, dj) in [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ] {
+            let (a, b) = (i + di, j + dj);
+            if a.abs() > n || b.abs() > n || seen[index(a, b)] {
+                continue;
+            }
+            seen[index(a, b)] = true;
+            if open(at(a, b)) {
+                queue.push_back((a, b));
+            }
+        }
+    }
+    furthest
+}
+
+/// The town's wall lets a body through at its four gates and nowhere else:
+/// with the gates stopped up, nobody walking from the square gets as far as
+/// the wall's own line, anywhere round it. A run of wall that stops short of
+/// a tower, a gate pier set a body's width off its wall or a corner left open
+/// fails here; the gate test above tries one spot on each side.
+#[test]
+fn the_towns_wall_is_shut_everywhere_but_at_its_gates() {
+    let o = compiled();
+    // The search can get out at all: on a coarse grid, the gates open.
+    let (out, _) = furthest_walk(o, TOWN_WALL_HALF, SEAL_MARGIN, 0.4, false);
+    assert!(
+        out > TOWN_WALL_HALF + SEAL_MARGIN - 1.0,
+        "with its gates open a body walks out of the town: got {out:.1} m from the middle"
+    );
+    let (reached, at) = furthest_walk(o, TOWN_WALL_HALF, SEAL_MARGIN, SEAL_CELL, true);
+    println!(
+        "gates stopped up: a body gets {reached:.2} m from the middle, at ({:.1}, {:.1})",
+        at.x, at.z
+    );
+    assert!(
+        reached < TOWN_WALL_HALF,
+        "a way through the town's wall that is no gate: a body reached ({:.1}, {:.1}),          {reached:.1} m from the middle",
+        at.x,
+        at.z
+    );
+}
+
+/// The seal search finds a slit a body fits through and passes one it does
+/// not: a walled yard 40 m across with gates like the town's.
+#[test]
+fn the_seal_search_finds_a_slit_in_a_wall_and_passes_one_too_narrow() {
+    let half = 20.0;
+    let (lo, hi) = (half - 0.5, half + 0.5);
+    let yard = |slit: f32| {
+        // Each wall in two runs either side of a 9 m gate; the east wall's
+        // southern run is also broken by a slit `slit` wide at z = -12, clear
+        // of the gate's plug.
+        let mut walls = vec![
+            Prism::rect(-hi, lo, -4.5, hi, 0.0, 3.0),
+            Prism::rect(4.5, lo, hi, hi, 0.0, 3.0),
+            Prism::rect(-hi, -hi, -4.5, -lo, 0.0, 3.0),
+            Prism::rect(4.5, -hi, hi, -lo, 0.0, 3.0),
+            Prism::rect(-hi, 4.5, -lo, hi, 0.0, 3.0),
+            Prism::rect(-hi, -hi, -lo, -4.5, 0.0, 3.0),
+            Prism::rect(lo, 4.5, hi, hi, 0.0, 3.0),
+        ];
+        if slit > 0.0 {
+            walls.push(Prism::rect(lo, -12.0 + slit * 0.5, hi, -4.5, 0.0, 3.0));
+            walls.push(Prism::rect(lo, -hi, hi, -12.0 - slit * 0.5, 0.0, 3.0));
+        } else {
+            walls.push(Prism::rect(lo, -hi, hi, -4.5, 0.0, 3.0));
+        }
+        Obstacles::from_prisms(&walls).unwrap()
+    };
+    let (open, _) = furthest_walk(&yard(0.0), half, 4.0, SEAL_CELL, false);
+    assert!(open > half + 3.0, "the yard's gates are open: {open:.1}");
+    let (shut, _) = furthest_walk(&yard(0.0), half, 4.0, SEAL_CELL, true);
+    assert!(shut < half, "a whole wall holds: {shut:.1}");
+    // A body is 0.8 m wide: a 1 m slit lets it out, a 0.7 m one does not.
+    let (through, at) = furthest_walk(&yard(1.0), half, 4.0, SEAL_CELL, true);
+    assert!(
+        through > half + 3.0,
+        "a 1 m slit is a way out: {through:.1} at {at:?}"
+    );
+    let (held, _) = furthest_walk(&yard(0.7), half, 4.0, SEAL_CELL, true);
+    assert!(held < half, "a 0.7 m slit holds a body: {held:.1}");
 }
 
 /// No ground a body can be put on is closed off. Thousands of scattered

@@ -45,6 +45,212 @@ pub(super) fn land(
     );
 }
 
+/// One body's tick of movement (step 5 for one connection): the direction
+/// the Move handler stored, at the speed the server decides, taken as the
+/// body's state has it (dead, flying, falling or on the ground).
+/// `run_movement` calls it for every ready connection.
+fn move_body(
+    server: &mut RenetServer,
+    client_id: ClientId,
+    conn: &mut PerConnection,
+    terrain: &crate::world::terrain::Terrain,
+    tick_health: &mut crate::world::health::TickHealth,
+    now: Instant,
+    dt: f32,
+    in_world_recipients_now: &[ClientId],
+) {
+    let obstacles = terrain.obstacles();
+    // Linkdead bodies are frozen: they stay in `connections` (vulnerable)
+    // but read no direction, or a body that dropped mid-run would keep
+    // drifting through the world for the whole linger window. One that
+    // dropped in mid-air still falls and lands (fall.rs; the fall design's
+    // ledger, row 4): pulling the cable is no way out of a fall.
+    let dir = match conn.last_move_received {
+        Some(t)
+            if conn.linkdead_since.is_none() && now.duration_since(t) < STALE_MOVE_THRESHOLD =>
+        {
+            conn.latest_direction
+        }
+        _ => Vec3f::ZERO,
+    };
+    // Track 6: any non-zero move auto-stands the connection. The
+    // client side of regen.gd already does this for the local
+    // player; the server mirrors it so a Sit intent dropped on
+    // the wire doesn't leave the server thinking the player is
+    // seated while they're running around.
+    // (Only a GM in flight ever carries a vertical; it stands them too.)
+    if dir.x != 0.0 || dir.y != 0.0 || dir.z != 0.0 {
+        conn.is_sitting = false;
+        // Moving ends a feign death (standing up) and a hide (active
+        // skills): the mobs that forgot or never noticed the player
+        // may notice them now.
+        if buffs::end_on_move(&mut conn.active_buffs) {
+            handlers::fan_out_buff_snapshot(&mut *server, in_world_recipients_now, conn);
+        }
+    }
+    // The server decides the speed (RUN_SPEED's note): its own speed
+    // buff (Spirit of Wolf, Selos' Melody), snare (floored at 10% so
+    // the player can still inch along) and encumbrance. The weight
+    // is only worked out for a player who is actually moving, on foot (a
+    // flier's speed is its own, below).
+    let speed = if !conn.is_flying() && (dir.x != 0.0 || dir.z != 0.0) {
+        let speed_buff = buffs::speed_mult(&conn.active_buffs);
+        let snare = buffs::snare_amount(&conn.active_buffs);
+        let snare_mult = (1.0 - snare).max(0.1);
+        let (load_mult, _) = crate::world::encumbrance::for_conn(conn);
+        RUN_SPEED * speed_buff * snare_mult * load_mult
+    } else {
+        0.0
+    };
+    let before = conn.pos;
+    let (dx, dz) = (dir.x * speed * dt, dir.z * speed * dt);
+    if conn.hp <= 0.0 || conn.death_processed {
+        // The dead lie on the ground where they are (the death lock holds
+        // their Moves); a body killed in the air stops falling, its corpse
+        // already on the ground below it. Death ends a GM's flight; the
+        // client ends its own on the death screen.
+        conn.vertical = fall::Vertical::default();
+        conn.end_flight();
+        conn.pos = terrain.ground_vec(before);
+    } else if let Some(flight) = conn.flight.as_mut() {
+        // GM flight (docs/design/handoff_gm_flight.md): three dimensions
+        // at the flier's own speed (the boost is the direction's length),
+        // untouched by speed buffs, snare or encumbrance (Minecraft's
+        // Speed effect does not touch flight either). No slope rule and
+        // no fall: the body is held above the server's own ground, on the
+        // plate and under the ceiling, the same clamps the client's body
+        // applies to itself. Nothing is counted as a slope refusal.
+        let reach = flight.speed * dt;
+        let (x, z) = terrain.clamp_to_plate(before.x + dir.x * reach, before.z + dir.z * reach);
+        let ground = terrain.ground(x, z);
+        let ceiling = crate::world::FLY_CEILING.max(ground);
+        let y = (before.y + dir.y * reach).clamp(ground, ceiling);
+        flight.ground_y = ground;
+        conn.vertical = fall::Vertical::default();
+        conn.pos = Vec3f { x, y, z };
+    } else if conn.vertical.airborne {
+        // In the air the body keeps its heading at its ground speed: no
+        // slope under it to shrink the step or to refuse it. Ground it
+        // would be under by the end of this tick is met two ways. A face
+        // too steep to stand on is a wall: the body slides down it, as the
+        // client's body slides off one, onto the first floor the slide
+        // reaches, so it lands only on ground it can stand on (or rests
+        // against the face for a tick, the fall still open). A floor
+        // above the body blocks the step: the body holds its place and
+        // falls on there. The plate's edge holds a falling body as it
+        // holds a walking one (`Terrain::hold_to_plate`): it comes down
+        // at the edge, on the map.
+        let (mut x, mut z) = terrain.hold_to_plate(before, before.x + dx, before.z + dz);
+        let falling_to = fall::next_height(&conn.vertical, before.y, dt);
+        let met = terrain.ground(x, z);
+        if met > falling_to && !fall::is_floor(terrain.gradient(x, z)) {
+            (x, z) = terrain.slide_clear(x, z, falling_to, fall::floor_tan());
+        } else if met > before.y {
+            (x, z) = (before.x, before.z);
+        }
+        // What stands on the ground is a column of any height
+        // (world/obstacles.rs): a falling body is turned aside by it as a
+        // walking one is, so it comes down beside a trunk or a house and
+        // never inside one. Turned onto ground above it, it holds its place.
+        let walked = obstacles.resolve(P2::of(before), P2::new(x, z), BODY_RADIUS);
+        if walked.deflected {
+            (x, z) = if terrain.ground(walked.x, walked.z) > before.y {
+                (before.x, before.z)
+            } else {
+                (walked.x, walked.z)
+            };
+        }
+        // A slide down a face or a turn round a trunk that would carry
+        // the body past the plate's edge ends at the edge, or where the
+        // body is when the ground at the edge stands above it.
+        if terrain.leaves_plate(before, x, z) {
+            let (hx, hz) = terrain.hold_to_plate(before, x, z);
+            (x, z) = if terrain.ground(hx, hz) > before.y {
+                (before.x, before.z)
+            } else {
+                (hx, hz)
+            };
+        }
+        let to = Vec3f { x, y: before.y, z };
+        let (y, landing) = fall::vertical_step(
+            &mut conn.vertical,
+            before.y,
+            terrain.ground(x, z),
+            fall::is_floor(terrain.gradient(x, z)),
+            before.xz_distance_to(to),
+            dt,
+        );
+        conn.pos = Vec3f { x, y, z };
+        if let Some(landing) = landing {
+            land(&mut *server, client_id, conn, landing, now);
+        }
+    } else {
+        // The step as the client's body takes it (the height model):
+        // shorter up a slope, refused up a face too steep to climb. A
+        // refusal is counted for the `world health` line: on flat ground
+        // none can happen, so a count there is a modified client or a
+        // ground the two sides disagree on; on hills a key held into a
+        // cliff counts too (a Move carries the input, not what the body
+        // managed). Then the ground under the new XZ: the body follows it
+        // down as far as its own floor snap reaches, onto a floor only;
+        // past that, or onto a face it cannot stand on, it has left the
+        // ground and begins to fall (fall.rs). A standing player is held
+        // the same way, so a teleport or a load never leaves one in the
+        // air.
+        let step = terrain.player_step(before, dx, dz);
+        if step.refused {
+            tick_health.record_slope_refusal();
+        }
+        // Then what stands on the ground (world/obstacles.rs): the step
+        // the terrain allowed is turned aside or stopped by a trunk, a
+        // rock or a wall, the body sliding along it as the client's does.
+        // The server takes the step itself, so a client that ignores its
+        // own obstacles is held at the server's. A step turned onto a face
+        // the slope rule forbids is not taken (a rock at a cliff's foot
+        // must not push a body up the cliff). A standing body is asked
+        // too: one found inside a solid (the scenery changed under it) is
+        // put out at the nearest free point, slope rule or not, since
+        // that is a placement and not a step. Nor is a step turned past
+        // the plate's edge taken (the step itself was already held there,
+        // `Terrain::player_step`); a body put out of a solid at the edge
+        // is put out on the plate.
+        let mut to = step.pos;
+        let walked = obstacles.resolve(P2::of(before), P2::of(step.pos), BODY_RADIUS);
+        if walked.deflected {
+            let off_the_plate = terrain.leaves_plate(before, walked.x, walked.z);
+            let (ax, az) = terrain.hold_to_plate(before, walked.x, walked.z);
+            let aside = Vec3f {
+                x: ax,
+                y: before.y,
+                z: az,
+            };
+            to = if obstacles.is_free(P2::of(before), BODY_RADIUS)
+                && (off_the_plate || !terrain.slope_ok(before, aside))
+            {
+                terrain.ground_vec(before)
+            } else {
+                terrain.ground_vec(aside)
+            };
+        }
+        let (y, landing) = fall::vertical_step(
+            &mut conn.vertical,
+            before.y,
+            to.y,
+            fall::is_floor(terrain.gradient(to.x, to.z)),
+            before.xz_distance_to(to),
+            dt,
+        );
+        conn.pos = Vec3f {
+            x: to.x,
+            y,
+            z: to.z,
+        };
+        if let Some(landing) = landing {
+            land(&mut *server, client_id, conn, landing, now);
+        }
+    }
+}
+
 pub(super) fn run_movement(
     world: &mut WorldState,
     _q: &mut Intents,
@@ -63,7 +269,6 @@ pub(super) fn run_movement(
         tick_health,
         ..
     } = world;
-    let obstacles = terrain.obstacles();
     // 5. Integrate movement intent exactly once per tick. The Move
     //    handler stores the latest direction on the connection; we
     //    advance position here so the rate is bound to wall-clock
@@ -79,197 +284,17 @@ pub(super) fn run_movement(
     // a mutable borrow on `connections` while also needing it for
     // the fan-out reads.
     let mut cell_changes: Vec<(ClientId, (i32, i32), (i32, i32))> = Vec::new();
-    // Linkdead bodies are frozen: they stay in `connections` (vulnerable)
-    // but read no direction, or a body that dropped mid-run would keep
-    // drifting through the world for the whole linger window. One that
-    // dropped in mid-air still falls and lands (fall.rs; the fall design's
-    // ledger, row 4): pulling the cable is no way out of a fall.
     for (client_id, conn) in connections.iter_mut().filter(|(_, c)| c.ready) {
-        let dir = match conn.last_move_received {
-            Some(t)
-                if conn.linkdead_since.is_none()
-                    && now.duration_since(t) < STALE_MOVE_THRESHOLD =>
-            {
-                conn.latest_direction
-            }
-            _ => Vec3f::ZERO,
-        };
-        // Track 6: any non-zero move auto-stands the connection. The
-        // client side of regen.gd already does this for the local
-        // player; the server mirrors it so a Sit intent dropped on
-        // the wire doesn't leave the server thinking the player is
-        // seated while they're running around.
-        // (Only a GM in flight ever carries a vertical; it stands them too.)
-        if dir.x != 0.0 || dir.y != 0.0 || dir.z != 0.0 {
-            conn.is_sitting = false;
-            // Moving ends a feign death (standing up) and a hide (active
-            // skills): the mobs that forgot or never noticed the player
-            // may notice them now.
-            if buffs::end_on_move(&mut conn.active_buffs) {
-                handlers::fan_out_buff_snapshot(&mut *server, in_world_recipients_now, conn);
-            }
-        }
-        // The server decides the speed (RUN_SPEED's note): its own speed
-        // buff (Spirit of Wolf, Selos' Melody), snare (floored at 10% so
-        // the player can still inch along) and encumbrance. The weight
-        // is only worked out for a player who is actually moving, on foot (a
-        // flier's speed is its own, below).
-        let speed = if !conn.is_flying() && (dir.x != 0.0 || dir.z != 0.0) {
-            let speed_buff = buffs::speed_mult(&conn.active_buffs);
-            let snare = buffs::snare_amount(&conn.active_buffs);
-            let snare_mult = (1.0 - snare).max(0.1);
-            let (load_mult, _) = crate::world::encumbrance::for_conn(conn);
-            RUN_SPEED * speed_buff * snare_mult * load_mult
-        } else {
-            0.0
-        };
-        let before = conn.pos;
-        let (dx, dz) = (dir.x * speed * dt, dir.z * speed * dt);
-        if conn.hp <= 0.0 || conn.death_processed {
-            // The dead lie on the ground where they are (the death lock holds
-            // their Moves); a body killed in the air stops falling, its corpse
-            // already on the ground below it. Death ends a GM's flight; the
-            // client ends its own on the death screen.
-            conn.vertical = fall::Vertical::default();
-            conn.end_flight();
-            conn.pos = terrain.ground_vec(before);
-        } else if let Some(flight) = conn.flight.as_mut() {
-            // GM flight (docs/design/handoff_gm_flight.md): three dimensions
-            // at the flier's own speed (the boost is the direction's length),
-            // untouched by speed buffs, snare or encumbrance (Minecraft's
-            // Speed effect does not touch flight either). No slope rule and
-            // no fall: the body is held above the server's own ground, on the
-            // plate and under the ceiling, the same clamps the client's body
-            // applies to itself. Nothing is counted as a slope refusal.
-            let reach = flight.speed * dt;
-            let (x, z) = terrain.clamp_to_plate(before.x + dir.x * reach, before.z + dir.z * reach);
-            let ground = terrain.ground(x, z);
-            let ceiling = crate::world::FLY_CEILING.max(ground);
-            let y = (before.y + dir.y * reach).clamp(ground, ceiling);
-            flight.ground_y = ground;
-            conn.vertical = fall::Vertical::default();
-            conn.pos = Vec3f { x, y, z };
-        } else if conn.vertical.airborne {
-            // In the air the body keeps its heading at its ground speed: no
-            // slope under it to shrink the step or to refuse it. Ground it
-            // would be under by the end of this tick is met two ways. A face
-            // too steep to stand on is a wall: the body slides down it, as the
-            // client's body slides off one, onto the first floor the slide
-            // reaches, so it lands only on ground it can stand on (or rests
-            // against the face for a tick, the fall still open). A floor
-            // above the body blocks the step: the body holds its place and
-            // falls on there. The plate's edge holds a falling body as it
-            // holds a walking one (`Terrain::hold_to_plate`): it comes down
-            // at the edge, on the map.
-            let (mut x, mut z) = terrain.hold_to_plate(before, before.x + dx, before.z + dz);
-            let falling_to = fall::next_height(&conn.vertical, before.y, dt);
-            let met = terrain.ground(x, z);
-            if met > falling_to && !fall::is_floor(terrain.gradient(x, z)) {
-                (x, z) = terrain.slide_clear(x, z, falling_to, fall::floor_tan());
-            } else if met > before.y {
-                (x, z) = (before.x, before.z);
-            }
-            // What stands on the ground is a column of any height
-            // (world/obstacles.rs): a falling body is turned aside by it as a
-            // walking one is, so it comes down beside a trunk or a house and
-            // never inside one. Turned onto ground above it, it holds its place.
-            let walked = obstacles.resolve(P2::of(before), P2::new(x, z), BODY_RADIUS);
-            if walked.deflected {
-                (x, z) = if terrain.ground(walked.x, walked.z) > before.y {
-                    (before.x, before.z)
-                } else {
-                    (walked.x, walked.z)
-                };
-            }
-            // A slide down a face or a turn round a trunk that would carry
-            // the body past the plate's edge ends at the edge, or where the
-            // body is when the ground at the edge stands above it.
-            if terrain.leaves_plate(before, x, z) {
-                let (hx, hz) = terrain.hold_to_plate(before, x, z);
-                (x, z) = if terrain.ground(hx, hz) > before.y {
-                    (before.x, before.z)
-                } else {
-                    (hx, hz)
-                };
-            }
-            let to = Vec3f { x, y: before.y, z };
-            let (y, landing) = fall::vertical_step(
-                &mut conn.vertical,
-                before.y,
-                terrain.ground(x, z),
-                fall::is_floor(terrain.gradient(x, z)),
-                before.xz_distance_to(to),
-                dt,
-            );
-            conn.pos = Vec3f { x, y, z };
-            if let Some(landing) = landing {
-                land(&mut *server, *client_id, conn, landing, now);
-            }
-        } else {
-            // The step as the client's body takes it (the height model):
-            // shorter up a slope, refused up a face too steep to climb. A
-            // refusal is counted for the `world health` line: on flat ground
-            // none can happen, so a count there is a modified client or a
-            // ground the two sides disagree on; on hills a key held into a
-            // cliff counts too (a Move carries the input, not what the body
-            // managed). Then the ground under the new XZ: the body follows it
-            // down as far as its own floor snap reaches, onto a floor only;
-            // past that, or onto a face it cannot stand on, it has left the
-            // ground and begins to fall (fall.rs). A standing player is held
-            // the same way, so a teleport or a load never leaves one in the
-            // air.
-            let step = terrain.player_step(before, dx, dz);
-            if step.refused {
-                tick_health.record_slope_refusal();
-            }
-            // Then what stands on the ground (world/obstacles.rs): the step
-            // the terrain allowed is turned aside or stopped by a trunk, a
-            // rock or a wall, the body sliding along it as the client's does.
-            // The server takes the step itself, so a client that ignores its
-            // own obstacles is held at the server's. A step turned onto a face
-            // the slope rule forbids is not taken (a rock at a cliff's foot
-            // must not push a body up the cliff). A standing body is asked
-            // too: one found inside a solid (the scenery changed under it) is
-            // put out at the nearest free point, slope rule or not, since
-            // that is a placement and not a step. Nor is a step turned past
-            // the plate's edge taken (the step itself was already held there,
-            // `Terrain::player_step`); a body put out of a solid at the edge
-            // is put out on the plate.
-            let mut to = step.pos;
-            let walked = obstacles.resolve(P2::of(before), P2::of(step.pos), BODY_RADIUS);
-            if walked.deflected {
-                let off_the_plate = terrain.leaves_plate(before, walked.x, walked.z);
-                let (ax, az) = terrain.hold_to_plate(before, walked.x, walked.z);
-                let aside = Vec3f {
-                    x: ax,
-                    y: before.y,
-                    z: az,
-                };
-                to = if obstacles.is_free(P2::of(before), BODY_RADIUS)
-                    && (off_the_plate || !terrain.slope_ok(before, aside))
-                {
-                    terrain.ground_vec(before)
-                } else {
-                    terrain.ground_vec(aside)
-                };
-            }
-            let (y, landing) = fall::vertical_step(
-                &mut conn.vertical,
-                before.y,
-                to.y,
-                fall::is_floor(terrain.gradient(to.x, to.z)),
-                before.xz_distance_to(to),
-                dt,
-            );
-            conn.pos = Vec3f {
-                x: to.x,
-                y,
-                z: to.z,
-            };
-            if let Some(landing) = landing {
-                land(&mut *server, *client_id, conn, landing, now);
-            }
-        }
+        move_body(
+            &mut *server,
+            *client_id,
+            conn,
+            terrain,
+            tick_health,
+            now,
+            dt,
+            in_world_recipients_now,
+        );
 
         // Track 7: detect cell boundary crossing.
         let new_cell = aoi::cell_for(conn.pos.x, conn.pos.z);

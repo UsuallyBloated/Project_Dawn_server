@@ -99,6 +99,12 @@ use trading::trade_locked;
 // The item-vault step on its own, for the bank soak (world/fuzzing.rs).
 #[cfg(any(test, feature = "fuzzing"))]
 pub(in crate::world) use banking::{run_item_bank_ops, BankOp};
+// One body's movement step and the two GM commands that put a body in the
+// air, for the walk soak (world/fuzzing.rs).
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) use intake::{apply_fling, apply_fly};
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) use movement::run_body_step;
 
 /// Wall-clock unix seconds (the logout stamp for NO RENT items; the ledger's
 /// rows are stamped by the same clock).

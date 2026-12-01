@@ -1,8 +1,9 @@
 //! Random client input through the server's real code, to find what a client
-//! could break before a player does. Two parts: random messages through the
-//! message handler (a panic there is the finding), and random sittings at the
+//! could break before a player does. Three parts: random messages through the
+//! message handler (a panic there is the finding), random sittings at the
 //! banker through the item-vault step, held to the rule that no item is made
-//! or lost (further down). Two users: the `cargo fuzz` targets (the `fuzz/`
+//! or lost, and random walks through the movement step, held to the rules of
+//! where a body may be (both further down). Two users: the `cargo fuzz` targets (the `fuzz/`
 //! crate at the repository root, `fuzzing` feature) and the soak tests below,
 //! which run in every `cargo test`. Compiled for those only, so none of this
 //! reaches the server that is deployed. A panic in the handler would drop the
@@ -10,12 +11,17 @@
 //! that the whole server went down; a panic in a tick step still ends the
 //! world loop.
 
+use super::connection::{PerConnection, Vec3f};
 use super::inventory::{self, ItemVault, PlayerInventory, VaultKind};
-use super::tick::{run_item_bank_ops, BankOp};
-use super::{connection::PerConnection, handlers, items};
+use super::obstacles::{Obstacles, Prism, BODY_RADIUS, P2, PIECE_STRETCH};
+use super::terrain::{Terrain, SLOPE_LIMIT_DEG, SLOPE_SLACK};
+use super::tick::{apply_fling, apply_fly, run_body_step, run_item_bank_ops, BankOp};
+use super::{fall, handlers, items};
+use super::{FLY_BOOST, FLY_CEILING, RUN_SPEED, STALE_MOVE_THRESHOLD, TICK_DT};
 use crate::db::{BankItemRow, InventoryRow};
-use protocol::world::Coins;
+use protocol::world::{ClientWorldMsg, Coins, Vec3};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 const CLIENT: renet::ClientId = 1;
@@ -544,6 +550,712 @@ pub fn bank_sitting(data: &[u8]) -> SittingReport {
     report
 }
 
+// ---------------------------------------------------------------------------
+// The walk: one body's movement step under random input.
+//
+// The Move handler only stores a direction; the step that takes it
+// (tick/movement.rs) is where a body is moved, so it is where a client could
+// be let off the map, through a wall, up a cliff, or down one unhurt. A walk
+// builds a small ground from the input's bytes (shelves, hills, cliffs, with
+// solids standing on it and at its edge), stands a GM on it as a login would,
+// then plays ticks: Moves through the real handler (any direction a client
+// could put on the wire), silences, flight on and off, flings, a death and a
+// respawn, a dropped link. Every tick is held to the rules in `Walk::tick`.
+// A failed assertion is the finding.
+// ---------------------------------------------------------------------------
+
+/// The most ticks one walk plays (twelve seconds of the world).
+const MAX_WALK_TICKS: u32 = 240;
+/// Slack on a height or a distance compared as floats.
+const WALK_EPS: f32 = 0.001;
+
+/// What a walk counted, for the soak's own check that it went where the rules
+/// bite.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct WalkReport {
+    /// Ticks played.
+    pub ticks: usize,
+    /// Ticks a body on the ground moved.
+    pub steps: usize,
+    /// Steps the slope rule refused.
+    pub refused: usize,
+    /// Moving ticks that ended on the plate's very edge.
+    pub at_edge: usize,
+    /// Moving ticks on the ground that ended touching a solid.
+    pub beside_solid: usize,
+    /// Ticks begun in the air.
+    pub airborne: usize,
+    /// Landings that cost hit points.
+    pub hard_landings: usize,
+    /// Ticks in flight.
+    pub flown: usize,
+    /// Ticks a dead body lay where it died.
+    pub dead: usize,
+}
+
+/// What the walk's own bookkeeping knows of a fall in progress: the height it
+/// began at and whether it costs anything. Kept apart from the server's
+/// `Vertical`, so a fall the server forgot, shortened or forgave shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FallBook {
+    from_y: f32,
+    harmless: bool,
+}
+
+/// The design's cost of a landing (docs/design/server_fall_damage.md):
+/// nothing up to the safe drop, all of max HP from the lethal one, linear
+/// between, never less than a point once it hurts.
+fn landing_cost(drop: f32, max_hp: f32) -> f32 {
+    let share = ((drop - fall::SAFE_DROP) / (fall::LETHAL_DROP - fall::SAFE_DROP)).clamp(0.0, 1.0);
+    if share <= 0.0 {
+        return 0.0;
+    }
+    (share * max_hp).round().max(1.0)
+}
+
+/// A small ground: a grid of two to six cells a side, shaped one of six ways
+/// (a shelf, gentle ground, hills with faces among them, cliffs and terraces,
+/// anything at all, steps), raised over a floor it may dip under. The origin
+/// and the cell are multiples that add up exactly, as every ground in use
+/// does (`Terrain::clamp_to_plate`'s note).
+fn draw_ground(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Terrain> {
+    let grid = u.int_in_range(2..=6usize)?;
+    let cell = *u.choose(&[0.5f32, 1.0, 2.0, 4.0, 5.0, 10.0])?;
+    let ox = cell * f32::from(u.int_in_range(-8..=8i8)?);
+    let oz = cell * f32::from(u.int_in_range(-8..=8i8)?);
+    let oy = *u.choose(&[0.0f32, 0.0, -3.0, 12.5])?;
+    let floor = oy + *u.choose(&[0.0f32, 0.0, -2.0, 1.5])?;
+    let style = u.int_in_range(0..=5u8)?;
+    let base = f32::from(u.int_in_range(0..=40u8)?) * 0.5;
+    let count = (grid + 1) * (grid + 1);
+    let mut heights = Vec::with_capacity(count);
+    for _ in 0..count {
+        heights.push(match style {
+            0 => base,
+            // Up to 22 degrees between neighbours.
+            1 => base + f32::from(u.int_in_range(0..=8u8)?) * cell * 0.05,
+            // Up to 58: floors, and faces where two rises meet.
+            2 => base + f32::from(u.int_in_range(0..=8u8)?) * cell * 0.2,
+            // Cliffs and terraces.
+            3 => {
+                if u.ratio(1u8, 3u8)? {
+                    base + cell * f32::from(u.int_in_range(2..=12u8)?)
+                } else {
+                    base
+                }
+            }
+            // Anything, some of it under the floor.
+            4 => f32::from(u.int_in_range(-20..=120i16)?) * 0.5,
+            // Steps of 37, 56 and 66 degrees: either side of both limits.
+            _ => base + f32::from(u.int_in_range(0..=3u8)?) * cell * 0.75,
+        });
+    }
+    let terrain = Terrain::from_heights(grid, cell, [ox, oy, oz], floor, heights)
+        .map_err(|_| arbitrary::Error::IncorrectFormat)?;
+    let obstacles = draw_obstacles(u, &terrain)?;
+    Ok(terrain.with_obstacles(Arc::new(obstacles)))
+}
+
+/// A point on the ground's plate or just off it, in sixteenths of its width.
+fn draw_point(u: &mut arbitrary::Unstructured, terrain: &Terrain) -> arbitrary::Result<(f32, f32)> {
+    let (min_x, min_z) = terrain.min_corner();
+    let extent = terrain.grid_size() as f32 * terrain.cell_size();
+    let x = min_x + extent * f32::from(u.int_in_range(-2..=18i8)?) / 16.0;
+    let z = min_z + extent * f32::from(u.int_in_range(-2..=18i8)?) / 16.0;
+    Ok((x, z))
+}
+
+/// Up to five solids, boxes and columns, anywhere on the plate and across its
+/// edge.
+fn draw_obstacles(
+    u: &mut arbitrary::Unstructured,
+    terrain: &Terrain,
+) -> arbitrary::Result<Obstacles> {
+    let count = *u.choose(&[0usize, 0, 1, 2, 3, 5])?;
+    let mut prisms = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (cx, cz) = draw_point(u, terrain)?;
+        let size = f32::from(u.int_in_range(1..=12u8)?) * 0.25;
+        prisms.push(if u.arbitrary()? {
+            let depth = f32::from(u.int_in_range(1..=12u8)?) * 0.25;
+            Prism::rect(cx - size, cz - depth, cx + size, cz + depth, 0.0, 3.0)
+        } else {
+            Prism::round(cx, cz, size, u.int_in_range(3..=8usize)?, 0.0, 3.0)
+        });
+    }
+    Ok(Obstacles::from_prisms(&prisms).unwrap_or_else(|_| Obstacles::empty()))
+}
+
+/// A Move's direction: mostly one of sixteen ways round the compass at a run,
+/// a walk or a creep; sometimes nothing, something huge, something with a
+/// vertical in it, or any three floats at all.
+fn draw_direction(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Vec3> {
+    Ok(match u.int_in_range(0..=19u8)? {
+        0..=15 => {
+            let angle = std::f32::consts::TAU * f32::from(u.int_in_range(0..=15u8)?) / 16.0;
+            let length = *u.choose(&[1.0f32, 1.0, 1.0, 0.5, 0.05])?;
+            Vec3 {
+                x: angle.cos() * length,
+                y: 0.0,
+                z: angle.sin() * length,
+            }
+        }
+        16 => Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        17 => {
+            let big = *u.choose(&[1.0e6f32, -1.0e6, 3.0e38, -3.0e38, 2.0, -2.0])?;
+            Vec3 {
+                x: big,
+                y: 0.0,
+                z: *u.choose(&[0.0f32, 1.0, -1.0e6, 3.0e38])?,
+            }
+        }
+        18 => Vec3 {
+            x: *u.choose(&[0.0f32, 1.0, -1.0])?,
+            y: *u.choose(&[1.0f32, -1.0, 2.0, -2.0, 1.0e6])?,
+            z: *u.choose(&[0.0f32, 1.0, -1.0])?,
+        },
+        _ => Vec3 {
+            x: u.arbitrary()?,
+            y: u.arbitrary()?,
+            z: u.arbitrary()?,
+        },
+    })
+}
+
+/// A Move's facing and jump flag: any angle, now and then no number at all
+/// (the handler drops that Move whole).
+fn draw_facing(u: &mut arbitrary::Unstructured) -> arbitrary::Result<(f32, bool)> {
+    let yaw = match u.int_in_range(0..=9u8)? {
+        0..=7 => f32::from(u.int_in_range(-64..=64i8)?) * 0.1,
+        8 => *u.choose(&[1.0e30f32, -1.0e30, f32::NAN, f32::INFINITY])?,
+        _ => u.arbitrary()?,
+    };
+    Ok((yaw, u.ratio(1u8, 8u8)?))
+}
+
+fn draw_fly_line(u: &mut arbitrary::Unstructured) -> arbitrary::Result<String> {
+    Ok(u.choose(&[
+        "fly",
+        "fly 1",
+        "fly 25",
+        "fly 100",
+        "fly 7.5",
+        "fly 60",
+        "fly 0",
+        "fly 1e9",
+        "fly nan",
+        "fly -3",
+        "fly inf",
+        " fly  12 ",
+    ])?
+    .to_string())
+}
+
+fn draw_fling_height(u: &mut arbitrary::Unstructured) -> arbitrary::Result<f32> {
+    Ok(match u.int_in_range(0..=9u8)? {
+        // Mostly inside the safe drop and the lethal one, either side of each.
+        0..=6 => f32::from(u.int_in_range(1..=100u8)?) * 0.5,
+        7 => f32::from(u.int_in_range(40..=100u8)?),
+        8 => *u.choose(&[0.0f32, -5.0, 100.5, 1.0e9, f32::NAN, f32::INFINITY])?,
+        _ => u.arbitrary()?,
+    })
+}
+
+/// One body on one ground, and what the walk itself knows about it.
+struct Walk {
+    server: renet::RenetServer,
+    conn: PerConnection,
+    terrain: Terrain,
+    started: Instant,
+    tick: u32,
+    sequence: u32,
+    fall: Option<FallBook>,
+    report: WalkReport,
+}
+
+impl Walk {
+    fn now(&self) -> Instant {
+        self.started + TICK_DT * self.tick
+    }
+
+    /// Put the body somewhere as the server does (a login, a respawn): clear
+    /// of every solid, on the ground, standing.
+    fn place(&mut self, x: f32, z: f32) {
+        let at = Vec3f { x, y: 0.0, z };
+        let dest = self.terrain.obstacles().place(&self.terrain, at);
+        self.conn.teleport_to(dest);
+        self.fall = None;
+    }
+
+    /// One client message through the real handler, and the two outcomes that
+    /// put a body in the air applied as the tick's intake applies them.
+    fn hear(&mut self, msg: ClientWorldMsg) {
+        let now = self.now();
+        let at = self.conn.pos;
+        let outcome = handlers::handle_message(&mut self.server, &mut self.conn, CLIENT, msg, now);
+        // The handler stores what was asked and moves nobody: a body moves
+        // once a tick, in the movement step, however many Moves arrive.
+        let pos = self.conn.pos;
+        assert!(
+            pos.x == at.x && pos.y == at.y && pos.z == at.z,
+            "a message moved the body from {at:?} to {pos:?}"
+        );
+        let yaw = self.conn.yaw;
+        assert!(
+            (-std::f32::consts::PI..=std::f32::consts::PI).contains(&yaw),
+            "a facing of {yaw}"
+        );
+        match outcome {
+            handlers::Outcome::FlyIntent { speed, .. } => {
+                apply_fly(
+                    &mut self.server,
+                    CLIENT,
+                    &mut self.conn,
+                    &self.terrain,
+                    speed,
+                );
+                // In flight there is no fall; let go, the drop costs nothing.
+                self.fall = match speed {
+                    Some(_) => None,
+                    None => Some(FallBook {
+                        from_y: self.conn.pos.y,
+                        harmless: true,
+                    }),
+                };
+            }
+            handlers::Outcome::DevFlingIntent { height, .. } => {
+                assert!(
+                    height.is_finite() && height > 0.0 && height <= handlers::MAX_FLING_HEIGHT,
+                    "the handler passed a fling of {height}"
+                );
+                let falling = self.fall;
+                apply_fling(&mut self.server, CLIENT, &mut self.conn, height);
+                // The fling's fall costs what it costs, from its top, or from
+                // where a fall already under way began if that was higher.
+                let top = self.conn.pos.y;
+                self.fall = Some(FallBook {
+                    from_y: falling.map_or(top, |f| f.from_y.max(top)),
+                    harmless: false,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn send_move(&mut self, direction: Vec3, facing: (f32, bool), fresh_sequence: bool) {
+        if fresh_sequence {
+            self.sequence += 1;
+        }
+        self.hear(ClientWorldMsg::Move {
+            sequence: self.sequence,
+            direction,
+            jumping: facing.1,
+            yaw: facing.0,
+        });
+    }
+
+    /// One tick of the movement step, held to its rules.
+    ///
+    /// Every body: its position is a number; one that stood on the plate is
+    /// still on it; it is never under the ground; moving heals nobody.
+    /// The dead lie still on the ground.
+    /// A flier goes no further than its speed and boost, stays between the
+    /// ground and the ceiling, and neither falls nor is hurt.
+    /// On the ground: a body that touched no solid touches none after, goes
+    /// no further than a run (and nowhere on no input), climbs nothing past
+    /// the slope limit, follows the ground down only onto a floor and only as
+    /// far as its snap, and otherwise has left the ground from the height it
+    /// stood at.
+    /// In the air: it never rises, never ends inside a solid, and its fall
+    /// stays the fall the walk's own book has; it lands only on a floor, for
+    /// exactly the design's cost of the height fallen (nothing, let go by
+    /// `fly off`).
+    fn tick(&mut self) {
+        let now = self.now();
+        let terrain = &self.terrain;
+        let obstacles = terrain.obstacles();
+        let before = self.conn.pos;
+        let hp_before = self.conn.hp;
+        let vertical_before = self.conn.vertical;
+        let flight_before = self.conn.flight;
+        let dead = self.conn.hp <= 0.0 || self.conn.death_processed;
+        let on_plate_before = terrain.on_plate(before.x, before.z);
+        let free_before = obstacles.is_free(P2::of(before), BODY_RADIUS);
+        let heard = self.conn.linkdead_since.is_none()
+            && self
+                .conn
+                .last_move_received
+                .is_some_and(|t| now.duration_since(t) < STALE_MOVE_THRESHOLD);
+        let dir = if heard {
+            self.conn.latest_direction
+        } else {
+            Vec3f::ZERO
+        };
+        let run = (dir.x * dir.x + dir.z * dir.z).sqrt();
+        let n = self.tick;
+
+        // The state the tick begins in is itself held to rules.
+        let booked = self.fall;
+        assert_eq!(
+            booked.is_some(),
+            vertical_before.airborne,
+            "tick {n}: is {before:?} falling? The server has {vertical_before:?}, the walk {booked:?}"
+        );
+        if let Some(book) = booked {
+            assert!(
+                book.from_y == vertical_before.from_y && book.harmless == vertical_before.harmless,
+                "tick {n}: the fall is not the one that began ({vertical_before:?}, {book:?})"
+            );
+        }
+        if !dead && flight_before.is_none() {
+            assert!(
+                self.conn.latest_direction.y == 0.0
+                    && self.conn.latest_direction.length() <= 1.0 + 1e-5,
+                "tick {n}: on foot with a stored direction of {:?}",
+                self.conn.latest_direction
+            );
+            if !vertical_before.airborne {
+                assert!(
+                    (before.y - terrain.ground(before.x, before.z)).abs() <= WALK_EPS,
+                    "tick {n}: a body on the ground at {before:?} is not standing on it ({})",
+                    terrain.ground(before.x, before.z)
+                );
+            }
+        }
+
+        let dt = TICK_DT.as_secs_f32();
+        let refused = run_body_step(&mut self.server, CLIENT, &mut self.conn, terrain, now, dt);
+        let after = self.conn.pos;
+        let hp = self.conn.hp;
+        let vertical = self.conn.vertical;
+        let moved = before.xz_distance_to(after);
+        // Said only when a rule breaks: the tick, and the ground it broke on.
+        let what = || {
+            format!(
+                "tick {n}: from {before:?} with {dir:?} to {after:?}
+on {terrain:?}"
+            )
+        };
+
+        assert!(
+            after.x.is_finite() && after.y.is_finite() && after.z.is_finite(),
+            "a position that is not a number, {}",
+            what()
+        );
+        if on_plate_before {
+            assert!(
+                terrain.on_plate(after.x, after.z),
+                "a body left the plate it stood on, {}",
+                what()
+            );
+        }
+        let ground = terrain.ground(after.x, after.z);
+        assert!(
+            after.y >= ground - WALK_EPS,
+            "a body under the ground ({ground}), {}",
+            what()
+        );
+        assert!(
+            hp <= hp_before,
+            "moving healed {hp_before} to {hp}, {}",
+            what()
+        );
+        let floor = fall::is_floor(terrain.gradient(after.x, after.z));
+
+        self.report.ticks += 1;
+        if dead {
+            self.report.dead += 1;
+            assert!(
+                after.x == before.x && after.z == before.z && after.y == ground,
+                "the dead moved, {}",
+                what()
+            );
+            assert!(
+                !vertical.airborne && self.conn.flight.is_none() && hp == hp_before,
+                "the dead fall, fly or are hurt, {}",
+                what()
+            );
+            self.fall = None;
+        } else if let Some(flight) = flight_before {
+            self.report.flown += 1;
+            if on_plate_before {
+                let reach = flight.speed * FLY_BOOST * dt;
+                assert!(
+                    moved <= reach * 1.0001 + WALK_EPS,
+                    "a flier went {moved} m, further than its {reach}, {}",
+                    what()
+                );
+            }
+            assert!(
+                after.y <= FLY_CEILING.max(ground) + WALK_EPS,
+                "a flier above the ceiling, {}",
+                what()
+            );
+            assert!(
+                self.conn.flight.is_some_and(|f| f.ground_y == ground),
+                "a flier stopped, or its saved ground is not {ground}: {:?}, {}",
+                self.conn.flight,
+                what()
+            );
+            assert!(
+                vertical == fall::Vertical::default() && hp == hp_before,
+                "a flier falls or is hurt, {}",
+                what()
+            );
+        } else if vertical_before.airborne {
+            self.report.airborne += 1;
+            assert!(
+                after.y <= before.y + WALK_EPS,
+                "a falling body rose, {}",
+                what()
+            );
+            if free_before {
+                assert!(
+                    obstacles.is_free(P2::of(after), BODY_RADIUS),
+                    "a falling body ended inside a solid, {}",
+                    what()
+                );
+            }
+            if vertical.airborne {
+                assert!(hp == hp_before, "hurt in the air, {}", what());
+                assert!(
+                    vertical.from_y == vertical_before.from_y
+                        && vertical.harmless == vertical_before.harmless,
+                    "the fall changed in the air ({vertical_before:?} to {vertical:?}), {}",
+                    what()
+                );
+            } else {
+                assert!(
+                    (after.y - ground).abs() <= WALK_EPS && floor,
+                    "landed on what is no floor, {}",
+                    what()
+                );
+                let cost = match self.fall.take() {
+                    Some(book) if !book.harmless => {
+                        landing_cost((book.from_y - after.y).max(0.0), self.conn.max_hp)
+                    }
+                    _ => 0.0,
+                };
+                assert!(
+                    hp == (hp_before - cost).max(0.0),
+                    "a landing that should cost {cost} took {hp_before} to {hp}, {}",
+                    what()
+                );
+                if cost > 0.0 {
+                    self.report.hard_landings += 1;
+                }
+            }
+        } else {
+            let step = RUN_SPEED * dt * run;
+            if free_before {
+                assert!(
+                    moved <= step * PIECE_STRETCH + 0.01,
+                    "a body went {moved} m on a step of {step}, {}",
+                    what()
+                );
+                if step == 0.0 {
+                    assert!(moved == 0.0, "a body moved on no input, {}", what());
+                }
+                assert!(
+                    obstacles.is_free(P2::of(after), BODY_RADIUS),
+                    "a body walked into a solid, {}",
+                    what()
+                );
+            }
+            assert!(hp == hp_before, "hurt by a step, {}", what());
+            if vertical.airborne {
+                assert!(
+                    vertical.from_y == before.y && !vertical.harmless,
+                    "a body left the ground with the fall {vertical:?}, {}",
+                    what()
+                );
+                assert!(
+                    after.y <= before.y + WALK_EPS,
+                    "a body left the ground upward, {}",
+                    what()
+                );
+                self.fall = Some(FallBook {
+                    from_y: before.y,
+                    harmless: false,
+                });
+            } else {
+                assert!(
+                    (after.y - ground).abs() <= WALK_EPS,
+                    "a body on the ground is not standing on it ({ground}), {}",
+                    what()
+                );
+                if after.y > before.y {
+                    if free_before {
+                        let limit = SLOPE_LIMIT_DEG.to_radians().tan() * (1.0 + SLOPE_SLACK);
+                        assert!(
+                            after.y - before.y <= moved * limit + WALK_EPS,
+                            "a step climbed steeper than the slope limit, {}",
+                            what()
+                        );
+                        let (gx, gz) = terrain.gradient(after.x, after.z);
+                        assert!(
+                            (gx * gx + gz * gz).sqrt() <= limit + 1e-5,
+                            "a step climbed onto a face, {}",
+                            what()
+                        );
+                    }
+                } else {
+                    assert!(floor, "a body stands on a face, {}", what());
+                    assert!(
+                        before.y - after.y
+                            <= moved * fall::floor_tan() + fall::FLOOR_SNAP_LENGTH + WALK_EPS,
+                        "a body followed the ground down past its snap, {}",
+                        what()
+                    );
+                }
+            }
+            if moved > 0.0 {
+                self.report.steps += 1;
+                if !obstacles.is_free(P2::of(after), BODY_RADIUS + 0.02) {
+                    self.report.beside_solid += 1;
+                }
+            }
+            if refused {
+                self.report.refused += 1;
+            }
+        }
+        if !dead && run > 0.0 && terrain.on_plate(after.x, after.z) {
+            let d = 0.01;
+            let inside = terrain.on_plate(after.x + d, after.z)
+                && terrain.on_plate(after.x - d, after.z)
+                && terrain.on_plate(after.x, after.z + d)
+                && terrain.on_plate(after.x, after.z - d);
+            if !inside {
+                self.report.at_edge += 1;
+            }
+        }
+        // The death sweep, which follows the movement step in a real tick.
+        if self.conn.hp <= 0.0 {
+            self.conn.death_processed = true;
+        }
+        self.tick += 1;
+    }
+}
+
+fn play(u: &mut arbitrary::Unstructured, walk: &mut Walk) -> arbitrary::Result<()> {
+    while walk.tick < MAX_WALK_TICKS && !u.is_empty() {
+        // The dead mostly respawn before long, somewhere: a walk spent lying
+        // dead tests one rule over and over.
+        if walk.conn.death_processed && u.ratio(3u8, 4u8)? {
+            let (x, z) = draw_point(u, &walk.terrain)?;
+            walk.conn.hp = walk.conn.max_hp;
+            walk.conn.death_processed = false;
+            walk.place(x, z);
+        }
+        match u.int_in_range(0..=19u8)? {
+            // A run: the same Move for a while, as a held key sends it.
+            0..=10 => {
+                let direction = draw_direction(u)?;
+                let facing = draw_facing(u)?;
+                for _ in 0..u.int_in_range(1..=30u8)? {
+                    if walk.tick >= MAX_WALK_TICKS {
+                        break;
+                    }
+                    walk.send_move(direction, facing, true);
+                    walk.tick();
+                }
+            }
+            // Several Moves inside one tick, as a client that sends faster
+            // than the world ticks: the body still moves once.
+            11 => {
+                for _ in 0..u.int_in_range(2..=6u8)? {
+                    let direction = draw_direction(u)?;
+                    let facing = draw_facing(u)?;
+                    walk.send_move(direction, facing, true);
+                }
+                walk.tick();
+            }
+            // Silence, past the stale-move threshold some of the time.
+            12 => {
+                for _ in 0..u.int_in_range(1..=14u8)? {
+                    if walk.tick >= MAX_WALK_TICKS {
+                        break;
+                    }
+                    walk.tick();
+                }
+            }
+            13 => {
+                let line = draw_fly_line(u)?;
+                walk.hear(ClientWorldMsg::GmCommand { line });
+                walk.tick();
+            }
+            14 => {
+                walk.hear(ClientWorldMsg::GmCommand {
+                    line: "fly off".to_string(),
+                });
+                walk.tick();
+            }
+            15 | 16 => {
+                let height = draw_fling_height(u)?;
+                walk.hear(ClientWorldMsg::DevFling { height });
+                walk.tick();
+            }
+            // A death where it stands, on the ground, in the air or in flight.
+            17 => {
+                walk.conn.hp = 0.0;
+                walk.tick();
+            }
+            // The link drops, or comes back.
+            18 => {
+                walk.conn.linkdead_since = match walk.conn.linkdead_since {
+                    Some(_) => None,
+                    None => Some(walk.now()),
+                };
+                walk.tick();
+            }
+            // A Move the handler has already seen the number of.
+            _ => {
+                let direction = draw_direction(u)?;
+                let facing = draw_facing(u)?;
+                walk.send_move(direction, facing, false);
+                walk.tick();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A walk built from `data` and played to its end (the fuzz entry). An input
+/// the builder cannot finish a step from just ends there.
+pub fn walk(data: &[u8]) -> WalkReport {
+    let mut input = arbitrary::Unstructured::new(data);
+    let Ok(terrain) = draw_ground(&mut input) else {
+        return WalkReport::default();
+    };
+    let Ok((x, z)) = draw_point(&mut input, &terrain) else {
+        return WalkReport::default();
+    };
+    let mut server = renet::RenetServer::new(super::connection_config());
+    server.add_connection(CLIENT);
+    let started = Instant::now();
+    let mut conn = PerConnection::from_spawn(spawn(), started);
+    conn.ready = true;
+    conn.in_world = true;
+    conn.is_gm = true;
+    let mut walk = Walk {
+        server,
+        conn,
+        terrain,
+        started,
+        tick: 0,
+        sequence: 0,
+        fall: None,
+        report: WalkReport::default(),
+    };
+    walk.place(x, z);
+    let _ = play(&mut input, &mut walk);
+    walk.report
+}
+
 /// A level 20 Human Cleric at the starter spawn with some coin, standing in
 /// for a loaded character.
 pub(crate) fn spawn() -> crate::db::CharacterSpawn {
@@ -659,6 +1371,52 @@ mod tests {
         assert!(
             crossings > 5_000,
             "only {crossings} stacks crossed into or out of a vault"
+        );
+    }
+
+    /// The walk soak: three thousand random walks through the real movement
+    /// step (Moves of any direction through the handler, silences, flight,
+    /// flings, deaths, dropped links, on small random grounds with solids on
+    /// them and at their edges), from a fixed seed. Every tick is held to the
+    /// rules in `Walk::tick`: on the plate, on or above the ground, out of
+    /// every solid, no faster than a run, up no face and down none unhurt, a
+    /// fall costing what its height costs. The coverage-guided run is
+    /// `cargo +nightly fuzz run walk`.
+    #[test]
+    fn random_walks_never_break_the_rules_of_where_a_body_may_be() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x0050_445f_5741_4c4b);
+        let mut buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut total = super::WalkReport::default();
+        for _ in 0..3_000 {
+            buf.clear();
+            buf.resize(96 + (rng.next_u32() as usize) % 600, 0);
+            rng.fill_bytes(&mut buf);
+            let report = super::walk(&buf);
+            total.ticks += report.ticks;
+            total.steps += report.steps;
+            total.refused += report.refused;
+            total.at_edge += report.at_edge;
+            total.beside_solid += report.beside_solid;
+            total.airborne += report.airborne;
+            total.hard_landings += report.hard_landings;
+            total.flown += report.flown;
+            total.dead += report.dead;
+        }
+        // The soak means nothing if the bodies stood still on flat ground:
+        // it has to have walked, been refused, been held at an edge, been
+        // turned by a solid, fallen, landed hard, flown and died, many times.
+        let enough = total.ticks > 500_000
+            && total.steps > 120_000
+            && total.refused > 10_000
+            && total.at_edge > 50_000
+            && total.beside_solid > 6_000
+            && total.airborne > 100_000
+            && total.hard_landings > 1_200
+            && total.flown > 40_000
+            && total.dead > 5_000;
+        assert!(
+            enough,
+            "the walks did not go where the rules bite: {total:?}"
         );
     }
 

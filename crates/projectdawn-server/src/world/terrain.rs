@@ -334,10 +334,47 @@ impl Terrain {
         self.ground_local(snap(lx), snap(lz))
     }
 
+    /// Whether (x, z) is on the plate: within the mesh's extent, its edge
+    /// included, by the mesh's own test (`cell`), so a point on the plate has
+    /// the mesh under it. Never for a coordinate that is not finite.
+    pub fn on_plate(&self, x: f32, z: f32) -> bool {
+        let (lx, lz) = self.local(x, z);
+        let extent = self.extent();
+        lx >= 0.0 && lx <= extent && lz >= 0.0 && lz <= extent
+    }
+
+    /// Whether a move from `from` to (x, z) takes a body off the plate it
+    /// stands on.
+    pub fn leaves_plate(&self, from: Vec3f, x: f32, z: f32) -> bool {
+        self.on_plate(from.x, from.z) && !self.on_plate(x, z)
+    }
+
+    /// Where a body that stood at `from` may be when its step asks for
+    /// (x, z): at the plate's edge if the step would carry it off the plate,
+    /// what is left of the step running along the edge. Past the mesh the
+    /// ground is the floor, on the zone's own ground a drop of the mountains'
+    /// whole height onto land that is no part of the map, where a corpse
+    /// could be reached by nobody (a GM's was, 2026-11-30). The edge holds
+    /// from the inside only: a body already off the plate is left alone and
+    /// is never moved onto it. A target that is not finite holds the body
+    /// where it is.
+    pub fn hold_to_plate(&self, from: Vec3f, x: f32, z: f32) -> (f32, f32) {
+        if !self.leaves_plate(from, x, z) {
+            return (x, z);
+        }
+        if !(x.is_finite() && z.is_finite()) {
+            return (from.x, from.z);
+        }
+        self.clamp_to_plate(x, z)
+    }
+
     /// The nearest point to (x, z) on the plate (the mesh's extent): where a
     /// GM's flight is held, free to cross the mountains to the plate's edge
-    /// and never past it. A coordinate that is not finite comes back as the
-    /// plate's middle.
+    /// and never past it, and where `hold_to_plate` stops a step. A coordinate
+    /// that is not finite comes back as the plate's middle. The result is on
+    /// the mesh (`on_plate`) for an origin and a size that add up exactly, as
+    /// every ground in use does; `the_plates_edge_is_on_the_mesh` holds the
+    /// compiled ground and the test grounds to it.
     pub fn clamp_to_plate(&self, x: f32, z: f32) -> (f32, f32) {
         let half = self.half();
         let hold = |v: f32, mid: f32| {
@@ -448,8 +485,10 @@ impl Terrain {
     /// `tools/probe_ramp_speed.gd`: 3.75 m/s of 5 at 30°). Downhill and
     /// across it keeps its length, as the body does with its floor snap. A
     /// step whose rise breaks the slope rule is refused and the player stays.
-    /// The result stands on the ground, a zero step included, so a teleport
-    /// or a load never leaves a player in the air.
+    /// A step that would carry a body off the plate ends at its edge
+    /// (`hold_to_plate`), under the same slope rule as any other; that is no
+    /// refusal. The result stands on the ground, a zero step included, so a
+    /// teleport or a load never leaves a player in the air.
     pub fn player_step(&self, from: Vec3f, dx: f32, dz: f32) -> Step {
         let here = self.ground_vec(from);
         if !(dx.is_finite() && dz.is_finite()) || (dx == 0.0 && dz == 0.0) {
@@ -471,11 +510,8 @@ impl Terrain {
         } else {
             (dx, dz)
         };
-        let to = Vec3f {
-            x: from.x + dx,
-            y: here.y,
-            z: from.z + dz,
-        };
+        let (x, z) = self.hold_to_plate(from, from.x + dx, from.z + dz);
+        let to = Vec3f { x, y: here.y, z };
         if !self.slope_ok(here, to) {
             return Step {
                 pos: here,
@@ -1006,6 +1042,111 @@ mod tests {
         let pinned = t.player_step(floating, 0.0, 0.0);
         assert!(!pinned.refused);
         assert_eq!(pinned.pos.y, 0.0);
+    }
+
+    /// A plate 10 m square at the origin, 5 m over the floor: what the zone's
+    /// mountains are at the plate's edge, with the floor past them.
+    fn raised_plate() -> Terrain {
+        Terrain::from_heights(2, 5.0, [0.0; 3], 0.0, vec![5.0; 9]).unwrap()
+    }
+
+    /// The find of 2026-11-30: only a flier was held to the plate. A step past
+    /// the mesh's edge was an ordinary step downhill (the ground there is the
+    /// floor), so a body on the edge mountains walked off the map and fell
+    /// their whole height.
+    #[test]
+    fn a_step_off_the_plate_ends_at_its_edge() {
+        let t = raised_plate();
+        // Toward the edge at x = 5: the step is cut there, on the mesh.
+        let held = t.player_step(t.ground_vec(at(4.9, 0.0)), 0.25, 0.0);
+        assert!(!held.refused, "held at the edge is no refusal: {held:?}");
+        assert_eq!((held.pos.x, held.pos.y, held.pos.z), (5.0, 5.0, 0.0));
+        // At the edge, straight out: nowhere to go, and still no refusal.
+        let stays = t.player_step(held.pos, 0.25, 0.0);
+        assert!(!stays.refused, "{stays:?}");
+        assert_eq!((stays.pos.x, stays.pos.y, stays.pos.z), (5.0, 5.0, 0.0));
+        // At an angle: what is left of the step runs along the edge.
+        let along = t.player_step(held.pos, 0.2, 0.2).pos;
+        assert_eq!((along.x, along.y), (5.0, 5.0));
+        assert!((along.z - 0.2).abs() < 1e-6, "{along:?}");
+        // A corner holds both ways.
+        let corner = t.player_step(t.ground_vec(at(4.9, 4.9)), 0.3, 0.3).pos;
+        assert_eq!((corner.x, corner.y, corner.z), (5.0, 5.0, 5.0));
+        // And back in is an ordinary step.
+        let back = t.player_step(held.pos, -0.25, 0.0).pos;
+        assert_eq!((back.x, back.y, back.z), (4.75, 5.0, 0.0));
+    }
+
+    /// The edge holds from the inside only. A body already off the plate walks
+    /// as it always did (the test grounds are patches in an endless floor and
+    /// bodies stand beside them), walks onto the plate freely, and is held
+    /// from then on. Nothing is ever moved onto the plate by the hold.
+    #[test]
+    fn the_plates_edge_holds_from_the_inside_only() {
+        let t = Terrain::flat(2, 5.0, 0.0);
+        assert!(t.on_plate(5.0, -5.0) && t.on_plate(0.0, 0.0));
+        assert!(!t.on_plate(5.001, 0.0) && !t.on_plate(0.0, -5.001));
+        assert!(!t.on_plate(f32::NAN, 0.0) && !t.on_plate(0.0, f32::INFINITY));
+        let (on, outside) = (at(4.0, 0.0), at(8.0, 0.0));
+        assert!(!t.leaves_plate(outside, 9.0, 0.0), "it was never on it");
+        assert!(!t.leaves_plate(on, 4.5, 0.0));
+        assert!(t.leaves_plate(on, 5.5, 0.0));
+        assert_eq!(t.hold_to_plate(on, 3.0, 1.0), (3.0, 1.0));
+        assert_eq!(t.hold_to_plate(on, 9.0, -9.0), (5.0, -5.0));
+        assert_eq!(t.hold_to_plate(outside, 9.0, 0.0), (9.0, 0.0));
+        // A target that is not finite holds the body where it is (flight's
+        // clamp would send it to the plate's middle).
+        assert_eq!(t.hold_to_plate(on, f32::NAN, 0.0), (4.0, 0.0));
+        assert_eq!(t.hold_to_plate(on, 0.0, f32::INFINITY), (4.0, 0.0));
+        // Outside, a step further out is taken whole; a step in crosses the
+        // edge; and from the inside the next step out is held.
+        assert_eq!(t.player_step(outside, 0.25, 0.0).pos.x, 8.25);
+        let inside = t.player_step(at(5.1, 0.0), -0.25, 0.0).pos;
+        assert!((inside.x - 4.85).abs() < 1e-5, "{inside:?}");
+        assert_eq!(t.player_step(inside, 0.5, 0.0).pos.x, 5.0);
+    }
+
+    /// The held point must have the mesh under it: one rounding step past the
+    /// edge and the ground there is the floor, which is the very fall the hold
+    /// is there to prevent. Exact for the compiled ground and for the grounds
+    /// the tests bring (their origins and sizes add up exactly); a ground that
+    /// does not fails here before it reaches a server.
+    #[test]
+    fn the_plates_edge_is_on_the_mesh() {
+        let own = [
+            Terrain::flat(20, 20.0, 0.0),
+            Terrain::from_heights(30, 5.0, [-90.0, 0.0, 100.0], 0.0, vec![0.0; 31 * 31]).unwrap(),
+            Terrain::from_heights(8, 0.5, [-140.0, 0.0, 100.0], 0.0, vec![0.0; 81]).unwrap(),
+            Terrain::from_heights(8, 2.0, [-140.0, 0.0, 100.0], 0.0, vec![0.0; 81]).unwrap(),
+        ];
+        for t in std::iter::once(compiled()).chain(own.iter()) {
+            let half = t.half();
+            let (min_x, min_z) = t.min_corner();
+            let (mid_x, mid_z) = (min_x + half, min_z + half);
+            for (sx, sz) in [
+                (-1.0, -1.0),
+                (-1.0, 0.0),
+                (-1.0, 1.0),
+                (0.0, -1.0),
+                (0.0, 1.0),
+                (1.0, -1.0),
+                (1.0, 0.0),
+                (1.0, 1.0),
+            ] {
+                let (x, z) = t.clamp_to_plate(mid_x + sx * 1.0e6, mid_z + sz * 1.0e6);
+                assert!(
+                    t.on_plate(x, z) && t.mesh_height(x, z).is_some(),
+                    "{}: the edge toward ({sx}, {sz}) is held at ({x}, {z}), off the mesh",
+                    t.describe()
+                );
+                assert!(
+                    (x - (mid_x + sx * half)).abs() < 1e-3
+                        && (z - (mid_z + sz * half)).abs() < 1e-3,
+                    "{}: held at ({x}, {z}), not at the edge",
+                    t.describe()
+                );
+            }
+        }
     }
 
     #[test]

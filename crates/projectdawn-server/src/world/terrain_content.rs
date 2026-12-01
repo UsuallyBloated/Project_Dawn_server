@@ -354,3 +354,59 @@ fn a_gap_in_the_mountains_is_a_way_out() {
         "a corridor to the plate's edge went unseen: {found:#?}"
     );
 }
+
+/// Nobody steps off the plate. The mountains at its edge are reached by a GM's
+/// flight alone, and past the mesh the ground is the floor: before the hold
+/// (`Terrain::hold_to_plate`) a step out from the edge was an ordinary step
+/// downhill, the fall from the mountains' height took every hit point, and the
+/// corpse lay on ground that is no part of the map (a GM's did, 2026-11-30).
+/// From points all round the edge, on it and a little inside it, walkers head
+/// straight out and 45 degrees either side with the real step; every one stays
+/// on the plate with the mesh under its feet.
+#[test]
+fn nobody_steps_off_the_plate() {
+    const STEP: f32 = 0.42;
+    let t = compiled();
+    let half = t.grid_size() as f32 * t.cell_size() * 0.5;
+    let mut walkers = 0usize;
+    let mut bad = Vec::new();
+    let mut along = -half;
+    while along <= half {
+        for (x, z, ox, oz) in [
+            (half, along, 1.0f32, 0.0f32),
+            (-half, along, -1.0, 0.0),
+            (along, half, 0.0, 1.0),
+            (along, -half, 0.0, -1.0),
+        ] {
+            for inset in [0.0f32, 0.3, 3.0] {
+                for turn in [-45f32, 0.0, 45.0] {
+                    walkers += 1;
+                    let (sin, cos) = turn.to_radians().sin_cos();
+                    let (dx, dz) = ((ox * cos - oz * sin) * STEP, (ox * sin + oz * cos) * STEP);
+                    let start = t.ground_vec(Vec3f {
+                        x: x - ox * inset,
+                        y: 0.0,
+                        z: z - oz * inset,
+                    });
+                    let mut p = start;
+                    for _ in 0..40 {
+                        p = t.player_step(p, dx, dz).pos;
+                        if !t.on_plate(p.x, p.z) || t.mesh_height(p.x, p.z) != Some(p.y) {
+                            if bad.len() < 8 {
+                                bad.push(format!(
+                                    "a walker from ({:.1}, {:.1}), {turn} degrees off outward, \
+                                     stood at ({:.2}, {:.2}, {:.2})",
+                                    start.x, start.z, p.x, p.y, p.z
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        along += 37.0;
+    }
+    assert!(walkers > 3000, "only {walkers} walkers round the edge");
+    assert!(bad.is_empty(), "steps off the plate: {bad:#?}");
+}

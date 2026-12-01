@@ -6,7 +6,7 @@
 //! before flight, which pinned every player to the ground.
 
 use crate::common::*;
-use projectdawn_server::world::fall;
+use projectdawn_server::world::{fall, terrain::Terrain};
 
 const ZERO: Vec3 = Vec3 {
     x: 0.0,
@@ -219,7 +219,9 @@ async fn a_gm_flies_where_it_steers_and_lands_unhurt() {
 /// A flier never goes under the ground, past the plate's edge or over the ceiling.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flier_is_held_above_the_ground_on_the_plate_and_under_the_ceiling() {
-    let h = start_both().await;
+    // A plate of the test's own, 400 m across, so its edge is a short flight away
+    // (the harness's own is as wide as the zone).
+    let h = start_with_terrain(Terrain::flat(20, 20.0, 0.0)).await;
     let (mut c, char_id, _max_hp) = gm(&h, "flybound").await;
     let mut seq: u32 = 1;
     let msgs = gm_line_says(&mut c, "fly 100", "You take to the air").await;
@@ -232,7 +234,7 @@ async fn a_flier_is_held_above_the_ground_on_the_plate_and_under_the_ceiling() {
         "held on the ground, not under it: {floor:?}"
     );
 
-    // The harness plate is 400 m, x from -200 to 200: 300 m of boosted flight east.
+    // The plate runs from x = -200 to 200: 300 m of boosted flight east.
     steer(
         &mut c,
         &mut seq,

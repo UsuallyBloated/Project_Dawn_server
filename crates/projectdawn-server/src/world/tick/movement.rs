@@ -158,8 +158,10 @@ pub(super) fn run_movement(
             // reaches, so it lands only on ground it can stand on (or rests
             // against the face for a tick, the fall still open). A floor
             // above the body blocks the step: the body holds its place and
-            // falls on there.
-            let (mut x, mut z) = (before.x + dx, before.z + dz);
+            // falls on there. The plate's edge holds a falling body as it
+            // holds a walking one (`Terrain::hold_to_plate`): it comes down
+            // at the edge, on the map.
+            let (mut x, mut z) = terrain.hold_to_plate(before, before.x + dx, before.z + dz);
             let falling_to = fall::next_height(&conn.vertical, before.y, dt);
             let met = terrain.ground(x, z);
             if met > falling_to && !fall::is_floor(terrain.gradient(x, z)) {
@@ -177,6 +179,17 @@ pub(super) fn run_movement(
                     (before.x, before.z)
                 } else {
                     (walked.x, walked.z)
+                };
+            }
+            // A slide down a face or a turn round a trunk that would carry
+            // the body past the plate's edge ends at the edge, or where the
+            // body is when the ground at the edge stands above it.
+            if terrain.leaves_plate(before, x, z) {
+                let (hx, hz) = terrain.hold_to_plate(before, x, z);
+                (x, z) = if terrain.ground(hx, hz) > before.y {
+                    (before.x, before.z)
+                } else {
+                    (hx, hz)
                 };
             }
             let to = Vec3f { x, y: before.y, z };
@@ -218,17 +231,22 @@ pub(super) fn run_movement(
             // must not push a body up the cliff). A standing body is asked
             // too: one found inside a solid (the scenery changed under it) is
             // put out at the nearest free point, slope rule or not, since
-            // that is a placement and not a step.
+            // that is a placement and not a step. Nor is a step turned past
+            // the plate's edge taken (the step itself was already held there,
+            // `Terrain::player_step`); a body put out of a solid at the edge
+            // is put out on the plate.
             let mut to = step.pos;
             let walked = obstacles.resolve(P2::of(before), P2::of(step.pos), BODY_RADIUS);
             if walked.deflected {
+                let off_the_plate = terrain.leaves_plate(before, walked.x, walked.z);
+                let (ax, az) = terrain.hold_to_plate(before, walked.x, walked.z);
                 let aside = Vec3f {
-                    x: walked.x,
+                    x: ax,
                     y: before.y,
-                    z: walked.z,
+                    z: az,
                 };
                 to = if obstacles.is_free(P2::of(before), BODY_RADIUS)
-                    && !terrain.slope_ok(before, aside)
+                    && (off_the_plate || !terrain.slope_ok(before, aside))
                 {
                     terrain.ground_vec(before)
                 } else {

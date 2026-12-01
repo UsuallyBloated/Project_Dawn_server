@@ -405,11 +405,13 @@ async fn a_fling_or_a_death_ends_flight() {
 
     let msgs = gm_line_says(&mut c, "fly 20", "You take to the air").await;
     assert!(says(&msgs, "You take to the air"), "{msgs:?}");
-    c.send_dev_fling(20.0);
+    // 12 m: 15 points, which a level 1 body survives (the death comes later).
+    c.send_dev_fling(12.0);
     let msgs = c.collect_for(Duration::from_secs(3)).await;
+    assert!(fall::damage(12.0) < max_hp, "the fling is survived");
     let line = format!(
         "You hit the ground hard for {} damage.",
-        fall::damage(20.0, max_hp) as i64
+        fall::damage(12.0) as i64
     );
     assert!(
         says(&msgs, &line),

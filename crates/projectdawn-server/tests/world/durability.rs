@@ -133,8 +133,11 @@ async fn skill_progress_snapshot_seeded_on_enter_world() {
         weapon,
         armor,
         casting,
+        utility,
     } = snap
     {
+        // The fourth kind (PD_W0033): Swimming, at nothing for a Human.
+        assert_eq!(utility, vec![("swimming".to_string(), 0)]);
         // Shape: 10 weapon keys, 5 armor keys, 7 casting keys (one per
         // GDScript definition entry, regardless of whether the class
         // can train it). Casting went 6 -> 7 on 2026-07-20 when the
@@ -214,6 +217,46 @@ async fn skill_progress_persists_load_path() {
             Some(17),
             "persisted alteration score overlays the L1 default"
         );
+    }
+}
+
+/// The fourth skill kind (PD_W0033): a Swimming score in the database is the
+/// one the character enters the world with, and a Troll with no row is born
+/// with five. It fails on a loader that does not know the `utility` kind (the
+/// saved score would be dropped and every login start at nothing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_swimming_score_and_a_trolls_birthright_reach_the_snapshot() {
+    let h = start_both().await;
+    let (a_session, a_char_id, a_token) =
+        provision_client(&h.auth_url, "swimsave", "Swimsava", "Human", "Warrior").await;
+    let pool = projectdawn_server::db::open(&h.db_url)
+        .await
+        .expect("open pool");
+    sqlx::query(
+        "INSERT INTO character_skills (char_id, kind, key, score)
+         VALUES (?1, 'utility', 'swimming', 37)",
+    )
+    .bind(a_char_id)
+    .execute(&pool)
+    .await
+    .expect("seed the swimming row");
+    let (t_session, t_char_id, t_token) =
+        provision_client(&h.auth_url, "swimtroll", "Trolla", "Troll", "Warrior").await;
+
+    for (token, session, char_id, expected) in [
+        (a_token, a_session, a_char_id, 37),
+        (t_token, t_session, t_char_id, 5),
+    ] {
+        let mut c = WorldClient::start(token, &session, char_id).await;
+        let snap = c
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+                matches!(m, ServerWorldMsg::SkillProgressSnapshot { .. })
+            })
+            .await
+            .expect("SkillProgressSnapshot arrives");
+        if let ServerWorldMsg::SkillProgressSnapshot { utility, .. } = snap {
+            assert_eq!(utility, vec![("swimming".to_string(), expected)]);
+        }
     }
 }
 

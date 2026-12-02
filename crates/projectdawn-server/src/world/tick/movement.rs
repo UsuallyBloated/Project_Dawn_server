@@ -51,6 +51,9 @@ pub(super) fn land(
 const SWIM_ENTER_SLACK: f32 = 0.05;
 /// Ground this little above a swimmer is no rise (rounding), metres.
 const SWIM_RISE_SLACK: f32 = 0.02;
+/// A swimmer that moved at least this far in a tick was swimming, not
+/// treading water (the Swimming skill is trained by swimming), metres.
+const SWAM_M: f32 = 0.002;
 
 /// A body's run speed this tick, metres a second: the server's own speed buff
 /// (Spirit of Wolf, Selos' Melody), snare (floored at 10% so the player can
@@ -244,7 +247,8 @@ fn move_body(
         // column, as on land, and the plate's edge holds a swimmer too.
         conn.swimming = true;
         conn.vertical = fall::Vertical::default();
-        let reach = run_speed(conn) * water::SWIM_SPEED_SHARE * dt;
+        let skill = conn.utility_skills.get("swimming").copied().unwrap_or(0);
+        let reach = run_speed(conn) * water::swim_speed_share(skill) * dt;
         let from_y = before.y.min(float_here);
         let want_y = from_y + dir.y * reach;
         let (mut x, mut z) =
@@ -297,6 +301,16 @@ fn move_body(
                     land(&mut *server, client_id, conn, landing, now);
                 }
             }
+        }
+        // Swimming that moved the body is what teaches it to swim: the
+        // breath step rolls the skill once enough seconds have gone by.
+        let (dx, dy, dz) = (
+            conn.pos.x - before.x,
+            conn.pos.y - from_y,
+            conn.pos.z - before.z,
+        );
+        if (dx * dx + dy * dy + dz * dz).sqrt() > SWAM_M {
+            conn.swim_train_secs += dt;
         }
     } else {
         // The step as the client's body takes it (the height model):
@@ -944,6 +958,44 @@ mod tests {
 
     /// A swimmer leaves the water where the bank is ground it could walk up,
     /// and is standing on it at its run speed again.
+    /// The Swimming skill (slice 2 of the design): a swimmer with all of it
+    /// moves at twice the share of one with none (70% of its run speed
+    /// against 35%), in a straight line between; and only swimming that moves
+    /// the body counts towards learning it.
+    #[test]
+    fn the_swimming_skill_makes_a_swimmer_faster_and_is_learned_by_moving() {
+        let terrain = lake();
+        let step_at = |skill: i32| {
+            let (mut server, mut conn) = body_at(&terrain, 0.0);
+            conn.utility_skills.insert("swimming".into(), skill);
+            let now = swim(&mut server, &mut conn, &terrain, EAST, 1, Instant::now());
+            assert!(conn.swimming);
+            let x0 = conn.pos.x;
+            swim(&mut server, &mut conn, &terrain, EAST, 1, now);
+            conn.pos.x - x0
+        };
+        let (none, half, all) = (step_at(0), step_at(100), step_at(200));
+        assert!(none > 0.05, "{none}");
+        assert!((half / none - 1.5).abs() < 1e-3, "{half} against {none}");
+        assert!((all / none - 2.0).abs() < 1e-3, "{all} against {none}");
+        // Past the cap's own ceiling nothing more is gained.
+        assert!((step_at(900) - all).abs() < 1e-6);
+
+        // Two seconds of swimming east count; two seconds of treading water
+        // after them do not.
+        let (mut server, mut conn) = body_at(&terrain, 0.0);
+        let now = swim(&mut server, &mut conn, &terrain, EAST, 40, Instant::now());
+        let swum = conn.swim_train_secs;
+        assert!((swum - 2.0).abs() < 0.06, "{swum}");
+        let still = Vec3f {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        swim(&mut server, &mut conn, &terrain, still, 40, now);
+        assert_eq!(conn.swim_train_secs, swum);
+    }
+
     #[test]
     fn a_swimmer_walks_out_up_a_bank() {
         let terrain = lake();

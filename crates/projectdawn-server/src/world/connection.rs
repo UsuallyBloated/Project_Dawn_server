@@ -262,6 +262,21 @@ pub struct PerConnection {
     /// (a swimmer's vertical is its own) and the Sit handler (nobody sits in
     /// water). Never persisted: a login finds out again on its first tick.
     pub swimming: bool,
+    /// Air (`world/water.rs`, `tick/breath.rs`): the seconds of it left, or
+    /// `None` until the breath step has first looked at this body (a body
+    /// starts with all its Swimming skill gives it, or with what it left
+    /// with: leaving is no way to a fresh breath).
+    pub air: Option<f32>,
+    /// How many times this body has been hurt by drowning since it last
+    /// breathed (each costs double the one before), and the seconds since
+    /// the air ran out or the last of them.
+    pub drown_step: u32,
+    pub drown_clock: f32,
+    /// The air last told to the owner, and when (`BreathUpdate`).
+    pub air_sent: Option<(f32, Instant)>,
+    /// Seconds of swimming that moved the body since the last Swimming
+    /// skill roll (`water::SWIM_TRAIN_SECS` buys one).
+    pub swim_train_secs: f32,
     /// GM flight: `Some` while a GM flies (`GmCommand` `fly <m/s>`). The
     /// movement step moves a flier in three dimensions above the ground;
     /// mobs do not see one, and one cannot fight. Every server move of the
@@ -639,6 +654,8 @@ pub struct PerConnection {
     pub weapon_skills: HashMap<String, i32>,
     pub armor_skills: HashMap<String, i32>,
     pub casting_skills: HashMap<String, i32>,
+    /// The fourth kind (PD_W0033): skills with no class table. Swimming.
+    pub utility_skills: HashMap<String, i32>,
     pub skills_dirty: bool,
 
     /// Faction standings by faction id (`world/factions.rs`), only the
@@ -755,6 +772,11 @@ impl PerConnection {
             vertical: super::fall::Vertical::default(),
             flight: None,
             swimming: false,
+            air: None,
+            drown_step: 0,
+            drown_clock: 0.0,
+            air_sent: None,
+            swim_train_secs: 0.0,
             last_attack_at: None,
             bind: spawn.bind,
             last_swing_at: [None, None],
@@ -860,6 +882,7 @@ impl PerConnection {
             weapon_skills: HashMap::new(),
             armor_skills: HashMap::new(),
             casting_skills: HashMap::new(),
+            utility_skills: HashMap::new(),
             skills_dirty: false,
             factions,
             factions_dirty: false,

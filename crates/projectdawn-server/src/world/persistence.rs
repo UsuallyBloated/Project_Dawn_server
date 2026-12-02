@@ -116,6 +116,7 @@ pub async fn flush_connection(pool: &SqlitePool, conn: &mut PerConnection, when:
             ("weapon", &conn.weapon_skills),
             ("armor", &conn.armor_skills),
             ("casting", &conn.casting_skills),
+            ("utility", &conn.utility_skills),
         ] {
             for (key, score) in map {
                 rows.push(db::SkillRow {

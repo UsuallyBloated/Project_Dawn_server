@@ -200,7 +200,14 @@ use serde::{Deserialize, Serialize};
 /// read as `DestroyItem`). That is failing closed, not a refusal: the clean
 /// refusal is the auth service's minimum client version, 0.3.0 from this
 /// bump on (`config::MIN_CLIENT_VERSION` in the server crate).
-pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3332; // "PD_W0032"
+///
+/// PD_W0033: air and the Swimming skill (the client repo's
+/// docs/design/water_and_swimming.md, slice 2). `BreathUpdate` is appended at
+/// the END of `ServerWorldMsg`: the air a body has left, to its owner alone.
+/// Swimming is the first skill of a fourth kind, `SkillKind::Utility`
+/// (appended), so `SkillProgressSnapshot` gains a trailing `utility` list.
+/// Both sides move together.
+pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3333; // "PD_W0033"
 
 pub type EntityId = u64;
 
@@ -523,13 +530,16 @@ pub enum DamageType {
 /// Track 18.1 — passive skill kind. Server fans
 /// `SkillProgressUpdate` per advance and `SkillProgressSnapshot` once
 /// on enter-world to seed the client's display cache. Mirrors the
-/// three GDScript autoloads (WeaponSkills, ArmorSkills, CastingSkills).
+/// four GDScript autoloads (WeaponSkills, ArmorSkills, CastingSkills,
+/// UtilitySkills). `Utility` (PD_W0033) holds the skills that are neither
+/// a weapon's, an armor's nor a caster's: Swimming is the first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SkillKind {
     Weapon = 0,
     Armor = 1,
     Casting = 2,
+    Utility = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1587,13 +1597,15 @@ pub enum ServerWorldMsg {
     },
 
     /// Track 18.1 — full skill score snapshot. Fanned privately once
-    /// on enter-world to seed the client's three skill autoload caches
+    /// on enter-world to seed the client's skill autoload caches
     /// (the GDScript `_skills` dicts). Each list is parallel arrays of
-    /// (key, score) for the corresponding `SkillKind`.
+    /// (key, score) for the corresponding `SkillKind`. PD_W0033: `utility`
+    /// is appended (Swimming).
     SkillProgressSnapshot {
         weapon: Vec<(String, u32)>,
         armor: Vec<(String, u32)>,
         casting: Vec<(String, u32)>,
+        utility: Vec<(String, u32)>,
     },
 
     /// PD_W0014 — private one-line group notice shown in the recipient's
@@ -1838,6 +1850,15 @@ pub enum ServerWorldMsg {
     /// under that, so a cast alone fans nothing).
     AlignmentUpdate {
         score: f32,
+    },
+    /// PD_W0033 — the air a body has left, to its owner alone: `air_secs` of
+    /// `full_secs` (what its Swimming skill gives it). Sent on entering the
+    /// world, about twice a second while the air is not full, and when it
+    /// fills or runs out. The server keeps the air and deals the drowning;
+    /// the client only draws the bar.
+    BreathUpdate {
+        air_secs: f32,
+        full_secs: f32,
     },
 }
 

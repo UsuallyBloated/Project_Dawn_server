@@ -7,10 +7,17 @@
 //!
 //! It fails on the server before swimming, which walked the body down the bank and along
 //! the bed at its run speed, 5 m under the surface.
+//!
+//! Slice 2 (air): a diver's air runs down, the drowning doubles and kills, the corpse of
+//! a body that died afloat lies on the bed, and a body that leaves under water comes back
+//! at its depth with the air it left with. Each fails on the server before air, which
+//! sent no `BreathUpdate` and let a body stand on a lake bed for ever.
 
 use crate::common::*;
 use projectdawn_server::world::terrain::Terrain;
-use projectdawn_server::world::water::{Water, Waters, FLOAT_DRAFT};
+use projectdawn_server::world::water::{
+    Water, Waters, AIR_SECS_UNSKILLED, DROWN_FIRST_DAMAGE, FLOAT_DRAFT,
+};
 use std::sync::Arc;
 
 const Z: f32 = 100.0;
@@ -121,4 +128,212 @@ async fn a_walker_swims_the_lake_and_dives_to_its_bed() {
         })
         .await;
     assert!(line.is_some(), "the sit is refused with its line");
+}
+
+// --- Air (slice 2) ---------------------------------------------------------------------
+
+/// A character put in the middle of the lake before it enters the world: it comes in on
+/// the bed, 3.7 m under the floating height, with its head under.
+async fn diver(h: &Harness, name: &str, gm: bool) -> (WorldClient, i64, String) {
+    let user = format!("u{name}");
+    let (session, char_id, stale) =
+        provision_client(&h.auth_url, &user, name, "Human", "Warrior").await;
+    seed_position(&h.db_url, char_id, MID_X, Z).await;
+    let token = if gm {
+        gm_world_token(&h.auth_url, &h.db_url, &user, &session, char_id).await
+    } else {
+        drop(stale);
+        request_world_token(&h.auth_url, &session, char_id).await
+    };
+    (
+        WorldClient::start(token, &session, char_id).await,
+        char_id,
+        session,
+    )
+}
+
+/// The next system message that matches, kept alive with heartbeats over a wait longer
+/// than the server's heartbeat timeout.
+async fn wait_alive(
+    c: &mut WorldClient,
+    total: Duration,
+    pred: impl Fn(&ServerWorldMsg) -> bool,
+) -> Option<ServerWorldMsg> {
+    let end = Instant::now() + total;
+    while Instant::now() < end {
+        c.send_heartbeat();
+        if let Some(m) = c
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(2), &pred)
+            .await
+        {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn air_of(m: &ServerWorldMsg) -> Option<(f32, f32)> {
+    match m {
+        ServerWorldMsg::BreathUpdate {
+            air_secs,
+            full_secs,
+        } => Some((*air_secs, *full_secs)),
+        _ => None,
+    }
+}
+
+fn drowning_line(m: &ServerWorldMsg, damage: f32) -> bool {
+    matches!(m, ServerWorldMsg::ChatMessage { text, .. }
+        if *text == format!("You are drowning! You take {} damage.", damage as i64))
+}
+
+/// A body on the bed is told its air as it runs down a second a second; thirty seconds
+/// in it is out, two seconds later the drowning costs 10, two more and it costs 20, which
+/// a level 1 Warrior's 28 hit points do not survive: it dies by the death sweep like any
+/// other, and its corpse lies on the bed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_diver_runs_out_of_air_and_drowns() {
+    let h = start_with_terrain(lake()).await;
+    let (mut c, char_id, _session) = diver(&h, "Drowna", false).await;
+
+    let first = c
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            air_of(m).is_some()
+        })
+        .await
+        .and_then(|m| air_of(&m))
+        .expect("the air is told on entering the world");
+    assert_eq!(first.1, AIR_SECS_UNSKILLED, "thirty seconds with no skill");
+    assert!(
+        first.0 > AIR_SECS_UNSKILLED - 1.0,
+        "and nearly all of it: {first:?}"
+    );
+    let began = Instant::now();
+
+    // Ten seconds of it gone no sooner than ten seconds later: a second a
+    // second, never faster. (The server counts its own ticks, so a loaded
+    // machine only makes the air last longer by the clock: the bounds here
+    // are the least times, and the waits are generous.)
+    let later = wait_alive(&mut c, Duration::from_secs(40), |m| {
+        air_of(m).is_some_and(|(air, _)| air <= 20.0)
+    })
+    .await
+    .and_then(|m| air_of(&m))
+    .expect("the air runs down");
+    let took = began.elapsed().as_secs_f32();
+    assert!(
+        took >= 8.5 && later.0 > 18.5,
+        "ten seconds of air took {took} s: {later:?}"
+    );
+
+    // Out of air, then the drowning: 10, then 20.
+    assert!(
+        wait_alive(&mut c, Duration::from_secs(70), |m| drowning_line(
+            m,
+            DROWN_FIRST_DAMAGE
+        ))
+        .await
+        .is_some(),
+        "the first drowning hit and its line"
+    );
+    let since = began.elapsed().as_secs_f32();
+    assert!(
+        since >= 30.5,
+        "the first hit comes no sooner than two seconds after thirty seconds of air: {since} s"
+    );
+    let first_hit = Instant::now();
+    assert!(
+        wait_alive(&mut c, Duration::from_secs(12), |m| drowning_line(
+            m,
+            DROWN_FIRST_DAMAGE * 2.0
+        ))
+        .await
+        .is_some(),
+        "the second hit is double the first"
+    );
+    assert!(
+        first_hit.elapsed().as_secs_f32() >= 1.5,
+        "and comes two seconds after it, not at once"
+    );
+    // 30 of 28 hit points: dead, the corpse on the bed.
+    let corpse = wait_alive(&mut c, Duration::from_secs(10), |m| {
+        matches!(m, ServerWorldMsg::CorpseSpawn { owner_id, .. } if *owner_id == char_id as u64)
+    })
+    .await
+    .expect("the drowned body dies by the death sweep and leaves a corpse");
+    if let ServerWorldMsg::CorpseSpawn { pos, .. } = corpse {
+        assert!((pos.y - BED).abs() < 0.05, "the corpse on the bed: {pos:?}");
+    }
+}
+
+/// A body that dies afloat leaves its corpse on the bed under it, not at the surface: the
+/// owner dives for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_dies_afloat_leaves_its_corpse_on_the_bed() {
+    let h = start_with_terrain(lake()).await;
+    let (mut c, char_id, _session) = diver(&h, "Floata", true).await;
+    let mut seq: u32 = 1;
+    steer(&mut c, &mut seq, v(0.0, 1.0, 0.0), 80).await;
+    let afloat = own_position_now(&mut c, char_id).await;
+    assert!(
+        (afloat.y - (LEVEL - FLOAT_DRAFT)).abs() < 0.02,
+        "risen to the floating height: {afloat:?}"
+    );
+    c.send_damage_self(100_000);
+    let corpse = c
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(5), |m| {
+            matches!(m, ServerWorldMsg::CorpseSpawn { owner_id, .. } if *owner_id == char_id as u64)
+        })
+        .await
+        .expect("the body dies and leaves a corpse");
+    if let ServerWorldMsg::CorpseSpawn { pos, .. } = corpse {
+        assert!(
+            (pos.y - BED).abs() < 0.05 && (pos.x - afloat.x).abs() < 0.5,
+            "the corpse lies on the bed under where the body floated: {pos:?}"
+        );
+    }
+}
+
+/// Leaving is no way to a fresh breath, nor to the surface: a body that leaves the world
+/// under water comes back where it was, at its depth, with the air it left with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_leaves_under_water_comes_back_as_it_left() {
+    let h = start_with_terrain(lake()).await;
+    let (mut c, char_id, session) = diver(&h, "Leava", false).await;
+    let mut seq: u32 = 1;
+    // Up a metre and a half from the bed: neither the bed nor the surface.
+    steer(&mut c, &mut seq, v(0.0, 1.0, 0.0), 18).await;
+    let depth = own_position_now(&mut c, char_id).await;
+    assert!(
+        depth.y > BED + 1.0 && depth.y < LEVEL - FLOAT_DRAFT - 1.0,
+        "part of the way up: {depth:?}"
+    );
+    let left_with = wait_alive(&mut c, Duration::from_secs(12), |m| {
+        air_of(m).is_some_and(|(air, _)| air <= 24.0)
+    })
+    .await
+    .and_then(|m| air_of(&m))
+    .expect("the air runs down");
+    c.send_disconnect();
+    c.pump_for(Duration::from_millis(300)).await;
+    drop(c);
+
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut back = WorldClient::start(token, &session, char_id).await;
+    let air = back
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            air_of(m).is_some()
+        })
+        .await
+        .and_then(|m| air_of(&m))
+        .expect("the air is told on entering the world");
+    assert!(
+        air.0 <= left_with.0 + 0.1 && air.0 > left_with.0 - 3.0,
+        "back with the air it left with ({left_with:?}), not a fresh thirty seconds: {air:?}"
+    );
+    let at = own_position_now(&mut back, char_id).await;
+    assert!(
+        (at.y - depth.y).abs() < 0.3,
+        "back at its depth ({depth:?}), not on the bed and not at the surface: {at:?}"
+    );
 }

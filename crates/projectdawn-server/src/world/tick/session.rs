@@ -98,6 +98,7 @@ pub(super) async fn reap_connection(
     client_id: ClientId,
     now: std::time::Instant,
     pending_saves: &mut Vec<PendingSave>,
+    air_ledger: &mut super::breath::AirLedger,
 ) {
     // Track 7: remove the leaver from the AOI grid BEFORE computing recipients
     // so entities_visible_from gives the correct set of peers who could see
@@ -156,6 +157,10 @@ pub(super) async fn reap_connection(
     }
 
     if let Some(mut conn) = connections.remove(&client_id) {
+        // A body that leaves short of air comes back short of it.
+        if conn.in_world {
+            super::breath::note_departure(air_ledger, &conn);
+        }
         // Whatever the audit queue still holds goes out with the connection.
         // The per-tick flush runs before the reaps, so this is normally
         // empty; it is here so a dev command handled in the same pass as a
@@ -324,6 +329,7 @@ pub(super) async fn handle_transport_events(
         enemies,
         group_manager,
         terrain,
+        air_ledger,
         ..
     } = world;
     // 2. Drain transport-level events (Connected/Disconnected).
@@ -527,7 +533,19 @@ pub(super) async fn handle_transport_events(
                         // Standing on the ground as it is now, clear of
                         // whatever stands on it now, whatever the save holds
                         // (the terrain and the scenery may have changed since).
+                        let saved = fresh.pos;
                         fresh.pos = terrain.obstacles().place(terrain, fresh.pos);
+                        // A body saved in the water comes back at its depth
+                        // (the placement put it on the bed), with the air it
+                        // left with.
+                        if (fresh.pos.x - saved.x).abs() < 1e-3
+                            && (fresh.pos.z - saved.z).abs() < 1e-3
+                        {
+                            if let Some(float) = terrain.float_height(fresh.pos.x, fresh.pos.z) {
+                                fresh.pos.y = saved.y.clamp(fresh.pos.y, float);
+                            }
+                        }
+                        super::breath::note_return(air_ledger, &mut fresh);
                         fresh.fizzles = cfg.fizzles;
                         fresh.panic_probe = cfg.panic_probe.clone();
                         connections.insert(client_id, fresh);
@@ -568,6 +586,7 @@ pub(super) async fn handle_transport_events(
                                     "weapon" => Some(&mut conn.weapon_skills),
                                     "armor" => Some(&mut conn.armor_skills),
                                     "casting" => Some(&mut conn.casting_skills),
+                                    "utility" => Some(&mut conn.utility_skills),
                                     _ => None,
                                 };
                                 if let Some(m) = map {
@@ -705,6 +724,7 @@ pub(super) async fn handle_transport_events(
                         client_id,
                         now,
                         &mut *pending_saves,
+                        &mut *air_ledger,
                     )
                     .await;
                 } else {
@@ -883,6 +903,7 @@ pub(super) async fn reap_linkdead(world: &mut WorldState, _q: &mut Intents, now:
         pending_saves,
         enemies,
         group_manager,
+        air_ledger,
         ..
     } = world;
     // 4-bis. Linkdead reaper. A connection marked linkdead on an unclean
@@ -907,6 +928,7 @@ pub(super) async fn reap_linkdead(world: &mut WorldState, _q: &mut Intents, now:
             client_id,
             now,
             &mut *pending_saves,
+            &mut *air_ledger,
         )
         .await;
     }

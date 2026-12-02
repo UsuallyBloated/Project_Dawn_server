@@ -358,6 +358,20 @@ impl NetClient {
     #[signal]
     fn hunger_update(hunger_secs: f64, thirst_secs: f64, cap_secs: f64, drain_per_sec: f64);
 
+    /// PD_W0033 — the air the local player has left, of what its Swimming
+    /// skill gives it, in seconds. Sent on entering the world, about twice a
+    /// second while the air is not full, and when it fills or runs out. The
+    /// server keeps the air and deals the drowning; this only draws the bar.
+    #[signal]
+    fn breath_update(air_secs: f64, full_secs: f64);
+
+    /// PD_W0033 — the utility skills' scores (Swimming), parallel arrays of
+    /// (key, score), emitted right after `skill_progress_snapshot` on
+    /// entering the world. A separate signal so that one keeps its six
+    /// arguments.
+    #[signal]
+    fn utility_skill_snapshot(keys: PackedStringArray, scores: PackedInt32Array);
+
     /// A player you can see began a jump (never your own). The client
     /// plays a hop on that body; the server moves nobody for it.
     #[signal]
@@ -2005,6 +2019,11 @@ enum Incoming {
         weapon: Vec<(String, u32)>,
         armor: Vec<(String, u32)>,
         casting: Vec<(String, u32)>,
+        utility: Vec<(String, u32)>,
+    },
+    BreathUpdate {
+        air_secs: f32,
+        full_secs: f32,
     },
     ChatMessage {
         speaker: String,
@@ -2890,10 +2909,23 @@ impl NetClient {
                         ],
                     );
                 }
+                Incoming::BreathUpdate {
+                    air_secs,
+                    full_secs,
+                } => {
+                    self.base_mut().emit_signal(
+                        "breath_update",
+                        &[
+                            (air_secs as f64).to_variant(),
+                            (full_secs as f64).to_variant(),
+                        ],
+                    );
+                }
                 Incoming::SkillProgressSnapshot {
                     weapon,
                     armor,
                     casting,
+                    utility,
                 } => {
                     let split =
                         |entries: &[(String, u32)]| -> (PackedStringArray, PackedInt32Array) {
@@ -2910,6 +2942,7 @@ impl NetClient {
                     let (wk, ws) = split(&weapon);
                     let (ak, asc) = split(&armor);
                     let (ck, cs) = split(&casting);
+                    let (uk, us) = split(&utility);
                     self.base_mut().emit_signal(
                         "skill_progress_snapshot",
                         &[
@@ -2920,6 +2953,10 @@ impl NetClient {
                             ck.to_variant(),
                             cs.to_variant(),
                         ],
+                    );
+                    self.base_mut().emit_signal(
+                        "utility_skill_snapshot",
+                        &[uk.to_variant(), us.to_variant()],
                     );
                 }
                 Incoming::ChatMessage {
@@ -3389,10 +3426,19 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
             weapon,
             armor,
             casting,
+            utility,
         } => Incoming::SkillProgressSnapshot {
             weapon,
             armor,
             casting,
+            utility,
+        },
+        ServerWorldMsg::BreathUpdate {
+            air_secs,
+            full_secs,
+        } => Incoming::BreathUpdate {
+            air_secs,
+            full_secs,
         },
         ServerWorldMsg::ChatMessage {
             speaker,

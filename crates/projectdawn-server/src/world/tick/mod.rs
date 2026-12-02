@@ -43,6 +43,7 @@ use state::*;
 // The steps, in the order `run` calls them.
 mod banking;
 mod binds_and_res;
+mod breath;
 mod buff_tick;
 mod camp;
 mod casting;
@@ -302,6 +303,7 @@ pub async fn run(
         corpses,
         terrain,
         roam_map,
+        air_ledger: breath::AirLedger::new(),
     };
 
     loop {
@@ -433,6 +435,8 @@ pub async fn run(
         looting::expire_bags_and_corpses(&mut world, &mut q, now, &in_world_recipients_now).await;
 
         movement::run_movement(&mut world, &mut q, now, dt, &in_world_recipients_now);
+
+        breath::run_breath(&mut world, now, dt);
 
         buff_tick::run_buff_tick(&mut world, &mut q, now, dt, &in_world_recipients_now);
 

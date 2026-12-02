@@ -3804,6 +3804,22 @@ pub fn send_hunger_update(server: &mut RenetServer, client_id: ClientId, conn: &
     }
 }
 
+/// The air a body has left, to its owner only (`tick/breath.rs` says when).
+pub fn send_breath_update(
+    server: &mut RenetServer,
+    client_id: ClientId,
+    air_secs: f32,
+    full_secs: f32,
+) {
+    let msg = ServerWorldMsg::BreathUpdate {
+        air_secs,
+        full_secs,
+    };
+    if let Some(bytes) = encode(&msg) {
+        server.send_message(client_id, CHANNEL_SYSTEM, bytes);
+    }
+}
+
 pub fn send_coins_update(server: &mut RenetServer, client_id: ClientId, coins: Coins) {
     let msg = ServerWorldMsg::CoinsUpdate { coins };
     if let Some(bytes) = encode(&msg) {
@@ -3901,11 +3917,12 @@ pub fn send_skill_progress_snapshot(
     client_id: ClientId,
     conn: &PerConnection,
 ) {
-    let (weapon, armor, casting) = super::skills::snapshot(conn);
+    let (weapon, armor, casting, utility) = super::skills::snapshot(conn);
     let msg = ServerWorldMsg::SkillProgressSnapshot {
         weapon,
         armor,
         casting,
+        utility,
     };
     if let Some(bytes) = encode(&msg) {
         server.send_message(client_id, CHANNEL_SYSTEM, bytes);

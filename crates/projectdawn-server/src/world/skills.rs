@@ -26,6 +26,10 @@ pub enum Skill {
     Weapon,
     Armor,
     Casting,
+    /// The skills that are neither a weapon's, an armor's nor a caster's.
+    /// Their caps come from the level alone, not from a class table
+    /// (`utility_cap`). Swimming is the first.
+    Utility,
 }
 
 impl Skill {
@@ -34,6 +38,7 @@ impl Skill {
             Skill::Weapon => protocol::world::SkillKind::Weapon,
             Skill::Armor => protocol::world::SkillKind::Armor,
             Skill::Casting => protocol::world::SkillKind::Casting,
+            Skill::Utility => protocol::world::SkillKind::Utility,
         }
     }
 }
@@ -139,15 +144,48 @@ pub const CASTING_KEYS: &[&str] = &[
     "meditate",
 ];
 
+/// The utility skills (1). Every class trains every one of them.
+pub const UTILITY_KEYS: &[&str] = &["swimming"];
+
+/// A utility skill's cap at a level. Swimming is Project 1999's:
+/// `5 x level + 5`, at most `water::SWIM_SKILL_MAX` (200, reached at level
+/// 39). 0 for a key that is no utility skill. Kept in lockstep with the
+/// client's `UtilitySkills.get_cap` (tools/check_constant_lockstep.gd holds
+/// the three numbers).
+pub fn utility_cap(key: &str, level: i32) -> i32 {
+    match key {
+        "swimming" => (SWIM_CAP_PER_LEVEL * level.max(1) + SWIM_CAP_BASE)
+            .min(crate::world::water::SWIM_SKILL_MAX),
+        _ => 0,
+    }
+}
+pub const SWIM_CAP_PER_LEVEL: i32 = 5;
+pub const SWIM_CAP_BASE: i32 = 5;
+
+/// What a race is born with in a utility skill (the client repo's
+/// docs/design/race_stats.md: Trolls and Kel`varath start with 5 Swimming).
+pub fn utility_start(race: &str, key: &str) -> i32 {
+    match (key, race) {
+        ("swimming", "Troll") | ("swimming", "Kel`varath") => RACIAL_SWIM_START,
+        _ => 0,
+    }
+}
+pub const RACIAL_SWIM_START: i32 = 5;
+
 fn lookup_table(skill: Skill) -> CapTable<'static> {
     match skill {
         Skill::Weapon => WEAPON_CAPS,
         Skill::Armor => ARMOR_CAPS,
         Skill::Casting => CASTING_CAPS,
+        // No class table: a utility skill's cap is `utility_cap`.
+        Skill::Utility => &[],
     }
 }
 
 fn max_cap(skill: Skill, player_class: &str, key: &str) -> i32 {
+    if skill == Skill::Utility {
+        return utility_cap(key, MAX_LEVEL);
+    }
     let table = lookup_table(skill);
     let class_row = table
         .iter()
@@ -282,6 +320,9 @@ pub fn offhand_swing_refusal(
 /// `get_cap` math: `max(1, max_cap * level / MAX_LEVEL)` when the
 /// class trains the skill (max_cap > 0); else 0.
 pub fn cap_for(skill: Skill, player_class: &str, level: i32, key: &str) -> i32 {
+    if skill == Skill::Utility {
+        return utility_cap(key, level);
+    }
     let mc = max_cap(skill, player_class, key);
     if mc == 0 {
         return 0;
@@ -311,6 +352,7 @@ fn current_score(conn: &PerConnection, skill: Skill, key: &str) -> i32 {
         Skill::Weapon => &conn.weapon_skills,
         Skill::Armor => &conn.armor_skills,
         Skill::Casting => &conn.casting_skills,
+        Skill::Utility => &conn.utility_skills,
     };
     *map.get(key).unwrap_or(&0)
 }
@@ -320,6 +362,7 @@ fn set_score(conn: &mut PerConnection, skill: Skill, key: &str, score: i32) {
         Skill::Weapon => &mut conn.weapon_skills,
         Skill::Armor => &mut conn.armor_skills,
         Skill::Casting => &mut conn.casting_skills,
+        Skill::Utility => &mut conn.utility_skills,
     };
     map.insert(key.to_string(), score);
 }
@@ -364,6 +407,11 @@ pub fn seed_starting_scores(conn: &mut PerConnection) {
     for key in CASTING_KEYS {
         let v = starting_value(Skill::Casting, &conn.class, key);
         conn.casting_skills.insert(key.to_string(), v);
+    }
+    // A utility skill starts at nothing, or at what the race is born with.
+    for key in UTILITY_KEYS {
+        let v = utility_start(&conn.race, key);
+        conn.utility_skills.insert(key.to_string(), v);
     }
 }
 
@@ -569,12 +617,13 @@ pub fn channeling_interrupt_chance(score: i32, cap: i32) -> f32 {
     (0.70 - ratio * 0.60).max(0.10)
 }
 
+/// One kind's (key, score) pairs, sorted by key.
+pub type SkillList = Vec<(String, u32)>;
+
 /// Snapshot a connection's score maps for fan-out to the client on
-/// enter-world. Returns three parallel vectors (key, score) sorted by
-/// key for deterministic ordering.
-pub fn snapshot(
-    conn: &PerConnection,
-) -> (Vec<(String, u32)>, Vec<(String, u32)>, Vec<(String, u32)>) {
+/// enter-world. Returns four parallel vectors (key, score) sorted by
+/// key for deterministic ordering: weapon, armor, casting, utility.
+pub fn snapshot(conn: &PerConnection) -> (SkillList, SkillList, SkillList, SkillList) {
     let snap_map = |m: &HashMap<String, i32>| -> Vec<(String, u32)> {
         let mut v: Vec<(String, u32)> = m
             .iter()
@@ -587,12 +636,29 @@ pub fn snapshot(
         snap_map(&conn.weapon_skills),
         snap_map(&conn.armor_skills),
         snap_map(&conn.casting_skills),
+        snap_map(&conn.utility_skills),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Swimming, the first utility skill: Project 1999's cap, the same for
+    /// every class, and the two races born able to swim a little.
+    #[test]
+    fn swimming_is_capped_by_level_alone() {
+        assert_eq!(cap_for(Skill::Utility, "Warrior", 1, "swimming"), 10);
+        assert_eq!(cap_for(Skill::Utility, "Wizard", 1, "swimming"), 10);
+        assert_eq!(cap_for(Skill::Utility, "Rogue", 20, "swimming"), 105);
+        assert_eq!(cap_for(Skill::Utility, "Cleric", 39, "swimming"), 200);
+        assert_eq!(cap_for(Skill::Utility, "Cleric", 60, "swimming"), 200);
+        assert_eq!(cap_for(Skill::Utility, "Cleric", 60, "juggling"), 0);
+        assert!(class_trains(Skill::Utility, "Monk", "swimming"));
+        assert_eq!(utility_start("Troll", "swimming"), 5);
+        assert_eq!(utility_start("Kel`varath", "swimming"), 5);
+        assert_eq!(utility_start("Human", "swimming"), 0);
+    }
 
     #[test]
     fn warrior_caps_match_gdscript() {

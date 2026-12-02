@@ -129,6 +129,9 @@ pub(super) struct WorldState {
     /// Where a wandering animal may stand (world/roam_map.rs): the floors
     /// reachable from the town without crossing a face.
     pub(super) roam_map: std::sync::Arc<crate::world::roam_map::RoamMap>,
+    /// The air each departed character left with (tick/breath.rs): leaving
+    /// is no way to a fresh breath.
+    pub(super) air_ledger: super::breath::AirLedger,
 }
 
 // Track 6 sub-task 5 — group intents buffered for the

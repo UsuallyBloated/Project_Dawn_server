@@ -35,6 +35,55 @@ pub const SWIM_SPEED_SHARE: f32 = 0.35;
 /// past the radius). Lockstep with `ZoneLayout.WATER_REACH`.
 pub const WATER_REACH: f32 = 1.9;
 
+// --- Air and the Swimming skill (slice 2 of the design) ---------------------
+
+/// A swimmer's share of its run speed at full Swimming skill;
+/// `SWIM_SPEED_SHARE` is the share with none, and it rises in a straight
+/// line between. The client's `SWIM_SPEED_SHARE_MASTER`.
+pub const SWIM_SPEED_SHARE_MASTER: f32 = 0.70;
+/// The Swimming skill's ceiling (Project 1999's cap is `5 x level + 5`, at
+/// most this; `skills::utility_cap`).
+pub const SWIM_SKILL_MAX: i32 = 200;
+/// A body whose feet ride more than this far under the floating height has
+/// its head under, and uses air. Metres.
+pub const HEAD_UNDER: f32 = 0.3;
+/// The seconds of air a body has with no Swimming skill, and at full skill.
+pub const AIR_SECS_UNSKILLED: f32 = 30.0;
+pub const AIR_SECS_MASTER: f32 = 90.0;
+/// With its head out, a body's air comes back this many times as fast as it
+/// goes.
+pub const AIR_REFILL_RATE: f32 = 10.0;
+/// Out of air, a body is hurt every this many seconds: `DROWN_FIRST_DAMAGE`
+/// the first time and double each time after, until it breathes or dies.
+/// An amount, like a fall's (the user's rule of 2026-12-01): hit points buy
+/// time and nothing kills by rule.
+pub const DROWN_INTERVAL_SECS: f32 = 2.0;
+pub const DROWN_FIRST_DAMAGE: f32 = 10.0;
+/// One Swimming skill roll per this many seconds of swimming that moved the
+/// body (the meditate skill's cadence).
+pub const SWIM_TRAIN_SECS: f32 = 6.0;
+
+/// How far along the Swimming skill is, 0 to 1.
+fn skill_share(skill: i32) -> f32 {
+    skill.clamp(0, SWIM_SKILL_MAX) as f32 / SWIM_SKILL_MAX as f32
+}
+
+/// A swimmer's share of its run speed at a Swimming skill.
+pub fn swim_speed_share(skill: i32) -> f32 {
+    SWIM_SPEED_SHARE + (SWIM_SPEED_SHARE_MASTER - SWIM_SPEED_SHARE) * skill_share(skill)
+}
+
+/// The seconds of air a body holds at a Swimming skill.
+pub fn air_capacity(skill: i32) -> f32 {
+    AIR_SECS_UNSKILLED + (AIR_SECS_MASTER - AIR_SECS_UNSKILLED) * skill_share(skill)
+}
+
+/// What the drowning costs the `step`th time (from 0) since the body last
+/// breathed. The doubling stops growing past a number no hit points reach.
+pub fn drown_damage(step: u32) -> f32 {
+    DROWN_FIRST_DAMAGE * 2f32.powi(step.min(24) as i32)
+}
+
 /// One still water: a level surface over whatever ground lies below it near
 /// its centre.
 #[derive(Debug, Clone, Deserialize)]

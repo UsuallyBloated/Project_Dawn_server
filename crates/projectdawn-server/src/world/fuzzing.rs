@@ -1775,7 +1775,13 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x0050_445f_5741_4c4b);
         let mut buf: Vec<u8> = Vec::with_capacity(1024);
         let mut total = super::WalkReport::default();
-        for _ in 0..4_000 {
+        // More walks on request, the first four thousand the same ones:
+        // `PD_SOAK_WALKS=150000 cargo test random_walks`.
+        let walks = std::env::var("PD_SOAK_WALKS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(4_000, |asked| asked.max(4_000));
+        for _ in 0..walks {
             buf.clear();
             buf.resize(96 + (rng.next_u32() as usize) % 600, 0);
             rng.fill_bytes(&mut buf);

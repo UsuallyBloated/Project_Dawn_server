@@ -214,13 +214,21 @@ fn move_body(
         // Deep water catches a fall (world/water.rs): where the water is at
         // least `CUSHION_DEPTH` deep, a body whose feet reach the floating
         // height is afloat there and the fall is over, at no cost. Shallower
-        // water catches nothing: the fall goes on to the bed.
+        // water catches nothing: the fall goes on to the bed. A body let go
+        // already under the surface (a GM flung, or out of flight, down
+        // there) is in the water where it is; it is not carried up to the
+        // floating height (the walk soak's find, 2026-12-01: such a body
+        // rose 13 m in a tick).
         if let Some(level) = terrain.water_level(x, z) {
             let float = level - water::FLOAT_DRAFT;
             if level - terrain.ground(x, z) >= water::CUSHION_DEPTH && falling_to <= float {
                 conn.vertical = fall::Vertical::default();
                 conn.swimming = true;
-                conn.pos = Vec3f { x, y: float, z };
+                conn.pos = Vec3f {
+                    x,
+                    y: before.y.min(float),
+                    z,
+                };
                 return;
             }
         }
@@ -236,6 +244,13 @@ fn move_body(
         conn.pos = Vec3f { x, y, z };
         if let Some(landing) = landing {
             land(&mut *server, client_id, conn, landing, now);
+        }
+        // A body that came down on the bed of water too shallow to catch it
+        // (swimming depth, under `CUSHION_DEPTH`) is in the water from this
+        // tick and not the next: its head may be under, and the breath step
+        // reads the flag (the walk soak's find, 2026-12-01).
+        if !conn.vertical.airborne && terrain.float_height(x, z).is_some_and(|float| y <= float) {
+            conn.swimming = true;
         }
     } else if let Some(float_here) = float_here {
         // Swimming (the client repo's docs/design/water_and_swimming.md,
@@ -956,8 +971,74 @@ mod tests {
         assert!(conn.swimming, "and then it is in the water: {:?}", conn.pos);
     }
 
-    /// A swimmer leaves the water where the bank is ground it could walk up,
-    /// and is standing on it at its run speed again.
+    /// The walk soak's finds in the water (2026-12-01). A body let go under
+    /// the surface of deep water (a GM flung, or out of flight, down there)
+    /// is in the water where it is. The catch used to set it at the floating
+    /// height: three metres up in a tick here, thirteen in the soak's walk.
+    #[test]
+    fn a_body_let_go_under_deep_water_stays_at_its_depth() {
+        let terrain = lake();
+        // 0.7 m off the bed under 5 m of water, in the air as a fling leaves it.
+        let at = Vec3f {
+            x: 0.0,
+            y: 4.7,
+            z: 0.0,
+        };
+        let (mut server, mut conn) = faller(at, 0.0, 4.7);
+        tick(&mut server, &mut conn, &terrain, Instant::now() + TICK_DT);
+        assert!(
+            conn.swimming && !conn.vertical.airborne,
+            "{:?}",
+            conn.vertical
+        );
+        assert!(
+            (conn.pos.y - 4.7).abs() < 1e-3,
+            "it kept its depth: {:?}",
+            conn.pos
+        );
+        assert_eq!(conn.hp, conn.max_hp);
+    }
+
+    /// And a body that comes down on the bed of water too shallow to catch it
+    /// is in the water from the tick it lands, not the next: under 1.9 m its
+    /// head is under, and the breath step, which reads the flag, counts that
+    /// tick.
+    #[test]
+    fn a_body_landed_on_a_shallow_bed_is_in_the_water_at_once() {
+        let terrain = lake();
+        // On the 45 degree bank, where the bed is at 7.1 m.
+        let x = -3.1;
+        let bed = terrain.ground(x, 0.0);
+        let depth = LAKE_LEVEL - bed;
+        assert!(
+            depth > water::FLOAT_DRAFT + water::HEAD_UNDER && depth < water::CUSHION_DEPTH,
+            "{depth}"
+        );
+        let from = Vec3f {
+            x,
+            y: bed + 0.5,
+            z: 0.0,
+        };
+        let (mut server, mut conn) = faller(from, 0.0, from.y);
+        let mut now = Instant::now();
+        let mut landed = false;
+        for _ in 0..20 {
+            now += TICK_DT;
+            tick(&mut server, &mut conn, &terrain, now);
+            if !conn.vertical.airborne {
+                landed = true;
+                break;
+            }
+        }
+        assert!(
+            landed && (conn.pos.y - bed).abs() < 1e-3,
+            "on the bed: {:?}",
+            conn.pos
+        );
+        assert!(conn.swimming, "in the water the tick it landed");
+        assert!(crate::world::tick::breath::head_under(&conn, &terrain));
+    }
+
     /// The Swimming skill (slice 2 of the design): a swimmer with all of it
     /// moves at twice the share of one with none (70% of its run speed
     /// against 35%), in a straight line between; and only swimming that moves
@@ -996,6 +1077,8 @@ mod tests {
         assert_eq!(conn.swim_train_secs, swum);
     }
 
+    /// A swimmer leaves the water where the bank is ground it could walk up,
+    /// and is standing on it at its run speed again.
     #[test]
     fn a_swimmer_walks_out_up_a_bank() {
         let terrain = lake();

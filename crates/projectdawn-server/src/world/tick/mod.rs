@@ -106,6 +106,9 @@ pub(in crate::world) use banking::{run_item_bank_ops, BankOp};
 pub(in crate::world) use intake::{apply_fling, apply_fly};
 #[cfg(any(test, feature = "fuzzing"))]
 pub(in crate::world) use movement::run_body_step;
+// One body's breath for one tick, for the same soak.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) use breath::breathe;
 
 /// Wall-clock unix seconds (the logout stamp for NO RENT items; the ledger's
 /// rows are stamped by the same clock).

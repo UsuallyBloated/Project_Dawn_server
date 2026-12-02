@@ -15,7 +15,8 @@ use super::connection::{PerConnection, Vec3f};
 use super::inventory::{self, ItemVault, PlayerInventory, VaultKind};
 use super::obstacles::{Obstacles, Prism, BODY_RADIUS, P2, PIECE_STRETCH};
 use super::terrain::{Terrain, SLOPE_LIMIT_DEG, SLOPE_SLACK};
-use super::tick::{apply_fling, apply_fly, run_body_step, run_item_bank_ops, BankOp};
+use super::tick::{apply_fling, apply_fly, breathe, run_body_step, run_item_bank_ops, BankOp};
+use super::water::{Water, Waters};
 use super::{fall, handlers, items};
 use super::{FLY_BOOST, FLY_CEILING, RUN_SPEED, STALE_MOVE_THRESHOLD, TICK_DT};
 use crate::db::{BankItemRow, InventoryRow};
@@ -560,8 +561,10 @@ pub fn bank_sitting(data: &[u8]) -> SittingReport {
 // solids standing on it and at its edge), stands a GM on it as a login would,
 // then plays ticks: Moves through the real handler (any direction a client
 // could put on the wire), silences, flight on and off, flings, a death and a
-// respawn, a dropped link. Every tick is held to the rules in `Walk::tick`.
-// A failed assertion is the finding.
+// respawn, a dropped link. Half the grounds lie partly under still water, so
+// the bodies wade, float, dive, climb out, fall in and run out of air too.
+// Every tick is held to the rules in `Walk::tick`. A failed assertion is the
+// finding.
 // ---------------------------------------------------------------------------
 
 /// The most ticks one walk plays (twelve seconds of the world).
@@ -591,6 +594,18 @@ pub struct WalkReport {
     pub flown: usize,
     /// Ticks a dead body lay where it died.
     pub dead: usize,
+    /// Ticks begun in swimming-depth water.
+    pub swum: usize,
+    /// Ticks that ended with the body's head under water.
+    pub under: usize,
+    /// Steps on foot that ended afloat.
+    pub waded_in: usize,
+    /// Ticks a swimmer left the water for the ground.
+    pub climbed_out: usize,
+    /// Falls that deep water caught.
+    pub caught: usize,
+    /// Times a body out of air was hurt.
+    pub drowned: usize,
 }
 
 /// What the walk's own bookkeeping knows of a fall in progress: the height it
@@ -615,9 +630,37 @@ fn landing_cost(drop: f32) -> f32 {
     (0.15 * past * past).round().max(1.0)
 }
 
-/// A small ground: a grid of two to six cells a side, shaped one of six ways
+// The water's numbers as the design has them (the client repo's
+// docs/design/water_and_swimming.md), written out again here and not read
+// from `water`, for the same reason.
+/// How far under the surface a floating body's feet ride.
+const DRAFT: f32 = 1.3;
+/// Water at least this deep catches a fall.
+const CUSHION: f32 = 2.0;
+/// Feet this far under the floating height put the head under.
+const HEAD_UNDER: f32 = 0.3;
+/// Ground this little above a swimmer is no rise.
+const SWIM_STEP_UP: f32 = 0.02;
+
+/// A swimmer's share of its run speed: 35% with no Swimming skill, 70% at 200.
+fn swim_share(skill: i32) -> f32 {
+    0.35 + 0.35 * skill.clamp(0, 200) as f32 / 200.0
+}
+
+/// The seconds of air a body holds: 30 with no Swimming skill, 90 at 200.
+fn air_full(skill: i32) -> f32 {
+    30.0 + 60.0 * skill.clamp(0, 200) as f32 / 200.0
+}
+
+/// What the drowning costs the `step`th time since the body last breathed:
+/// 10, then double each time.
+fn drowning_cost(step: u32) -> f32 {
+    10.0 * 2f32.powi(step.min(24) as i32)
+}
+
+/// A small ground: a grid of two to six cells a side, shaped one of seven ways
 /// (a shelf, gentle ground, hills with faces among them, cliffs and terraces,
-/// anything at all, steps), raised over a floor it may dip under. The origin
+/// anything at all, steps, a bank), raised over a floor it may dip under. The origin
 /// and the cell are multiples that add up exactly, as every ground in use
 /// does (`Terrain::clamp_to_plate`'s note).
 fn draw_ground(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Terrain> {
@@ -627,11 +670,18 @@ fn draw_ground(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Terrain> {
     let oz = cell * f32::from(u.int_in_range(-8..=8i8)?);
     let oy = *u.choose(&[0.0f32, 0.0, -3.0, 12.5])?;
     let floor = oy + *u.choose(&[0.0f32, 0.0, -2.0, 1.5])?;
-    let style = u.int_in_range(0..=5u8)?;
+    let style = u.int_in_range(0..=6u8)?;
     let base = f32::from(u.int_in_range(0..=40u8)?) * 0.5;
+    // A bank's grade: 6, 14, 24 and 42 degrees, and 56, which a body may
+    // climb and may not stand on.
+    let bank = if style == 6 {
+        *u.choose(&[0.1f32, 0.25, 0.45, 0.9, 1.5])?
+    } else {
+        0.0
+    };
     let count = (grid + 1) * (grid + 1);
     let mut heights = Vec::with_capacity(count);
-    for _ in 0..count {
+    for i in 0..count {
         heights.push(match style {
             0 => base,
             // Up to 22 degrees between neighbours.
@@ -649,13 +699,62 @@ fn draw_ground(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Terrain> {
             // Anything, some of it under the floor.
             4 => f32::from(u.int_in_range(-20..=120i16)?) * 0.5,
             // Steps of 37, 56 and 66 degrees: either side of both limits.
-            _ => base + f32::from(u.int_in_range(0..=3u8)?) * cell * 0.75,
+            5 => base + f32::from(u.int_in_range(0..=3u8)?) * cell * 0.75,
+            // One even bank from side to side: with water on it, a shore to
+            // wade in from and to climb out onto.
+            _ => base + (i % (grid + 1)) as f32 * cell * bank,
         });
     }
     let terrain = Terrain::from_heights(grid, cell, [ox, oy, oz], floor, heights)
         .map_err(|_| arbitrary::Error::IncorrectFormat)?;
     let obstacles = draw_obstacles(u, &terrain)?;
-    Ok(terrain.with_obstacles(Arc::new(obstacles)))
+    let terrain = terrain.with_obstacles(Arc::new(obstacles));
+    Ok(match draw_water(u, &terrain)? {
+        Some(waters) => terrain.with_waters(Arc::new(waters)),
+        None => terrain,
+    })
+}
+
+/// Half the grounds lie partly under one still water: a level over all the
+/// ground lower than it, reaching well past the plate, so it has no edge but
+/// its own shores (a real lake is closed by its banks; the terrain author's
+/// report fails one that is not). The level is set a depth over the lowest
+/// ground (water to wade, water to swim that is too shallow to catch a fall,
+/// deep water) or part of the way up the ground's own relief, which puts a
+/// shore on the plate.
+fn draw_water(
+    u: &mut arbitrary::Unstructured,
+    terrain: &Terrain,
+) -> arbitrary::Result<Option<Waters>> {
+    if !u.ratio(1u8, 2u8)? {
+        return Ok(None);
+    }
+    let (min_x, min_z) = terrain.min_corner();
+    let grid = terrain.grid_size();
+    let cell = terrain.cell_size();
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    for iz in 0..=grid {
+        for ix in 0..=grid {
+            let (x, z) = (min_x + ix as f32 * cell, min_z + iz as f32 * cell);
+            low = low.min(terrain.ground(x, z));
+            high = high.max(terrain.ground(x, z));
+        }
+    }
+    let depth = if u.ratio(1u8, 2u8)? {
+        *u.choose(&[0.6f32, 1.2, 1.6, 1.9, 2.4, 3.5, 6.0, 12.0])?
+    } else {
+        (high - low) * *u.choose(&[0.25f32, 0.5, 0.75])?
+    };
+    let extent = grid as f32 * cell;
+    let water = Water {
+        name: "the soak's water".into(),
+        center: [min_x + extent * 0.5, min_z + extent * 0.5],
+        level: low + depth,
+        radius: extent * 4.0 + 100.0,
+    };
+    Waters::new(vec![water])
+        .map(Some)
+        .map_err(|_| arbitrary::Error::IncorrectFormat)
 }
 
 /// A point on the ground's plate or just off it, in sixteenths of its width.
@@ -665,6 +764,36 @@ fn draw_point(u: &mut arbitrary::Unstructured, terrain: &Terrain) -> arbitrary::
     let x = min_x + extent * f32::from(u.int_in_range(-2..=18i8)?) / 16.0;
     let z = min_z + extent * f32::from(u.int_in_range(-2..=18i8)?) / 16.0;
     Ok((x, z))
+}
+
+/// Where a walk begins: anywhere, or, on a ground with water, half the time
+/// at the water's edge, where it is about as deep as a body's draft: the line
+/// a walker crosses to float and a swimmer to stand. (Left to chance, one walk
+/// in a hundred crossed it.)
+fn draw_start(u: &mut arbitrary::Unstructured, terrain: &Terrain) -> arbitrary::Result<(f32, f32)> {
+    let anywhere = draw_point(u, terrain)?;
+    if terrain.waters().list().is_empty() || !u.ratio(1u8, 2u8)? {
+        return Ok(anywhere);
+    }
+    let (min_x, min_z) = terrain.min_corner();
+    let extent = terrain.grid_size() as f32 * terrain.cell_size();
+    let mut shore = Vec::new();
+    for iz in 0..=32u8 {
+        for ix in 0..=32u8 {
+            let x = min_x + extent * f32::from(ix) / 32.0;
+            let z = min_z + extent * f32::from(iz) / 32.0;
+            let depth = terrain
+                .water_level(x, z)
+                .map(|level| level - terrain.ground(x, z));
+            if depth.is_some_and(|d| (d - DRAFT).abs() < 0.5) {
+                shore.push((x, z));
+            }
+        }
+    }
+    if shore.is_empty() {
+        return Ok(anywhere);
+    }
+    Ok(shore[u.choose_index(shore.len())?])
 }
 
 /// Up to five solids, boxes and columns, anywhere on the plate and across its
@@ -696,9 +825,12 @@ fn draw_direction(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Vec3> {
         0..=15 => {
             let angle = std::f32::consts::TAU * f32::from(u.int_in_range(0..=15u8)?) / 16.0;
             let length = *u.choose(&[1.0f32, 1.0, 1.0, 0.5, 0.05])?;
+            // A dive or a rise with it some of the time: a swimmer's own to
+            // use, and nothing to anyone on foot.
+            let pitch = *u.choose(&[0.0f32, 0.0, 0.0, 0.0, 0.7, -0.7, 2.0, -2.0])?;
             Vec3 {
                 x: angle.cos() * length,
-                y: 0.0,
+                y: pitch,
                 z: angle.sin() * length,
             }
         }
@@ -776,6 +908,15 @@ struct Walk {
     tick: u32,
     sequence: u32,
     fall: Option<FallBook>,
+    /// The body's Swimming skill: set at the start, never trained here.
+    skill: i32,
+    /// The walk's own book of the body's air, in seconds, and of its
+    /// drowning: how often it has been hurt since it last breathed and how
+    /// long since the last time. Kept apart from the server's, so air the
+    /// server gave back under water or a hit it forgot shows.
+    air: f32,
+    drown_step: u32,
+    drown_clock: f32,
     report: WalkReport,
 }
 
@@ -798,7 +939,23 @@ impl Walk {
     fn hear(&mut self, msg: ClientWorldMsg) {
         let now = self.now();
         let at = self.conn.pos;
+        let stored = self.conn.latest_direction;
+        let was_swimming = self.conn.swimming;
         let outcome = handlers::handle_message(&mut self.server, &mut self.conn, CLIENT, msg, now);
+        // A direction the handler took: at most one length for anyone not in
+        // flight, and a vertical only from a body the movement step has in
+        // the water (a GM in flight is the other one that keeps its own).
+        let taken = self.conn.latest_direction;
+        if (taken.x, taken.y, taken.z) != (stored.x, stored.y, stored.z) && !self.conn.is_flying() {
+            assert!(
+                taken.length() <= 1.0 + 1e-5,
+                "the handler stored a direction of {taken:?}"
+            );
+            assert!(
+                was_swimming || taken.y == 0.0,
+                "the handler kept a vertical from a body that is not swimming: {taken:?}"
+            );
+        }
         // The handler stores what was asked and moves nobody: a body moves
         // once a tick, in the movement step, however many Moves arrive.
         let pos = self.conn.pos;
@@ -875,7 +1032,15 @@ impl Walk {
     /// In the air: it never rises, never ends inside a solid, and its fall
     /// stays the fall the walk's own book has; it lands only on a floor, for
     /// exactly the design's cost of the height fallen (nothing, let go by
-    /// `fly off`).
+    /// `fly off`). Water deep enough catches it instead, where it met the
+    /// water and for nothing; shallower water catches nothing.
+    /// In the water: it stays between the bed and the floating height, goes
+    /// no further than its Swimming skill's share of a run in any direction,
+    /// is turned by solids and held by faces as on land, leaves only onto
+    /// ground a walker could step onto, and a stroke hurts nobody.
+    /// Its air: used a second a second with its head under and never
+    /// otherwise, back ten times as fast with its head out; with none left it
+    /// is hurt every two seconds, 10 and doubling, and by nothing else.
     fn tick(&mut self) {
         let now = self.now();
         let terrain = &self.terrain;
@@ -899,6 +1064,16 @@ impl Walk {
         };
         let run = (dir.x * dir.x + dir.z * dir.z).sqrt();
         let n = self.tick;
+        let ground_before = terrain.ground(before.x, before.z);
+        let float_before = terrain.float_height(before.x, before.z);
+        // In the water: alive, not in flight or in the air, at or under the
+        // floating height where the water is swimming depth.
+        let swim_from = float_before.filter(|float| {
+            !dead
+                && flight_before.is_none()
+                && !vertical_before.airborne
+                && before.y <= *float + WALK_EPS
+        });
 
         // The state the tick begins in is itself held to rules.
         let booked = self.fall;
@@ -915,16 +1090,18 @@ impl Walk {
         }
         if !dead && flight_before.is_none() {
             assert!(
-                self.conn.latest_direction.y == 0.0
-                    && self.conn.latest_direction.length() <= 1.0 + 1e-5,
-                "tick {n}: on foot with a stored direction of {:?}",
+                self.conn.latest_direction.length() <= 1.0 + 1e-5,
+                "tick {n}: not in flight with a stored direction of {:?}",
                 self.conn.latest_direction
             );
             if !vertical_before.airborne {
+                // Standing on the ground, or in the water between the bed
+                // and the floating height: nowhere else.
+                let standing = (before.y - ground_before).abs() <= WALK_EPS;
                 assert!(
-                    (before.y - terrain.ground(before.x, before.z)).abs() <= WALK_EPS,
-                    "tick {n}: a body on the ground at {before:?} is not standing on it ({})",
-                    terrain.ground(before.x, before.z)
+                    standing || (swim_from.is_some() && before.y >= ground_before - WALK_EPS),
+                    "tick {n}: a body at {before:?} is neither standing on the ground \
+                     ({ground_before}) nor in the water (floating height {float_before:?})"
                 );
             }
         }
@@ -967,6 +1144,12 @@ on {terrain:?}"
             what()
         );
         let floor = fall::is_floor(terrain.gradient(after.x, after.z));
+        let float_after = terrain.float_height(after.x, after.z);
+        // Water deep enough to catch a fall there.
+        let deep_after = terrain
+            .water_level(after.x, after.z)
+            .is_some_and(|level| level - ground >= CUSHION);
+        let climb_limit = SLOPE_LIMIT_DEG.to_radians().tan() * (1.0 + SLOPE_SLACK);
 
         self.report.ticks += 1;
         if dead {
@@ -1030,6 +1213,29 @@ on {terrain:?}"
                     "the fall changed in the air ({vertical_before:?} to {vertical:?}), {}",
                     what()
                 );
+                assert!(
+                    !(deep_after && float_after.is_some_and(|f| after.y < f - WALK_EPS)),
+                    "a body fell on through deep water, {}",
+                    what()
+                );
+            } else if deep_after {
+                // Deep water caught it: in the water where it met it (at the
+                // floating height, or where it already was if lower), and for
+                // nothing, whatever the fall.
+                let float = float_after.unwrap_or(f32::NEG_INFINITY);
+                assert!(
+                    (after.y - before.y.min(float)).abs() <= WALK_EPS
+                        && after.y >= ground - WALK_EPS,
+                    "caught by the water, but not where it met it ({float}), {}",
+                    what()
+                );
+                assert!(
+                    hp == hp_before,
+                    "the water charged {hp_before} to {hp} for a fall, {}",
+                    what()
+                );
+                self.fall = None;
+                self.report.caught += 1;
             } else {
                 assert!(
                     (after.y - ground).abs() <= WALK_EPS && floor,
@@ -1048,6 +1254,112 @@ on {terrain:?}"
                 if cost > 0.0 {
                     self.report.hard_landings += 1;
                 }
+            }
+        } else if let Some(float_here) = swim_from {
+            self.report.swum += 1;
+            let reach = RUN_SPEED * swim_share(self.skill) * dt;
+            // The height the stroke starts from.
+            let from_y = before.y.min(float_here);
+            assert!(hp == hp_before, "hurt by a stroke, {}", what());
+            if free_before {
+                assert!(
+                    moved <= reach * run * PIECE_STRETCH + 0.01,
+                    "a swimmer went {moved} m on a stroke of {}, {}",
+                    reach * run,
+                    what()
+                );
+                if run == 0.0 {
+                    assert!(moved == 0.0, "a swimmer drifted on no input, {}", what());
+                }
+                assert!(
+                    obstacles.is_free(P2::of(after), BODY_RADIUS),
+                    "a swimmer swam into a solid, {}",
+                    what()
+                );
+            }
+            // Onto ground standing above where it swam: only by a step a
+            // walker could take (the slope rule), never up a face. The ground
+            // is what is measured, not the body, which may rise by its stroke
+            // as well.
+            let climbed = |what: &dyn Fn() -> String| {
+                if free_before {
+                    assert!(
+                        ground - from_y <= moved * climb_limit + WALK_EPS,
+                        "a swimmer climbed steeper than the slope limit, {}",
+                        what()
+                    );
+                    let (gx, gz) = terrain.gradient(after.x, after.z);
+                    assert!(
+                        (gx * gx + gz * gz).sqrt() <= climb_limit + 1e-5,
+                        "a swimmer climbed onto a face, {}",
+                        what()
+                    );
+                }
+            };
+            if vertical.airborne {
+                // Out of the water over an edge: a fall like any other, from
+                // the height it swam at.
+                assert!(
+                    float_after.is_none(),
+                    "in the air over water it could swim in, {}",
+                    what()
+                );
+                assert!(
+                    vertical.from_y == from_y && !vertical.harmless && after.y <= from_y + WALK_EPS,
+                    "a swimmer left the water with the fall {vertical:?}, {}",
+                    what()
+                );
+                self.fall = Some(FallBook {
+                    from_y,
+                    harmless: false,
+                });
+            } else if let Some(float_there) = float_after {
+                // Still in the water: between the bed and the floating
+                // height, and no further up or down than the stroke, unless
+                // the bed it swam onto stands higher or the water is lower.
+                assert!(
+                    after.y >= ground - WALK_EPS && after.y <= float_there + WALK_EPS,
+                    "a swimmer above the floating height ({float_there}) or under the bed \
+                     ({ground}), {}",
+                    what()
+                );
+                let up = reach * dir.y.max(0.0);
+                let down = reach * (-dir.y).max(0.0);
+                assert!(
+                    after.y <= (from_y + up).max(ground) + WALK_EPS,
+                    "a swimmer rose further than its stroke of {up}, {}",
+                    what()
+                );
+                assert!(
+                    after.y >= (from_y - down).min(float_there) - WALK_EPS,
+                    "a swimmer sank further than its stroke of {down}, {}",
+                    what()
+                );
+                if ground > from_y + SWIM_STEP_UP + WALK_EPS {
+                    climbed(&what);
+                }
+            } else {
+                // Out of swimming depth, onto the shallows or a bank: it
+                // stands on the ground there, which it reached by a step up
+                // the slope rule allows, a step so small it is no rise, or a
+                // step down onto a floor within the floor's snap.
+                assert!(
+                    (after.y - ground).abs() <= WALK_EPS,
+                    "a swimmer left the water and stands on nothing ({ground}), {}",
+                    what()
+                );
+                if after.y > from_y + SWIM_STEP_UP + WALK_EPS {
+                    climbed(&what);
+                } else if after.y <= from_y {
+                    assert!(floor, "a swimmer came out onto a face, {}", what());
+                    assert!(
+                        from_y - after.y
+                            <= moved * fall::floor_tan() + fall::FLOOR_SNAP_LENGTH + WALK_EPS,
+                        "a swimmer followed the ground down past its snap, {}",
+                        what()
+                    );
+                }
+                self.report.climbed_out += 1;
             }
         } else {
             let step = RUN_SPEED * dt * run;
@@ -1082,6 +1394,20 @@ on {terrain:?}"
                     from_y: before.y,
                     harmless: false,
                 });
+            } else if let Some(float_there) = float_after {
+                // Walked down a bank into swimming depth: afloat at the
+                // floating height, and not lifted to it.
+                assert!(
+                    (after.y - float_there).abs() <= WALK_EPS,
+                    "a body on foot in swimming depth is not afloat ({float_there}), {}",
+                    what()
+                );
+                assert!(
+                    after.y <= before.y + WALK_EPS,
+                    "a step into the water lifted the body, {}",
+                    what()
+                );
+                self.report.waded_in += 1;
             } else {
                 assert!(
                     (after.y - ground).abs() <= WALK_EPS,
@@ -1090,15 +1416,14 @@ on {terrain:?}"
                 );
                 if after.y > before.y {
                     if free_before {
-                        let limit = SLOPE_LIMIT_DEG.to_radians().tan() * (1.0 + SLOPE_SLACK);
                         assert!(
-                            after.y - before.y <= moved * limit + WALK_EPS,
+                            after.y - before.y <= moved * climb_limit + WALK_EPS,
                             "a step climbed steeper than the slope limit, {}",
                             what()
                         );
                         let (gx, gz) = terrain.gradient(after.x, after.z);
                         assert!(
-                            (gx * gx + gz * gz).sqrt() <= limit + 1e-5,
+                            (gx * gx + gz * gz).sqrt() <= climb_limit + 1e-5,
                             "a step climbed onto a face, {}",
                             what()
                         );
@@ -1133,7 +1458,47 @@ on {terrain:?}"
                 self.report.at_edge += 1;
             }
         }
-        // The death sweep, which follows the movement step in a real tick.
+        // The breath step, which follows the movement step in a real tick,
+        // against the walk's own book of the body's air. Its head is under
+        // when it is alive, in the water (not in flight, not in the air) and
+        // its feet are more than `HEAD_UNDER` below the floating height.
+        let alive = self.conn.hp > 0.0 && !self.conn.death_processed;
+        let in_water = alive && self.conn.flight.is_none() && !self.conn.vertical.airborne;
+        let under = in_water && float_after.is_some_and(|float| after.y < float - HEAD_UNDER);
+        let full = air_full(self.skill);
+        let mut owed = 0.0;
+        if under {
+            self.report.under += 1;
+            self.air = (self.air - dt).max(0.0);
+            if self.air <= 0.0 {
+                self.drown_clock += dt;
+                if self.drown_clock >= 2.0 {
+                    self.drown_clock -= 2.0;
+                    owed = drowning_cost(self.drown_step);
+                    self.drown_step += 1;
+                    self.report.drowned += 1;
+                }
+            }
+        } else {
+            self.air = (self.air + dt * 10.0).min(full);
+            self.drown_step = 0;
+            self.drown_clock = 0.0;
+        }
+        let hp_at_breath = self.conn.hp;
+        breathe(&mut self.conn, &self.terrain, dt);
+        let air = self.conn.air.unwrap_or(f32::NAN);
+        assert!(
+            (air - self.air).abs() <= 1e-3,
+            "tick {n}: the server has {air} s of air where the walk has {} (head under: {under}) \
+             at {after:?}",
+            self.air
+        );
+        assert!(
+            self.conn.hp == (hp_at_breath - owed).max(0.0),
+            "tick {n}: a breath that should cost {owed} took {hp_at_breath} to {} at {after:?}",
+            self.conn.hp
+        );
+        // The death sweep, which follows in a real tick.
         if self.conn.hp <= 0.0 {
             self.conn.death_processed = true;
         }
@@ -1231,9 +1596,22 @@ pub fn walk(data: &[u8]) -> WalkReport {
     let Ok(terrain) = draw_ground(&mut input) else {
         return WalkReport::default();
     };
-    let Ok((x, z)) = draw_point(&mut input, &terrain) else {
+    let Ok((x, z)) = draw_start(&mut input, &terrain) else {
         return WalkReport::default();
     };
+    let Ok(skill) = input.choose(&[0i32, 0, 60, 200]).copied() else {
+        return WalkReport::default();
+    };
+    // A full breath, or what a body that came back to the world in the middle
+    // of a dive has left (the server keeps it for a body that leaves): a walk
+    // is twelve seconds long and a breath thirty or more.
+    let Ok(air) = input
+        .choose(&[f32::INFINITY, f32::INFINITY, 4.0, 1.0, 0.2, 0.0])
+        .copied()
+    else {
+        return WalkReport::default();
+    };
+    let air = air.min(air_full(skill));
     let mut server = renet::RenetServer::new(super::connection_config());
     server.add_connection(CLIENT);
     let started = Instant::now();
@@ -1241,6 +1619,8 @@ pub fn walk(data: &[u8]) -> WalkReport {
     conn.ready = true;
     conn.in_world = true;
     conn.is_gm = true;
+    conn.utility_skills.insert("swimming".to_string(), skill);
+    conn.air = Some(air);
     let mut walk = Walk {
         server,
         conn,
@@ -1249,6 +1629,10 @@ pub fn walk(data: &[u8]) -> WalkReport {
         tick: 0,
         sequence: 0,
         fall: None,
+        skill,
+        air,
+        drown_step: 0,
+        drown_clock: 0.0,
         report: WalkReport::default(),
     };
     walk.place(x, z);
@@ -1374,20 +1758,24 @@ mod tests {
         );
     }
 
-    /// The walk soak: three thousand random walks through the real movement
-    /// step (Moves of any direction through the handler, silences, flight,
-    /// flings, deaths, dropped links, on small random grounds with solids on
-    /// them and at their edges), from a fixed seed. Every tick is held to the
+    /// The walk soak: four thousand random walks through the real movement
+    /// step and the breath step after it (Moves of any direction through the
+    /// handler, silences, flight, flings, deaths, dropped links, on small
+    /// random grounds with solids on them and at their edges, half of them
+    /// partly under water), from a fixed seed. Every tick is held to the
     /// rules in `Walk::tick`: on the plate, on or above the ground, out of
     /// every solid, no faster than a run, up no face and down none unhurt, a
-    /// fall costing what its height costs. The coverage-guided run is
+    /// fall costing what its height costs unless deep water takes it; in the
+    /// water between the bed and the floating height and no faster than a
+    /// swimmer; its air used only with its head under and the drowning what
+    /// the design says. The coverage-guided run is
     /// `cargo +nightly fuzz run walk`.
     #[test]
     fn random_walks_never_break_the_rules_of_where_a_body_may_be() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x0050_445f_5741_4c4b);
         let mut buf: Vec<u8> = Vec::with_capacity(1024);
         let mut total = super::WalkReport::default();
-        for _ in 0..3_000 {
+        for _ in 0..4_000 {
             buf.clear();
             buf.resize(96 + (rng.next_u32() as usize) % 600, 0);
             rng.fill_bytes(&mut buf);
@@ -1401,10 +1789,18 @@ mod tests {
             total.hard_landings += report.hard_landings;
             total.flown += report.flown;
             total.dead += report.dead;
+            total.swum += report.swum;
+            total.under += report.under;
+            total.waded_in += report.waded_in;
+            total.climbed_out += report.climbed_out;
+            total.caught += report.caught;
+            total.drowned += report.drowned;
         }
         // The soak means nothing if the bodies stood still on flat ground:
         // it has to have walked, been refused, been held at an edge, been
-        // turned by a solid, fallen, landed hard, flown and died, many times.
+        // turned by a solid, fallen, landed hard, flown and died, many times;
+        // and swum, dived, waded in, climbed out, been caught by deep water
+        // and drowned.
         let enough = total.ticks > 500_000
             && total.steps > 120_000
             && total.refused > 10_000
@@ -1413,7 +1809,13 @@ mod tests {
             && total.airborne > 100_000
             && total.hard_landings > 1_200
             && total.flown > 40_000
-            && total.dead > 5_000;
+            && total.dead > 5_000
+            && total.swum > 150_000
+            && total.under > 100_000
+            && total.waded_in > 80
+            && total.climbed_out > 120
+            && total.caught > 1_000
+            && total.drowned > 400;
         assert!(
             enough,
             "the walks did not go where the rules bite: {total:?}"

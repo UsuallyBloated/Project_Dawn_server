@@ -741,12 +741,29 @@ impl Entity {
     /// slope rule refused, a held one, and every step along a wall return
     /// false: the stuck clock starts on those, and the evade rule reads them
     /// as "not on a clear run at its target".
+    ///
+    /// A land creature never stands in swimming depth (world/water.rs). One
+    /// that finds itself there (a charm that ended out in a lake, where the
+    /// pet it was swam with its owner) is set down ashore before it takes a
+    /// step (`ashore`), and goes on from there the next tick. Held where it
+    /// was by its own rule, it evaded for `MOB_STUCK_SECS` and warped home.
     fn step_on(
         &mut self,
         terrain: &crate::world::terrain::Terrain,
         goal: Vec3f,
         step: f32,
     ) -> bool {
+        if !self.is_pet() && terrain.float_height(self.pos.x, self.pos.z).is_some() {
+            let shore = Self::ashore(terrain, self.pos, self.spawn_pos);
+            if terrain.float_height(shore.x, shore.z).is_some() {
+                // Nowhere to go (its home is under water too): held, as any
+                // land creature at swimming depth is.
+                return false;
+            }
+            self.pos = shore;
+            self.detour = None;
+            return true;
+        }
         // Sine and cosine of the two turns tried.
         const TURNS: [(f32, f32); 2] = [
             (
@@ -860,6 +877,37 @@ impl Entity {
         }
         self.pos = terrain.ground_vec(to);
         on_its_way
+    }
+
+    /// Where a land creature found in swimming depth at `from` is set down:
+    /// the first ground out of swimming depth on the straight line to its
+    /// `home` (a lake is closed by its banks and nothing has its home in one,
+    /// so the line crosses a shore), stood there as every placement stands a
+    /// body (`Obstacles::place`: clear of solids, on the ground). `home`
+    /// itself when the line finds no such ground.
+    fn ashore(terrain: &crate::world::terrain::Terrain, from: Vec3f, home: Vec3f) -> Vec3f {
+        /// How far apart the line is looked at, metres, and how many times at
+        /// most (the zone is 4 km across).
+        const PROBE_M: f32 = 1.0;
+        const PROBES: u32 = 4096;
+        let dist = from.xz_distance_to(home);
+        if dist.is_finite() && dist > 0.0 {
+            for i in 1..=((dist / PROBE_M).ceil() as u32).min(PROBES) {
+                let t = (i as f32 * PROBE_M / dist).min(1.0);
+                let at = Vec3f {
+                    x: from.x + (home.x - from.x) * t,
+                    y: from.y,
+                    z: from.z + (home.z - from.z) * t,
+                };
+                if terrain.float_height(at.x, at.z).is_none() {
+                    let placed = terrain.obstacles().place(terrain, at);
+                    if terrain.float_height(placed.x, placed.z).is_none() {
+                        return placed;
+                    }
+                }
+            }
+        }
+        terrain.obstacles().place(terrain, home)
     }
 
     /// The stuck clock after a step toward `goal`, now `dist` away, was tried
@@ -3674,6 +3722,83 @@ mod tests {
             !matches!(e.state, EnemyState::Chase),
             "it gave the swimmer up: {:?}",
             e.state
+        );
+    }
+
+    /// A land mob that finds itself in swimming depth (a charm that ended out
+    /// in the lake) is set down on the first ground out of swimming depth on
+    /// the line to its home, and walks on from there; it used to stand in the
+    /// water, held by its own rule, until the stuck clock warped it home. A
+    /// pet in the same water is left where it swims, and a mob whose home is
+    /// under water too has nowhere to go and is held as before.
+    #[test]
+    fn a_land_mob_found_in_swimming_depth_is_set_down_ashore() {
+        let t = lake();
+        let start = Instant::now();
+        let home = Vec3f {
+            x: -9.0,
+            y: 10.0,
+            z: 0.0,
+        };
+        let middle = Vec3f {
+            x: 2.0,
+            y: 7.7,
+            z: 0.0,
+        };
+        let swimmer = Vec3f {
+            x: 4.0,
+            y: 7.7,
+            z: 3.0,
+        };
+        let mut mob = Entity::from_spawn(0, home, template(), start);
+        mob.pos = middle;
+        assert!(t.float_height(mob.pos.x, mob.pos.z).is_some());
+        assert!(mob.step_on(&t, swimmer, 0.25), "set ashore, it got on");
+        assert!(
+            t.float_height(mob.pos.x, mob.pos.z).is_none(),
+            "out of swimming depth: {:?}",
+            mob.pos
+        );
+        assert!(
+            mob.pos.x < -3.6 && mob.pos.x > -5.1 && mob.pos.z.abs() < 1e-3,
+            "at the shore on the line to its home, no further: {:?}",
+            mob.pos
+        );
+        assert!(
+            (mob.pos.y - t.ground(mob.pos.x, mob.pos.z)).abs() < 1e-3,
+            "standing on the ground there: {:?}",
+            mob.pos
+        );
+        // From the shore it is an ordinary land mob again: a step back at
+        // the swimmer is refused where the water deepens.
+        let shore = mob.pos;
+        for _ in 0..40 {
+            mob.step_on(&t, swimmer, 0.25);
+            assert!(t.float_height(mob.pos.x, mob.pos.z).is_none());
+        }
+        assert!(
+            mob.pos.xz_distance_to(shore) < 2.0,
+            "held at the shore: {:?}",
+            mob.pos
+        );
+
+        // A pet in the same water swims on.
+        let mut pet = Entity::from_spawn(1, home, template(), start);
+        pet.owner = Some(7);
+        pet.pos = middle;
+        pet.step_on(&t, swimmer, 0.25);
+        assert!(
+            t.float_height(pet.pos.x, pet.pos.z).is_some() && pet.pos.x > 2.0,
+            "the pet swam on: {:?}",
+            pet.pos
+        );
+
+        // A mob whose home is in the water too is held where it is.
+        let mut lost = Entity::from_spawn(2, middle, template(), start);
+        assert!(!lost.step_on(&t, swimmer, 0.25));
+        assert_eq!(
+            (lost.pos.x, lost.pos.y, lost.pos.z),
+            (middle.x, middle.y, middle.z)
         );
     }
 

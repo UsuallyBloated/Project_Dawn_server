@@ -103,8 +103,9 @@ pub(in crate::world) fn head_under(conn: &PerConnection, terrain: &Terrain) -> b
 /// `DROWN_FIRST_DAMAGE` the first time and double each time after (the first
 /// hit comes one interval after the air runs out). With its head out the air
 /// comes back `AIR_REFILL_RATE` times as fast and the doubling starts over.
-/// The dead hold no breath: a respawn starts with all its air. The hit points
-/// are taken here; the caller tells the player and marks the damage.
+/// The dead hold no breath (`head_under` is never true of them), so a body
+/// that drowned has its air back before it can respawn. The hit points are
+/// taken here; the caller tells the player and marks the damage.
 pub(in crate::world) fn breathe(
     conn: &mut PerConnection,
     terrain: &Terrain,
@@ -113,11 +114,7 @@ pub(in crate::world) fn breathe(
     let full = air_capacity_of(conn);
     let mut air = conn.air.unwrap_or(full).clamp(0.0, full);
     let mut event = None;
-    if conn.hp <= 0.0 || conn.death_processed {
-        air = full;
-        conn.drown_step = 0;
-        conn.drown_clock = 0.0;
-    } else if head_under(conn, terrain) {
+    if head_under(conn, terrain) {
         air = (air - dt).max(0.0);
         if air <= 0.0 {
             conn.drown_clock += dt;
@@ -319,6 +316,8 @@ mod tests {
         assert_eq!(strong.hp, 0.0);
     }
 
+    /// A drowned body lying on the bed is hurt no more, and its air is back
+    /// within three seconds (thirty seconds at ten times the rate).
     #[test]
     fn the_dead_hold_no_breath_and_come_back_with_all_of_it() {
         let terrain = pool();
@@ -326,9 +325,10 @@ mod tests {
         conn.air = Some(0.0);
         conn.drown_step = 3;
         conn.hp = 0.0;
-        assert!(breathe_for(&mut conn, &terrain, 5.0).is_empty());
+        assert!(breathe_for(&mut conn, &terrain, 0.05).is_empty());
+        assert_eq!(conn.drown_step, 0, "the drowning stops with the death");
+        assert!(breathe_for(&mut conn, &terrain, 3.0).is_empty());
         assert_eq!(conn.air, Some(water::AIR_SECS_UNSKILLED));
-        assert_eq!(conn.drown_step, 0);
     }
 
     #[test]

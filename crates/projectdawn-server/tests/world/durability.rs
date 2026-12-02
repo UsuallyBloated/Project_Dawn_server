@@ -221,11 +221,12 @@ async fn skill_progress_persists_load_path() {
 }
 
 /// The fourth skill kind (PD_W0033): a Swimming score in the database is the
-/// one the character enters the world with, and a Troll with no row is born
-/// with five. It fails on a loader that does not know the `utility` kind (the
-/// saved score would be dropped and every login start at nothing).
+/// one the character enters the world with, and with no row a Troll is born
+/// with five and a Kel`varath with twenty-five. It fails on a loader that does
+/// not know the `utility` kind (the saved score would be dropped and every
+/// login start at nothing).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_saved_swimming_score_and_a_trolls_birthright_reach_the_snapshot() {
+async fn a_saved_swimming_score_and_a_races_birthright_reach_the_snapshot() {
     let h = start_both().await;
     let (a_session, a_char_id, a_token) =
         provision_client(&h.auth_url, "swimsave", "Swimsava", "Human", "Warrior").await;
@@ -242,10 +243,13 @@ async fn a_saved_swimming_score_and_a_trolls_birthright_reach_the_snapshot() {
     .expect("seed the swimming row");
     let (t_session, t_char_id, t_token) =
         provision_client(&h.auth_url, "swimtroll", "Trolla", "Troll", "Warrior").await;
+    let (k_session, k_char_id, k_token) =
+        provision_client(&h.auth_url, "swimkel", "Kelva", "Kel`varath", "Warrior").await;
 
     for (token, session, char_id, expected) in [
         (a_token, a_session, a_char_id, 37),
         (t_token, t_session, t_char_id, 5),
+        (k_token, k_session, k_char_id, 25),
     ] {
         let mut c = WorldClient::start(token, &session, char_id).await;
         let snap = c

@@ -162,15 +162,22 @@ pub fn utility_cap(key: &str, level: i32) -> i32 {
 pub const SWIM_CAP_PER_LEVEL: i32 = 5;
 pub const SWIM_CAP_BASE: i32 = 5;
 
-/// What a race is born with in a utility skill (the client repo's
-/// docs/design/race_stats.md: Trolls and Kel`varath start with 5 Swimming).
+/// What a race is born with in a utility skill. Swimming: a Kel`varath 25
+/// (the user's call, 2026-12-01, between the 5 of the client repo's
+/// docs/design/race_stats.md and the 50 of its utility_passive.md), a Troll 5
+/// (race_stats.md). A start above the level's cap stands: nothing lowers a
+/// score, and `try_advance` only waits for the cap to pass it (a Kel`varath's
+/// first Swimming roll can land at level 5, where the cap is 30). Kept in
+/// lockstep with the client's `UtilitySkillDefinitions`.
 pub fn utility_start(race: &str, key: &str) -> i32 {
     match (key, race) {
-        ("swimming", "Troll") | ("swimming", "Kel`varath") => RACIAL_SWIM_START,
+        ("swimming", "Kel`varath") => KELVARATH_SWIM_START,
+        ("swimming", "Troll") => TROLL_SWIM_START,
         _ => 0,
     }
 }
-pub const RACIAL_SWIM_START: i32 = 5;
+pub const KELVARATH_SWIM_START: i32 = 25;
+pub const TROLL_SWIM_START: i32 = 5;
 
 fn lookup_table(skill: Skill) -> CapTable<'static> {
     match skill {
@@ -656,8 +663,41 @@ mod tests {
         assert_eq!(cap_for(Skill::Utility, "Cleric", 60, "juggling"), 0);
         assert!(class_trains(Skill::Utility, "Monk", "swimming"));
         assert_eq!(utility_start("Troll", "swimming"), 5);
-        assert_eq!(utility_start("Kel`varath", "swimming"), 5);
+        assert_eq!(utility_start("Kel`varath", "swimming"), 25);
         assert_eq!(utility_start("Human", "swimming"), 0);
+        assert_eq!(utility_start("Kel`varath", "juggling"), 0);
+    }
+
+    /// A Kel`varath is born with more Swimming than a level 1 character may
+    /// learn (25 against a cap of 10). The start stands, and no roll adds to
+    /// it until the level's cap has passed it: a head start, never a higher
+    /// ceiling.
+    #[test]
+    fn a_racial_start_above_the_cap_stands_and_waits_for_the_cap() {
+        let mut spawn = crate::world::fuzzing::spawn();
+        spawn.race = "Kel`varath".to_string();
+        spawn.level = 1;
+        let mut conn = PerConnection::from_spawn(spawn, std::time::Instant::now());
+        seed_starting_scores(&mut conn);
+        assert_eq!(conn.utility_skills["swimming"], 25);
+        for _ in 0..2_000 {
+            assert_eq!(try_advance(&mut conn, Skill::Utility, "swimming"), None);
+        }
+        assert_eq!(conn.utility_skills["swimming"], 25);
+
+        // Level 4: the cap is 25, the score's own number. Still nothing.
+        conn.level = 4;
+        for _ in 0..2_000 {
+            assert_eq!(try_advance(&mut conn, Skill::Utility, "swimming"), None);
+        }
+
+        // Level 5: the cap is 30, and the skill is learned again, to the cap
+        // and no further.
+        conn.level = 5;
+        for _ in 0..20_000 {
+            try_advance(&mut conn, Skill::Utility, "swimming");
+        }
+        assert_eq!(conn.utility_skills["swimming"], 30);
     }
 
     #[test]

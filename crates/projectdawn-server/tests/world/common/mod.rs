@@ -590,6 +590,7 @@ impl WorldClient {
             direction,
             jumping: false,
             yaw: 0.0,
+            crouching: false,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -602,6 +603,7 @@ impl WorldClient {
             direction,
             jumping,
             yaw: 0.0,
+            crouching: false,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -613,6 +615,20 @@ impl WorldClient {
             direction,
             jumping: false,
             yaw,
+            crouching: false,
+        };
+        send_msg(&mut self.client, CHANNEL_POSITION, &msg);
+    }
+
+    /// A Move carrying the crouch flag (PD_W0033): read into the pose other
+    /// players are told and nothing else.
+    pub fn send_move_crouch(&mut self, sequence: u32, direction: Vec3, crouching: bool) {
+        let msg = ClientWorldMsg::Move {
+            sequence,
+            direction,
+            jumping: false,
+            yaw: 0.0,
+            crouching,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }

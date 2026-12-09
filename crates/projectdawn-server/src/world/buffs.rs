@@ -528,6 +528,13 @@ pub fn is_hidden(buffs: &[ActiveBuff]) -> bool {
         .any(|b| matches!(b.effect, BuffEffect::Stealth | BuffEffect::Feigned))
 }
 
+/// True while the bearer is feigning death (the pose relay shows them lying).
+pub fn is_feigning(buffs: &[ActiveBuff]) -> bool {
+    buffs
+        .iter()
+        .any(|b| matches!(b.effect, BuffEffect::Feigned))
+}
+
 /// True while the bearer is stunned: no move, swing, cast or skill.
 pub fn is_stunned(buffs: &[ActiveBuff]) -> bool {
     buffs.iter().any(|b| matches!(b.effect, BuffEffect::Stun))

@@ -153,6 +153,7 @@ async fn world_connect_move_position_disconnect() {
         },
         jumping: false,
         yaw: 0.0,
+        crouching: false,
     };
     send_msg(&mut client, CHANNEL_POSITION, &move_msg);
 

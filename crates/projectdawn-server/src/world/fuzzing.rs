@@ -1014,6 +1014,7 @@ impl Walk {
             direction,
             jumping: facing.1,
             yaw: facing.0,
+            crouching: false,
         });
     }
 

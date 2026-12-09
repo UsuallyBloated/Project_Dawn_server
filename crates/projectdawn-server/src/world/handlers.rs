@@ -792,6 +792,7 @@ pub fn handle_message(
             direction,
             jumping,
             yaw,
+            crouching,
         } => {
             // Death lock: a dead player stays put. Without this you could walk
             // your corpse around during the respawn countdown, and worse, keep
@@ -888,6 +889,10 @@ pub fn handle_message(
             // forged huge value stays a facing and not a 1e30 in the database.
             conn.yaw = (yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
+            // The crouch (PD_W0033): cosmetic, read into the pose other
+            // players are told (`PerConnection::pose`) and nothing else. The
+            // crouch's slower walk is the client's shorter direction.
+            conn.crouching = crouching;
             // The jump is cosmetic and separate from the direction: it is
             // relayed as a one-shot for peers to animate, and nothing here
             // reads it into `pos` (the ground alone decides Y).
@@ -2663,6 +2668,30 @@ pub fn send_entity_spawn(server: &mut RenetServer, recipient_id: ClientId, conn:
     };
     if let Some(bytes) = encode(&msg) {
         server.send_message(recipient_id, CHANNEL_SYSTEM, bytes);
+    }
+    // The pose relay's newcomer rule: whoever is shown this player is told
+    // the pose every other viewer holds, so a late arrival sees a seated
+    // player seated. Here, so no site that shows a player can forget it.
+    if conn.pose_told != protocol::world::Pose::Standing {
+        send_player_pose(server, &[recipient_id], conn.char_id as u64, conn.pose_told);
+    }
+}
+
+/// A player's pose to the players who can see them (the pose relay). Never
+/// sent to the player themself.
+pub fn send_player_pose(
+    server: &mut RenetServer,
+    recipients: &[ClientId],
+    id: u64,
+    pose: protocol::world::Pose,
+) {
+    if recipients.is_empty() {
+        return;
+    }
+    let msg = ServerWorldMsg::PlayerPose { id, pose };
+    let Some(bytes) = encode(&msg) else { return };
+    for recipient in recipients {
+        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
     }
 }
 

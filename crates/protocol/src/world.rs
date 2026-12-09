@@ -206,6 +206,11 @@ use serde::{Deserialize, Serialize};
 /// the END of `ServerWorldMsg`: the air a body has left, to its owner alone.
 /// Swimming is the first skill of a fourth kind, `SkillKind::Utility`
 /// (appended), so `SkillProgressSnapshot` gains a trailing `utility` list.
+/// Riding the same bump, the pose relay (the client repo's
+/// docs/design/pose_relay.md, user 2026-12-09): `PlayerPose` is appended
+/// after `BreathUpdate`, telling the players who can see a character whether
+/// it stands, crouches, sits, lies, swims or flies, and `Move` gains a
+/// trailing `crouching` flag, the one stance only the client knows.
 /// Both sides move together.
 pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3333; // "PD_W0033"
 
@@ -614,6 +619,10 @@ pub enum ClientWorldMsg {
         /// The body's facing (Godot `rotation.y`, radians). Cosmetic: the
         /// server stores it for the `Position` fan and reads it into nothing.
         yaw: f32,
+        /// PD_W0033: the body is crouched. Cosmetic: the server reads it into
+        /// the pose it tells other players (`PlayerPose`) and into nothing
+        /// else; the crouch's slower walk is already a shorter `direction`.
+        crouching: bool,
     },
 
     // Combat (intent only — server resolves outcomes)
@@ -1860,6 +1869,54 @@ pub enum ServerWorldMsg {
         air_secs: f32,
         full_secs: f32,
     },
+    /// PD_W0033 — what a player is doing, as the server works it out from
+    /// its own state (the pose relay): to the players who can see them,
+    /// never to the player, when it changes (at most once per
+    /// `POSE_RELAY_MIN_INTERVAL`), and after the `EntitySpawn` that shows
+    /// them to a newcomer when it is not `Standing`. Cosmetic: nothing reads
+    /// it back.
+    PlayerPose {
+        id: EntityId,
+        pose: Pose,
+    },
+}
+
+/// A player's stance as other players see it (`PlayerPose`). The server
+/// picks the first that holds, in the order of [`Pose::ALL`]'s reverse:
+/// flying, swimming, lying (a feign death), sitting, crouching, standing.
+/// Death is not a pose: `EntityDied` and the corpse say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Pose {
+    Standing,
+    Crouching,
+    Sitting,
+    Lying,
+    Swimming,
+    Flying,
+}
+
+impl Pose {
+    /// Every pose, in wire order.
+    pub const ALL: [Pose; 6] = [
+        Pose::Standing,
+        Pose::Crouching,
+        Pose::Sitting,
+        Pose::Lying,
+        Pose::Swimming,
+        Pose::Flying,
+    ];
+
+    /// The lowercase name the client is given ("standing", "sitting" ...).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Pose::Standing => "standing",
+            Pose::Crouching => "crouching",
+            Pose::Sitting => "sitting",
+            Pose::Lying => "lying",
+            Pose::Swimming => "swimming",
+            Pose::Flying => "flying",
+        }
+    }
 }
 
 /// First entity id reserved for server-spawned enemies. Player char_ids are

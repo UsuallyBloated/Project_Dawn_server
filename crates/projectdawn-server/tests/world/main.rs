@@ -22,6 +22,7 @@ mod inventory;
 mod melee;
 mod obstacles;
 mod pets;
+mod poses;
 mod presence;
 mod roam;
 mod smoke;

@@ -377,6 +377,14 @@ impl NetClient {
     #[signal]
     fn player_jumped(id: i64);
 
+    /// PD_W0033 — what a player you can see is doing (never your own), as
+    /// the server works it out: "standing", "crouching", "sitting", "lying"
+    /// (a feign death), "swimming" or "flying". On a change, and after the
+    /// `entity_spawn` that shows you a player who is not standing. The pose
+    /// relay, the client repo's docs/design/pose_relay.md; cosmetic.
+    #[signal]
+    fn player_pose(id: i64, pose: GString);
+
     /// The memorized spell bar as the server holds it (index = gem, "" =
     /// empty); `seeded` false means the server holds none yet and the client
     /// may offer its own once. Client-authority audit fix 5.
@@ -736,8 +744,17 @@ impl NetClient {
     /// Send a Move intent on the unreliable position channel. Server clamps
     /// `direction` to unit length and applies the speed cap; we just relay it.
     /// `yaw` is the body's facing (PD_W0029), relayed to peers as sent.
+    /// `crouching` (PD_W0033) is read by the server into the pose other
+    /// players see and nothing else.
     #[func]
-    fn send_move(&mut self, sequence: i64, direction: Vector3, jumping: bool, yaw: f32) -> bool {
+    fn send_move(
+        &mut self,
+        sequence: i64,
+        direction: Vector3,
+        jumping: bool,
+        yaw: f32,
+        crouching: bool,
+    ) -> bool {
         let msg = ClientWorldMsg::Move {
             sequence: sequence.max(0) as u32,
             direction: WireVec3 {
@@ -747,6 +764,7 @@ impl NetClient {
             },
             jumping,
             yaw,
+            crouching,
         };
         self.send_app(CHANNEL_POSITION, &msg)
     }
@@ -2025,6 +2043,10 @@ enum Incoming {
         air_secs: f32,
         full_secs: f32,
     },
+    PlayerPose {
+        id: i64,
+        pose: &'static str,
+    },
     ChatMessage {
         speaker: String,
         channel: i64,
@@ -2921,6 +2943,12 @@ impl NetClient {
                         ],
                     );
                 }
+                Incoming::PlayerPose { id, pose } => {
+                    self.base_mut().emit_signal(
+                        "player_pose",
+                        &[id.to_variant(), GString::from(pose).to_variant()],
+                    );
+                }
                 Incoming::SkillProgressSnapshot {
                     weapon,
                     armor,
@@ -3439,6 +3467,10 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
         } => Incoming::BreathUpdate {
             air_secs,
             full_secs,
+        },
+        ServerWorldMsg::PlayerPose { id, pose } => Incoming::PlayerPose {
+            id: id as i64,
+            pose: pose.as_str(),
         },
         ServerWorldMsg::ChatMessage {
             speaker,

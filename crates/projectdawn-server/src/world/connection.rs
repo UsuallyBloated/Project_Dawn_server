@@ -387,6 +387,14 @@ pub struct PerConnection {
     pub last_move_jumping: bool,
     /// When this player's last jump was relayed (`JUMP_RELAY_MIN_INTERVAL`).
     pub last_jump_relayed_at: Option<Instant>,
+    /// The `crouching` flag of the last accepted Move (PD_W0033). Read into
+    /// the pose other players are told and into nothing else.
+    pub crouching: bool,
+    /// The pose the players in view were last told (`PlayerPose`), and when.
+    /// Every viewer holds this one: a newcomer is given it with the spawn,
+    /// and the pose relay tells everyone when the real pose has moved off it.
+    pub pose_told: protocol::world::Pose,
+    pub pose_told_at: Option<Instant>,
 
     /// Track 6: authoritative resources. Seeded from DB at spawn, mutated
     /// by the regen tick + future combat / heal / damage paths, fanned out
@@ -803,6 +811,9 @@ impl PerConnection {
             last_move_received: None,
             last_move_jumping: false,
             last_jump_relayed_at: None,
+            crouching: false,
+            pose_told: protocol::world::Pose::Standing,
+            pose_told_at: None,
             hp: spawn.hp,
             max_hp: spawn.max_hp,
             mp: spawn.mp,
@@ -1026,6 +1037,51 @@ impl PerConnection {
     /// [`super::HEARTBEAT_TIMEOUT`] of wall-clock time.
     pub fn is_app_idle(&self, now: Instant) -> bool {
         now.duration_since(self.last_packet) >= super::HEARTBEAT_TIMEOUT
+    }
+
+    /// What this player is doing, as other players are to see it (the pose
+    /// relay, the client repo's docs/design/pose_relay.md): the first of
+    /// these that holds, all of it the server's own state but the crouch.
+    /// A dead body stands (death is `EntityDied` and the corpse, not a pose),
+    /// so a respawn leaves nothing stale.
+    pub fn pose(&self) -> protocol::world::Pose {
+        use protocol::world::Pose;
+        if self.death_processed || self.hp <= 0.0 {
+            Pose::Standing
+        } else if self.is_flying() {
+            Pose::Flying
+        } else if self.swimming {
+            Pose::Swimming
+        } else if super::buffs::is_feigning(&self.active_buffs) {
+            Pose::Lying
+        } else if self.is_sitting {
+            Pose::Sitting
+        } else if self.crouching {
+            Pose::Crouching
+        } else {
+            Pose::Standing
+        }
+    }
+
+    /// The pose to tell the players in view now, if any: the real pose when
+    /// it differs from what they were last told and the last telling is at
+    /// least [`super::POSE_RELAY_MIN_INTERVAL`] old. Records it as told.
+    /// States are compared, not events, so a burst of changes inside the
+    /// interval ends with the true pose once the interval is up.
+    pub fn pose_due(&mut self, now: Instant) -> Option<protocol::world::Pose> {
+        let pose = self.pose();
+        if pose == self.pose_told {
+            return None;
+        }
+        let due = self
+            .pose_told_at
+            .is_none_or(|t| now.duration_since(t) >= super::POSE_RELAY_MIN_INTERVAL);
+        if !due {
+            return None;
+        }
+        self.pose_told = pose;
+        self.pose_told_at = Some(now);
+        Some(pose)
     }
 
     /// Record a Move's `jumping` flag and say whether a jump should be
@@ -1579,6 +1635,71 @@ mod tests {
         // At and past the window: reapable.
         assert!(conn.linkdead_expired(base + window, window));
         assert!(conn.linkdead_expired(base + Duration::from_secs(31), window));
+    }
+
+    /// The pose relay's order (docs/design/pose_relay.md): flying over
+    /// swimming over lying over sitting over crouching over standing, and a
+    /// dead body standing whatever else holds.
+    #[test]
+    fn a_pose_is_the_first_state_that_holds() {
+        use protocol::world::Pose;
+        let now = Instant::now();
+        let mut conn = PerConnection::from_spawn(test_spawn(), now);
+        assert_eq!(conn.pose(), Pose::Standing);
+        conn.crouching = true;
+        assert_eq!(conn.pose(), Pose::Crouching);
+        conn.is_sitting = true;
+        assert_eq!(conn.pose(), Pose::Sitting, "sitting over crouching");
+        conn.active_buffs
+            .push(super::super::buffs::ActiveBuff::new_feigned(
+                "Feign Death".into(),
+                60.0,
+                now,
+            ));
+        assert_eq!(conn.pose(), Pose::Lying, "a feign over sitting");
+        conn.swimming = true;
+        assert_eq!(conn.pose(), Pose::Swimming, "swimming over a feign");
+        conn.flight = Some(Flight {
+            speed: 20.0,
+            ground_y: 0.0,
+        });
+        assert_eq!(conn.pose(), Pose::Flying, "flying over everything");
+        conn.hp = 0.0;
+        assert_eq!(conn.pose(), Pose::Standing, "death is not a pose");
+    }
+
+    /// The pose relay's limit: a change is told at once, the next not inside
+    /// POSE_RELAY_MIN_INTERVAL, and once it is up the pose told is the one
+    /// that holds then (a state, not the events in between); nothing is told
+    /// while the pose is what was told last.
+    #[test]
+    fn a_pose_is_told_on_change_and_not_again_inside_the_interval() {
+        use protocol::world::Pose;
+        let t0 = Instant::now();
+        let mut conn = PerConnection::from_spawn(test_spawn(), t0);
+        assert_eq!(conn.pose_due(t0), None, "standing was what a spawn shows");
+        conn.is_sitting = true;
+        assert_eq!(conn.pose_due(t0), Some(Pose::Sitting));
+        assert_eq!(conn.pose_due(t0), None, "told once");
+        conn.is_sitting = false;
+        let soon = t0 + Duration::from_millis(100);
+        assert_eq!(conn.pose_due(soon), None, "inside the interval");
+        conn.is_sitting = true;
+        conn.crouching = true;
+        conn.is_sitting = false;
+        let later = t0 + super::super::POSE_RELAY_MIN_INTERVAL;
+        assert_eq!(
+            conn.pose_due(later),
+            Some(Pose::Crouching),
+            "the pose that holds when the interval is up"
+        );
+        conn.crouching = false;
+        let back = later + Duration::from_millis(10);
+        assert_eq!(conn.pose_due(back), None, "inside the interval again");
+        assert_eq!(
+            conn.pose_due(later + super::super::POSE_RELAY_MIN_INTERVAL),
+            Some(Pose::Standing)
+        );
     }
 
     /// The jump relay's rule: a jump is relayed on the flag's rising edge

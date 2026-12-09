@@ -337,3 +337,110 @@ async fn a_body_that_leaves_under_water_comes_back_as_it_left() {
         "back at its depth ({depth:?}), not on the bed and not at the surface: {at:?}"
     );
 }
+
+// --- The pose relay -------------------------------------------------------------------
+
+/// A watcher on the bank is told Swimming when a walker goes out into the lake, and
+/// Standing when it climbs out again (the pose relay, the client repo's
+/// docs/design/pose_relay.md). Fails on the server before the relay, which told nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watcher_on_the_bank_is_told_a_swimmer_swims() {
+    let h = start_with_terrain(lake()).await;
+    let (a_session, a_char_id, _) =
+        provision_client(&h.auth_url, "poseswim", "Paddla", "Human", "Warrior").await;
+    let (w_session, w_char_id, _) =
+        provision_client(&h.auth_url, "posebank", "Banka", "Human", "Warrior").await;
+    seed_position(&h.db_url, a_char_id, MID_X - 16.0, Z).await;
+    seed_position(&h.db_url, w_char_id, MID_X - 18.0, Z).await;
+    let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
+    let w_token = request_world_token(&h.auth_url, &w_session, w_char_id).await;
+    let mut w = WorldClient::start(w_token, &w_session, w_char_id).await;
+    pump_both_for(&mut a, &mut w, Duration::from_millis(400)).await;
+    let _ = tokio::join!(
+        collect_system(&mut a, Duration::from_millis(200)),
+        collect_system(&mut w, Duration::from_millis(200)),
+    );
+
+    // Steer the walker one Move a tick, pumping both and keeping what the watcher hears,
+    // until `done` says the walker has arrived (read off its own Position).
+    let mut seq: u32 = 1;
+    let mut heard: Vec<ServerWorldMsg> = Vec::new();
+    let walk = |dir: Vec3| (dir, Instant::now() + Duration::from_secs(40));
+    // The watcher sends nothing of its own while it watches, so it beats its heart
+    // (the server reaps a client silent for HEARTBEAT_TIMEOUT).
+    let mut next_beat = Instant::now();
+    for (dir, arrived) in [
+        (
+            v(1.0, 0.0, 0.0),
+            (|x: f32| x >= MID_X - 1.0) as fn(f32) -> bool,
+        ),
+        (
+            v(-1.0, 0.0, 0.0),
+            (|x: f32| x <= MID_X - 15.0) as fn(f32) -> bool,
+        ),
+    ] {
+        let (dir, deadline) = walk(dir);
+        let mut at_x = f32::NAN;
+        while !arrived(at_x) {
+            assert!(
+                Instant::now() < deadline,
+                "the walk never arrived: x = {at_x}"
+            );
+            a.send_move(seq, dir);
+            seq += 1;
+            if Instant::now() >= next_beat {
+                w.send_heartbeat();
+                next_beat = Instant::now() + Duration::from_secs(2);
+            }
+            tick_one(&mut a.client, &mut a.transport);
+            tick_one(&mut w.client, &mut w.transport);
+            while let Some(bytes) = a.client.receive_message(CHANNEL_POSITION) {
+                if let Ok((ServerWorldMsg::Position { id, pos, .. }, _)) =
+                    bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
+                {
+                    if id == a_char_id as u64 {
+                        at_x = pos.x;
+                    }
+                }
+            }
+            w.drain_positions();
+            while let Some(bytes) = w.client.receive_message(CHANNEL_SYSTEM) {
+                if let Ok((msg, _)) =
+                    bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
+                {
+                    heard.push(msg);
+                }
+            }
+            tokio::time::sleep(TICK_DT).await;
+        }
+    }
+    a.send_move(seq, v(0.0, 0.0, 0.0));
+    heard.extend(
+        tokio::join!(
+            collect_system(&mut a, Duration::from_millis(800)),
+            collect_system(&mut w, Duration::from_millis(800)),
+        )
+        .1,
+    );
+    let poses: Vec<protocol::world::Pose> = heard
+        .iter()
+        .filter_map(|m| match m {
+            ServerWorldMsg::PlayerPose { id, pose } if *id == a_char_id as u64 => Some(*pose),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        poses,
+        vec![
+            protocol::world::Pose::Swimming,
+            protocol::world::Pose::Standing
+        ],
+        "the watcher is told the swim and the climb out"
+    );
+
+    a.send_disconnect();
+    w.send_disconnect();
+    a.pump_for(Duration::from_millis(200)).await;
+    w.pump_for(Duration::from_millis(200)).await;
+}

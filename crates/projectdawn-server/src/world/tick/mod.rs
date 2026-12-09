@@ -57,6 +57,7 @@ mod looting;
 mod melee;
 mod movement;
 mod pet_commands;
+mod pose_relay;
 mod position_fan;
 mod quest_steps;
 mod regen_tick;
@@ -450,6 +451,8 @@ pub async fn run(
         grouping::refan_rosters_on_level_change(&mut world);
 
         regen_tick::run_regen(&mut world, &mut q, now, dt);
+
+        pose_relay::fan_out_poses(&mut world, now, &in_world_recipients_now);
 
         position_fan::fan_out_positions(&mut world, &mut q, now, &in_world_recipients_now);
 

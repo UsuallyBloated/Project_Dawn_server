@@ -602,6 +602,9 @@ pub struct WalkReport {
     pub carried: usize,
     /// Steps on foot that ended afloat.
     pub waded_in: usize,
+    /// Of those, steps that came in across the open edge of a water's reach
+    /// (only a random ground has one), whose lift is not judged.
+    pub over_an_open_edge: usize,
     /// Ticks a swimmer left the water for the ground.
     pub climbed_out: usize,
     /// Falls that deep water caught.
@@ -1514,18 +1517,30 @@ on {terrain:?}"
                     "a body on foot in swimming depth is not afloat ({float_there}), {}",
                     what()
                 );
-                let surface_rose = match (
-                    terrain.water_level(before.x, before.z),
-                    terrain.water_level(after.x, after.z),
-                ) {
-                    (Some(was), Some(is)) => (is - was).max(0.0),
-                    _ => 0.0,
-                };
-                assert!(
-                    after.y <= before.y + surface_rose + WALK_EPS,
-                    "a step into the water lifted the body more than the surface rose ({surface_rose}), {}",
-                    what()
-                );
+                // The surface over each end of the step whatever the ground
+                // there (a dry bank under a river's level still has the
+                // river's surface over it). A step from outside every
+                // water's reach crossed the reach's edge: where the ground
+                // there lies under the surface that edge is open, a wall of
+                // water a random ground can make and the zone cannot (the
+                // compiled waters are held closed at their edges by
+                // `every_compiled_water_is_deep_somewhere_and_closed_at_its_edge`
+                // and its river twin; the fuzzer's find, 2026-12-09: a body
+                // 20 m off a 2 m plate walked into a river standing 2 m over
+                // the floor). The step is afloat as checked above, and the
+                // lift is not judged.
+                let waters = terrain.waters();
+                let surface = |p: Vec3f| waters.level_over(p.x, p.z, f32::NEG_INFINITY);
+                if let (Some(was), Some(is)) = (surface(before), surface(after)) {
+                    let surface_rose = (is - was).max(0.0);
+                    assert!(
+                        after.y <= before.y + surface_rose + WALK_EPS,
+                        "a step into the water lifted the body more than the surface rose ({surface_rose}), {}",
+                        what()
+                    );
+                } else {
+                    self.report.over_an_open_edge += 1;
+                }
                 self.report.waded_in += 1;
             } else {
                 assert!(
@@ -1918,6 +1933,7 @@ mod tests {
             total.under += report.under;
             total.carried += report.carried;
             total.waded_in += report.waded_in;
+            total.over_an_open_edge += report.over_an_open_edge;
             total.climbed_out += report.climbed_out;
             total.caught += report.caught;
             total.drowned += report.drowned;
@@ -1939,7 +1955,7 @@ mod tests {
             && total.swum > 150_000
             && total.under > 100_000
             && total.carried > 20_000
-            && total.waded_in > 80
+            && total.waded_in - total.over_an_open_edge > 80
             && total.climbed_out > 120
             && total.caught > 1_000
             && total.drowned > 400;

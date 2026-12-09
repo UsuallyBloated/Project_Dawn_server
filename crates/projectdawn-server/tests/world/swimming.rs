@@ -8,6 +8,10 @@
 //! It fails on the server before swimming, which walked the body down the bank and along
 //! the bed at its run speed, 5 m under the surface.
 //!
+//! Rivers (docs/design/rivers_and_currents.md): a swimmer that strokes nothing is
+//! carried down a river by its current, and one with no skill swims up it. It fails on
+//! the server before rivers, which left an idle swimmer where it was.
+//!
 //! Slice 2 (air): a diver's air runs down, the drowning doubles and kills, the corpse of
 //! a body that died afloat lies on the bed, and a body that leaves under water comes back
 //! at its depth with the air it left with. Each fails on the server before air, which
@@ -16,7 +20,7 @@
 use crate::common::*;
 use projectdawn_server::world::terrain::Terrain;
 use projectdawn_server::world::water::{
-    Water, Waters, AIR_SECS_UNSKILLED, DROWN_FIRST_DAMAGE, FLOAT_DRAFT,
+    River, RiverPoint, Water, Waters, AIR_SECS_UNSKILLED, DROWN_FIRST_DAMAGE, FLOAT_DRAFT,
 };
 use std::sync::Arc;
 
@@ -443,4 +447,74 @@ async fn a_watcher_on_the_bank_is_told_a_swimmer_swims() {
     w.send_disconnect();
     a.pump_for(Duration::from_millis(200)).await;
     w.pump_for(Duration::from_millis(200)).await;
+}
+
+// --- Rivers ------------------------------------------------------------------------------
+
+const RIVER_SPEED: f32 = 1.2;
+
+/// The lake's trench as a river: the same ground, 20 m wide water at the same level
+/// running down -z at RIVER_SPEED into a still pool at (MID_X, Z - 15).
+fn river() -> Terrain {
+    let lake = lake();
+    let point = |dz: f32| RiverPoint {
+        at: [MID_X, Z + dz],
+        level: LEVEL,
+        speed: RIVER_SPEED,
+    };
+    let waters = Waters::new(vec![Water {
+        name: "the test pool".into(),
+        center: [MID_X, Z - 15.0],
+        level: LEVEL,
+        radius: 5.0,
+    }])
+    .expect("a valid pool")
+    .with_rivers(vec![River {
+        name: "the test river".into(),
+        width: 20.0,
+        points: vec![point(30.0), point(-15.0)],
+    }])
+    .expect("a valid river");
+    lake.with_waters(Arc::new(waters))
+}
+
+/// A swimmer in the middle of the river that sends no stroke is carried down it at
+/// about the current's speed; then, stroking up it with no Swimming skill, it makes
+/// headway (1.75 m/s against 1.2), on the server's word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swimmer_is_carried_down_a_river_and_can_swim_up_it() {
+    let h = start_with_terrain(river()).await;
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, "rafter", "Rafta", "Human", "Warrior").await;
+    seed_position(&h.db_url, char_id, MID_X, Z + 10.0).await;
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    let mut seq: u32 = 1;
+
+    // Up from the bed, where it came in, to the surface (carried as it rises).
+    steer(&mut c, &mut seq, v(0.0, 1.0, 0.0), 40).await;
+    let up = own_position_now(&mut c, char_id).await;
+    assert!(
+        (up.y - (LEVEL - FLOAT_DRAFT)).abs() < 0.05,
+        "afloat at the floating height: {up:?}"
+    );
+    let since = Instant::now();
+    // No stroke for forty ticks: carried down the river at the current's speed, not
+    // across it. The server's ticks run on the clock, so the speed is measured over the
+    // time between the two readings (the harness's own ticks can run slow under load).
+    steer(&mut c, &mut seq, v(0.0, 0.0, 0.0), 40).await;
+    let drifted = own_position_now(&mut c, char_id).await;
+    let secs = since.elapsed().as_secs_f32();
+    let speed = (up.z - drifted.z) / secs;
+    assert!(
+        speed > RIVER_SPEED * 0.8 && speed < RIVER_SPEED * 1.15 && (drifted.x - up.x).abs() < 0.05,
+        "carried down the river at {speed} m/s over {secs} s, not about {RIVER_SPEED}:          {up:?} to {drifted:?}"
+    );
+    // Stroking up it: headway.
+    steer(&mut c, &mut seq, v(0.0, 0.0, 1.0), 40).await;
+    let swum = own_position_now(&mut c, char_id).await;
+    assert!(
+        swum.z - drifted.z > 0.5,
+        "no headway up the river: {drifted:?} to {swum:?}"
+    );
 }

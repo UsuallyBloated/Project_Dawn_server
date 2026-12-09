@@ -266,8 +266,20 @@ fn move_body(
         let reach = run_speed(conn) * water::swim_speed_share(skill) * dt;
         let from_y = before.y.min(float_here);
         let want_y = from_y + dir.y * reach;
-        let (mut x, mut z) =
-            terrain.hold_to_plate(before, before.x + dir.x * reach, before.z + dir.z * reach);
+        // A river's current carries the body as well as its own stroke
+        // (docs/design/rivers_and_currents.md), whatever its player sends or
+        // whether its player is there at all; the step it makes goes through
+        // the plate's edge, the solids and the slope rule below like the
+        // stroke does.
+        let (drift_x, drift_z) = {
+            let (cx, cz) = terrain.current(before.x, before.z);
+            (cx * dt, cz * dt)
+        };
+        let (mut x, mut z) = terrain.hold_to_plate(
+            before,
+            before.x + dir.x * reach + drift_x,
+            before.z + dir.z * reach + drift_z,
+        );
         let walked = obstacles.resolve(P2::of(before), P2::new(x, z), BODY_RADIUS);
         if walked.deflected {
             (x, z) = if terrain.leaves_plate(before, walked.x, walked.z) {
@@ -318,13 +330,17 @@ fn move_body(
             }
         }
         // Swimming that moved the body is what teaches it to swim: the
-        // breath step rolls the skill once enough seconds have gone by.
+        // breath step rolls the skill once enough seconds have gone by. Only
+        // the body's own stroke counts: what a current carries it is not
+        // swimming (an idle body drifting down a river would otherwise be a
+        // skill farm).
         let (dx, dy, dz) = (
-            conn.pos.x - before.x,
+            conn.pos.x - before.x - drift_x,
             conn.pos.y - from_y,
-            conn.pos.z - before.z,
+            conn.pos.z - before.z - drift_z,
         );
-        if (dx * dx + dy * dy + dz * dz).sqrt() > SWAM_M {
+        let stroke = (dir.x * dir.x + dir.y * dir.y + dir.z * dir.z).sqrt() * reach;
+        if stroke > SWAM_M && (dx * dx + dy * dy + dz * dz).sqrt() > SWAM_M {
             conn.swim_train_secs += dt;
         }
     } else {
@@ -1075,6 +1091,135 @@ mod tests {
         };
         swim(&mut server, &mut conn, &terrain, still, 40, now);
         assert_eq!(conn.swim_train_secs, swum);
+    }
+
+    // --- Rivers (docs/design/rivers_and_currents.md) ----------------------------
+
+    /// A river down a 40 m plate of 2 m cells, the same along z: dry ground at
+    /// 10 m on both sides, a shelf of 0.8 m water (waded) at x = -8 to -6, a
+    /// channel with its bed at 4 m in the middle; level 9 m, 20 m wide, its
+    /// current 1.2 m/s down -z, ending in a still pool at (0, -15).
+    fn river() -> Terrain {
+        #[rustfmt::skip]
+        let profile = [
+            10.0, 10.0, 10.0, 10.0, 9.6, 9.3, 8.2, 8.2, 5.0,
+            4.0, 4.0, 4.0,
+            5.0, 7.0, 8.5, 9.5, 10.0, 10.0, 10.0, 10.0, 10.0,
+        ];
+        let mut heights = Vec::with_capacity(21 * 21);
+        for _ in 0..21 {
+            heights.extend_from_slice(&profile);
+        }
+        let point = |z: f32| water::RiverPoint {
+            at: [0.0, z],
+            level: LAKE_LEVEL,
+            speed: RIVER_SPEED,
+        };
+        let waters = water::Waters::new(vec![water::Water {
+            name: "the test pool".into(),
+            center: [0.0, -15.0],
+            level: LAKE_LEVEL,
+            radius: 5.0,
+        }])
+        .unwrap()
+        .with_rivers(vec![water::River {
+            name: "the test river".into(),
+            width: 20.0,
+            points: vec![point(30.0), point(-15.0)],
+        }])
+        .unwrap();
+        Terrain::from_heights(20, 2.0, [0.0; 3], 0.0, heights)
+            .unwrap()
+            .with_waters(Arc::new(waters))
+    }
+    const RIVER_SPEED: f32 = 1.2;
+    const NORTH: Vec3f = Vec3f {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+    const SOUTH: Vec3f = Vec3f {
+        x: 0.0,
+        y: 0.0,
+        z: -1.0,
+    };
+
+    /// A swimmer mid-stream that strokes nothing is carried down the river at
+    /// the current's speed, and the drift teaches it nothing (only a stroke
+    /// trains the Swimming skill; an idle body drifting down a river would be
+    /// a skill farm otherwise).
+    #[test]
+    fn a_current_carries_an_idle_swimmer_and_teaches_it_nothing() {
+        let terrain = river();
+        let (mut server, mut conn) = body_at(&terrain, 0.0);
+        let now = swim(&mut server, &mut conn, &terrain, UP, 120, Instant::now());
+        assert!(
+            conn.swimming && (conn.pos.y - LAKE_FLOAT).abs() < 1e-3,
+            "{:?}",
+            conn.pos
+        );
+        let (x0, z0) = (conn.pos.x, conn.pos.z);
+        let trained = conn.swim_train_secs;
+        swim(&mut server, &mut conn, &terrain, Vec3f::ZERO, 40, now);
+        let dz = conn.pos.z - z0;
+        assert!(
+            (dz + RIVER_SPEED * 2.0).abs() < 1e-3 && (conn.pos.x - x0).abs() < 1e-4,
+            "carried {dz} m down the river in two seconds, not {}: {:?}",
+            -RIVER_SPEED * 2.0,
+            conn.pos
+        );
+        assert_eq!(conn.swim_train_secs, trained, "the drift trained the body");
+    }
+
+    /// A swimmer with no Swimming skill makes headway against the fastest
+    /// current there may be (rule A); the best swimmer going with it is no
+    /// faster than a run (rule B). Here, against 1.2 m/s at no skill.
+    #[test]
+    fn a_fresh_swimmer_makes_headway_and_a_master_is_no_faster_than_a_run() {
+        let terrain = river();
+        let (mut server, mut conn) = body_at(&terrain, 0.0);
+        let now = swim(&mut server, &mut conn, &terrain, UP, 120, Instant::now());
+        let z0 = conn.pos.z;
+        let now = swim(&mut server, &mut conn, &terrain, NORTH, 40, now);
+        let gained = conn.pos.z - z0;
+        let expected = (crate::world::RUN_SPEED * water::SWIM_SPEED_SHARE - RIVER_SPEED) * 2.0;
+        assert!(
+            (gained - expected).abs() < 1e-3 && gained > 0.0,
+            "made {gained} m of headway in two seconds, not {expected}"
+        );
+        conn.utility_skills
+            .insert("swimming".into(), water::SWIM_SKILL_MAX);
+        let z1 = conn.pos.z;
+        swim(&mut server, &mut conn, &terrain, SOUTH, 1, now);
+        let step = z1 - conn.pos.z;
+        assert!(
+            step <= crate::world::RUN_SPEED * TICK_DT.as_secs_f32() + 1e-4,
+            "a master swimmer went {step} m in a tick with the current, faster than a run"
+        );
+    }
+
+    /// A body wading in the river (0.8 m of water on a shelf inside its
+    /// banks) is not carried: only a swimmer is.
+    #[test]
+    fn a_wader_in_a_river_is_not_carried() {
+        let terrain = river();
+        let (mut server, mut conn) = body_at(&terrain, -7.0);
+        assert!(
+            terrain.water_level(-7.0, 0.0).is_some() && terrain.float_height(-7.0, 0.0).is_none()
+        );
+        swim(
+            &mut server,
+            &mut conn,
+            &terrain,
+            Vec3f::ZERO,
+            40,
+            Instant::now(),
+        );
+        assert!(
+            !conn.swimming && (conn.pos.z - 0.0).abs() < 1e-5 && (conn.pos.x + 7.0).abs() < 1e-5,
+            "a wader drifted: {:?}",
+            conn.pos
+        );
     }
 
     /// A swimmer leaves the water where the bank is ground it could walk up,

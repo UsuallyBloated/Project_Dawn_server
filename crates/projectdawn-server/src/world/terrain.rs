@@ -166,6 +166,12 @@ impl Terrain {
         self.waters.float_height(x, z, self.ground(x, z))
     }
 
+    /// A river's current over (x, z), metres a second along x and z; nothing
+    /// off a river (world/water.rs).
+    pub fn current(&self, x: f32, z: f32) -> (f32, f32) {
+        self.waters.current_at(x, z, self.ground(x, z))
+    }
+
     /// The same ground with `obstacles` standing on it: what the world runs
     /// on. `can_see` then looks through them as well as over the hills.
     pub fn with_obstacles(mut self, obstacles: Arc<Obstacles>) -> Self {

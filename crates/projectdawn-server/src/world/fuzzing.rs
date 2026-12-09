@@ -16,7 +16,7 @@ use super::inventory::{self, ItemVault, PlayerInventory, VaultKind};
 use super::obstacles::{Obstacles, Prism, BODY_RADIUS, P2, PIECE_STRETCH};
 use super::terrain::{Terrain, SLOPE_LIMIT_DEG, SLOPE_SLACK};
 use super::tick::{apply_fling, apply_fly, breathe, run_body_step, run_item_bank_ops, BankOp};
-use super::water::{Water, Waters};
+use super::water::{River, RiverPoint, Water, Waters};
 use super::{fall, handlers, items};
 use super::{FLY_BOOST, FLY_CEILING, RUN_SPEED, STALE_MOVE_THRESHOLD, TICK_DT};
 use crate::db::{BankItemRow, InventoryRow};
@@ -598,6 +598,8 @@ pub struct WalkReport {
     pub swum: usize,
     /// Ticks that ended with the body's head under water.
     pub under: usize,
+    /// Swimming ticks a river's current carried the body.
+    pub carried: usize,
     /// Steps on foot that ended afloat.
     pub waded_in: usize,
     /// Ticks a swimmer left the water for the ground.
@@ -641,6 +643,9 @@ const CUSHION: f32 = 2.0;
 const HEAD_UNDER: f32 = 0.3;
 /// Ground this little above a swimmer is no rise.
 const SWIM_STEP_UP: f32 = 0.02;
+
+/// The fastest a river's current may run, m/s.
+const CURRENT_MAX: f32 = 1.3;
 
 /// A swimmer's share of its run speed: 35% with no Swimming skill, 70% at 200.
 fn swim_share(skill: i32) -> f32 {
@@ -752,9 +757,86 @@ fn draw_water(
         level: low + depth,
         radius: extent * 4.0 + 100.0,
     };
-    Waters::new(vec![water])
+    let waters = Waters::new(vec![water]).map_err(|_| arbitrary::Error::IncorrectFormat)?;
+    // Half the watered grounds have a river across them too, running down
+    // into the still water: straight from one edge of the plate to the
+    // other at any heading, its surface falling to the water's level, its
+    // current anywhere from none to the fastest there may be.
+    if !u.ratio(1u8, 2u8)? {
+        return Ok(Some(waters));
+    }
+    let heading = f32::from(u.int_in_range(0..=15u8)?) * std::f32::consts::TAU / 16.0;
+    let (cx, cz) = (min_x + extent * 0.5, min_z + extent * 0.5);
+    let (hx, hz) = (heading.cos() * extent * 0.6, heading.sin() * extent * 0.6);
+    let mouth_level = low + depth;
+    let rise = *u.choose(&[0.0f32, 0.5, 2.0, 6.0])?;
+    let speed = |u: &mut arbitrary::Unstructured| -> arbitrary::Result<f32> {
+        Ok(*u.choose(&[0.0f32, 0.4, 0.8, 1.2, CURRENT_MAX])?)
+    };
+    let river = River {
+        name: "the soak's river".into(),
+        width: *u.choose(&[20.0f32, 24.0, 30.0, 40.0])?,
+        points: vec![
+            RiverPoint {
+                at: [cx - hx, cz - hz],
+                level: mouth_level + rise,
+                speed: speed(u)?,
+            },
+            RiverPoint {
+                at: [cx, cz],
+                level: mouth_level + rise * 0.5,
+                speed: speed(u)?,
+            },
+            RiverPoint {
+                at: [cx + hx, cz + hz],
+                level: mouth_level,
+                speed: speed(u)?,
+            },
+        ],
+    };
+    waters
+        .with_rivers(vec![river])
         .map(Some)
         .map_err(|_| arbitrary::Error::IncorrectFormat)
+}
+
+/// A river's current where a body is, as the design has it (the client
+/// repo's docs/design/rivers_and_currents.md), worked out again here from
+/// the river's points and not read from `water`: the nearest point of the
+/// line within the reach (2.25 half widths) whose level stands over the
+/// ground, and there the speed mid-stream down the line, falling away as one
+/// less the square of the distance over the half width, to nothing at the
+/// bank.
+fn current_here(terrain: &Terrain, x: f32, z: f32) -> (f32, f32) {
+    let ground = terrain.ground(x, z);
+    let mut best: Option<(f32, f32, (f32, f32), f32)> = None;
+    for r in terrain.waters().rivers() {
+        let half = r.width * 0.5;
+        for pair in r.points.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let (abx, abz) = (b.at[0] - a.at[0], b.at[1] - a.at[1]);
+            let len_sq = abx * abx + abz * abz;
+            let t = (((x - a.at[0]) * abx + (z - a.at[1]) * abz) / len_sq).clamp(0.0, 1.0);
+            let off = ((x - a.at[0] - abx * t).powi(2) + (z - a.at[1] - abz * t).powi(2)).sqrt();
+            let level = a.level + (b.level - a.level) * t;
+            if off <= half * 2.25 && ground < level && best.is_none_or(|(o, ..)| off < o) {
+                let len = len_sq.sqrt();
+                best = Some((
+                    off,
+                    half,
+                    (abx / len, abz / len),
+                    a.speed + (b.speed - a.speed) * t,
+                ));
+            }
+        }
+    }
+    match best {
+        Some((off, half, (ux, uz), speed)) if off < half => {
+            let push = speed * (1.0 - (off / half).powi(2));
+            (ux * push, uz * push)
+        }
+        _ => (0.0, 0.0),
+    }
 }
 
 /// A point on the ground's plate or just off it, in sixteenths of its width.
@@ -1108,6 +1190,9 @@ impl Walk {
         }
 
         let dt = TICK_DT.as_secs_f32();
+        let trained_before = self.conn.swim_train_secs;
+        let (current_x, current_z) = current_here(terrain, before.x, before.z);
+        let drift = (current_x * current_x + current_z * current_z).sqrt() * dt;
         let refused = run_body_step(&mut self.server, CLIENT, &mut self.conn, terrain, now, dt);
         let after = self.conn.pos;
         let hp = self.conn.hp;
@@ -1258,19 +1343,42 @@ on {terrain:?}"
             }
         } else if let Some(float_here) = swim_from {
             self.report.swum += 1;
+            if drift > 0.0 {
+                self.report.carried += 1;
+            }
             let reach = RUN_SPEED * swim_share(self.skill) * dt;
             // The height the stroke starts from.
             let from_y = before.y.min(float_here);
             assert!(hp == hp_before, "hurt by a stroke, {}", what());
+            // A river carries a swimmer its current's step as well as its
+            // own stroke; it never trains the Swimming skill (only a stroke
+            // does), and swimming with it is never faster than a run.
+            if dir.length() == 0.0 {
+                assert!(
+                    self.conn.swim_train_secs <= trained_before,
+                    "a swimmer with no stroke was trained ({trained_before} to {}), {}",
+                    self.conn.swim_train_secs,
+                    what()
+                );
+            }
             if free_before {
                 assert!(
-                    moved <= reach * run * PIECE_STRETCH + 0.01,
-                    "a swimmer went {moved} m on a stroke of {}, {}",
+                    moved <= (reach * run + drift) * PIECE_STRETCH + 0.01,
+                    "a swimmer went {moved} m on a stroke of {} and a current of {drift}, {}",
                     reach * run,
                     what()
                 );
+                assert!(
+                    moved <= RUN_SPEED * dt * PIECE_STRETCH + 0.01,
+                    "a swimmer went {moved} m in a tick, faster than a run, {}",
+                    what()
+                );
                 if run == 0.0 {
-                    assert!(moved == 0.0, "a swimmer drifted on no input, {}", what());
+                    assert!(
+                        moved <= drift * PIECE_STRETCH + 1e-4,
+                        "a swimmer drifted {moved} m on no input with a current of {drift}, {}",
+                        what()
+                    );
                 }
                 assert!(
                     obstacles.is_free(P2::of(after), BODY_RADIUS),
@@ -1397,15 +1505,25 @@ on {terrain:?}"
                 });
             } else if let Some(float_there) = float_after {
                 // Walked down a bank into swimming depth: afloat at the
-                // floating height, and not lifted to it.
+                // floating height, and not lifted to it, but for what a
+                // river's surface rose over the step (wading up a river into
+                // deeper water floats the body under the higher surface
+                // there, never over it).
                 assert!(
                     (after.y - float_there).abs() <= WALK_EPS,
                     "a body on foot in swimming depth is not afloat ({float_there}), {}",
                     what()
                 );
+                let surface_rose = match (
+                    terrain.water_level(before.x, before.z),
+                    terrain.water_level(after.x, after.z),
+                ) {
+                    (Some(was), Some(is)) => (is - was).max(0.0),
+                    _ => 0.0,
+                };
                 assert!(
-                    after.y <= before.y + WALK_EPS,
-                    "a step into the water lifted the body, {}",
+                    after.y <= before.y + surface_rose + WALK_EPS,
+                    "a step into the water lifted the body more than the surface rose ({surface_rose}), {}",
                     what()
                 );
                 self.report.waded_in += 1;
@@ -1798,6 +1916,7 @@ mod tests {
             total.dead += report.dead;
             total.swum += report.swum;
             total.under += report.under;
+            total.carried += report.carried;
             total.waded_in += report.waded_in;
             total.climbed_out += report.climbed_out;
             total.caught += report.caught;
@@ -1819,6 +1938,7 @@ mod tests {
             && total.dead > 5_000
             && total.swum > 150_000
             && total.under > 100_000
+            && total.carried > 20_000
             && total.waded_in > 80
             && total.climbed_out > 120
             && total.caught > 1_000

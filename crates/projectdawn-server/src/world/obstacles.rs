@@ -681,6 +681,16 @@ impl Obstacles {
             }
             p = got;
         }
+        // Pieces each turned by less than `DEFLECT_EPS` can add up: a long
+        // step nearly along a wall (a slide down a face beside a rock) ends
+        // short of a target that lies inside the solid, with no one piece
+        // counted as turned. A caller takes the target as it stands when
+        // nothing turned the step, so a target that is not free means the
+        // step was turned (the walk fuzz's find, 2026-12-09: a falling body
+        // ended 2.4 mm inside a rock after a 2.9 m slide along its side).
+        if !deflected && !self.is_free(to, radius) {
+            deflected = true;
+        }
         Resolved {
             x: p.x,
             z: p.z,
@@ -990,6 +1000,26 @@ mod tests {
             "kept its way along it, got {}",
             r.z
         );
+    }
+
+    /// A long step nearly along a wall, drifting into it by a few millimetres
+    /// over its length: no one piece is turned by `DEFLECT_EPS`, yet the
+    /// target lies inside the solid. The step must say it was turned, so a
+    /// caller does not take the target (the walk fuzz's find, 2026-12-09).
+    #[test]
+    fn a_long_step_drifting_into_a_wall_says_it_was_turned() {
+        let o =
+            Obstacles::from_prisms(&[Prism::rect(-36.0, -37.5, -35.0, -32.5, 0.0, 3.0)]).unwrap();
+        let from = p(-34.6, -36.000336);
+        let to = p(-34.60239, -33.142426);
+        assert!(o.is_free(from, BODY_RADIUS));
+        assert!(
+            !o.is_free(to, BODY_RADIUS),
+            "the case needs a target inside"
+        );
+        let r = o.resolve(from, to, BODY_RADIUS);
+        assert!(r.deflected, "a step whose target is not free was turned");
+        assert!(o.is_free(p(r.x, r.z), BODY_RADIUS));
     }
 
     #[test]

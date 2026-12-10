@@ -335,6 +335,147 @@ fn nobody_walks_out_of_the_zone() {
     assert!(found.is_empty(), "ways out of the zone: {found:#?}");
 }
 
+/// Nor jumps out (docs/design/standing_on_scenery.md, the exploit ledger's
+/// third row). The server takes a jump (1.2 m up) from any footing, and the
+/// zone's standable tops are more footing: the same walkers as above, through
+/// the real movement step on the compiled ground with the compiled obstacles
+/// standing on it, jumping every time they land, never stand on ground no walk
+/// from the town reaches. The mountains' foot rises 30 m in its first 10 m, so
+/// a jump tops none of it.
+#[test]
+fn nobody_jumps_out_of_the_zone() {
+    use crate::world::connection::PerConnection;
+    use crate::world::obstacles::{Span, BODY_RADIUS, P2};
+    use crate::world::tick::run_body_step;
+    use std::time::Instant;
+    const TICKS: u32 = 120;
+    // The most triangles of unreached floor a jump may get a body onto.
+    const LEDGE_MOST: usize = 8;
+    let t = compiled()
+        .clone()
+        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+    let walk = walk_from_town(&t);
+    let mut server = renet::RenetServer::new(crate::world::connection_config());
+    server.add_connection(1);
+    let dt = crate::world::TICK_DT.as_secs_f32();
+    let began = Instant::now();
+    let (mut walkers, mut jumps, mut ledges) = (0usize, 0usize, 0usize);
+    let mut out = Vec::new();
+    for tri in 0..walk.reached.len() {
+        if !walk.reached[tri] || walk.face[tri] {
+            continue;
+        }
+        let (x, z) = walk.centre(tri);
+        let (mut ox, mut oz) = (0.0, 0.0);
+        for n in walk.neighbours(tri) {
+            if !walk.reached[n] {
+                let (nx, nz) = walk.centre(n);
+                ox += nx - x;
+                oz += nz - z;
+            }
+        }
+        let len = (ox * ox + oz * oz).sqrt();
+        if len < 1e-3 {
+            continue;
+        }
+        let (ox, oz) = (ox / len, oz / len);
+        // From free ground only: a triangle's middle can lie inside a crag at
+        // the mountains' foot, and a body put out of one is put on the
+        // nearest free floor, which there can be past the face.
+        let start = t.ground_vec(Vec3f { x, y: 0.0, z });
+        if !t
+            .obstacles()
+            .is_free_at(P2::of(start), BODY_RADIUS, Span::on_foot(start.y))
+        {
+            continue;
+        }
+        for turn in [-45f32, 0.0, 45.0] {
+            walkers += 1;
+            let (sin, cos) = turn.to_radians().sin_cos();
+            let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), began);
+            conn.ready = true;
+            conn.in_world = true;
+            conn.max_hp = 1.0e9;
+            conn.hp = 1.0e9;
+            conn.pos = start;
+            conn.latest_direction = Vec3f {
+                x: ox * cos - oz * sin,
+                y: 0.0,
+                z: ox * sin + oz * cos,
+            };
+            for n in 0..TICKS {
+                let now = began + crate::world::TICK_DT * n;
+                conn.last_move_received = Some(now);
+                conn.jump_wanted = true;
+                let was_up = conn.vertical.airborne;
+                run_body_step(&mut server, 1, &mut conn, &t, now, dt);
+                if conn.vertical.airborne && !was_up {
+                    jumps += 1;
+                }
+                if conn.vertical.airborne || conn.swimming {
+                    continue;
+                }
+                let at = walk.triangle_at(conn.pos.x, conn.pos.z);
+                if walk.reached[at] || walk.face[at] {
+                    continue;
+                }
+                // Ground no walk reaches. A ledge in the hills a jump gets onto
+                // (a floor triangle or two closed in by faces) is a perch like
+                // any other, which the evade rule covers; what must not be
+                // reached is ground that leads on: unreached floor that runs to
+                // the plate's outer rows or spreads wide (the mountains' flanks
+                // outside the walkable edge).
+                let (size, outer) = unreached_floor_from(&walk, at);
+                if outer || size > LEDGE_MOST {
+                    if out.len() < 8 {
+                        out.push(format!(
+                            "a jumper from ({x:.0}, {z:.0}), {turn} degrees off outward, stood at \
+                             ({:.1}, {:.1}, {:.1}) on unreached ground of {size} triangles \
+                             (to the outer rows: {outer})",
+                            conn.pos.x, conn.pos.y, conn.pos.z
+                        ));
+                    }
+                    break;
+                }
+                ledges += 1;
+            }
+        }
+    }
+    assert!(walkers > 3000, "only {walkers} jumpers");
+    assert!(jumps > walkers, "the jumpers hardly jumped ({jumps} jumps)");
+    assert!(out.is_empty(), "ways out of the zone by a jump: {out:#?}");
+    // Ledges are allowed, but a jump onto one should stay rare: many would
+    // mean the hills' faces stopped being faces.
+    assert!(
+        ledges < 200,
+        "{ledges} jumper ticks stood on ledges no walk reaches"
+    );
+}
+
+/// How many triangles of unreached floor join the one at `start` (across
+/// shared edges, faces and reached ground left out), and whether any of them
+/// lies in the plate's three outer rows.
+fn unreached_floor_from(walk: &Walk, start: usize) -> (usize, bool) {
+    let mut seen = vec![false; walk.reached.len()];
+    let mut stack = vec![start];
+    seen[start] = true;
+    let (mut size, mut outer) = (0usize, false);
+    while let Some(k) = stack.pop() {
+        size += 1;
+        let (cx, cz) = ((k / 2) % walk.gs, (k / 2) / walk.gs);
+        if cx < 3 || cz < 3 || cx >= walk.gs - 3 || cz >= walk.gs - 3 {
+            outer = true;
+        }
+        for n in walk.neighbours(k) {
+            if !seen[n] && !walk.reached[n] && !walk.face[n] {
+                seen[n] = true;
+                stack.push(n);
+            }
+        }
+    }
+    (size, outer)
+}
+
 /// The test above reads a real hole: the same ground with a level corridor cut
 /// through the mountains behind the east door, out to the plate's edge.
 #[test]

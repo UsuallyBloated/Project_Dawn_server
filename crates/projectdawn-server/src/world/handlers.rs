@@ -893,9 +893,11 @@ pub fn handle_message(
             // players are told (`PerConnection::pose`) and nothing else. The
             // crouch's slower walk is the client's shorter direction.
             conn.crouching = crouching;
-            // The jump is cosmetic and separate from the direction: it is
-            // relayed as a one-shot for peers to animate, and nothing here
-            // reads it into `pos` (the ground alone decides Y).
+            // The jump (docs/design/standing_on_scenery.md): the flag's
+            // rising edge asks the movement step for one, which takes it only
+            // from a body that could jump (`jump_wanted`); nothing here moves
+            // the body. The edge is also relayed as a one-shot cue for peers'
+            // animation: the arc itself reaches them in the Positions.
             if conn.note_move_jump(jumping, now) {
                 Outcome::JumpFanOut
             } else {

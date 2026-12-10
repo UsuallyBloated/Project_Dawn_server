@@ -462,6 +462,14 @@ fn move_body(
                 terrain.footing(before, aside)
             };
         }
+        // Nor does a step up a slope or onto a top under a deck put the
+        // head into the deck's underside: the body stays where it was (one
+        // found inside a solid is put out, a placement, whatever it meets).
+        if obstacles.is_free_at(P2::of(before), BODY_RADIUS, span)
+            && terrain.head_meets_underside(before, to)
+        {
+            to = terrain.footing(before, before);
+        }
         // A standable top is a floor whatever the ground under it.
         let on_a_top = terrain.deck_at(to.x, to.z, to.y).is_some();
         let (y, landing) = fall::vertical_step(
@@ -1384,6 +1392,45 @@ mod tests {
             top = top.max(conn.pos.y);
         }
         (now, top)
+    }
+
+    /// The walk soak's find of 2026-12-10: walking up a ramp under a deck,
+    /// the body stops where its head would meet the underside (it used to
+    /// take one more step, its head a little into the deck, and a jump from
+    /// there no longer saw the deck as a ceiling and rose into it).
+    #[test]
+    fn a_body_walking_up_under_a_deck_stops_with_its_head_under_it() {
+        // A ramp rising 0.1 m a metre along x from 0 at x = -10, under a
+        // deck whose underside is 2.6 m up: the head meets it where the
+        // ground is 0.6, at x = -4.
+        let row = [0.0, 1.0, 2.0];
+        let heights: Vec<f32> = (0..3).flat_map(|_| row).collect();
+        let deck = Obstacles::from_prisms(&[stand(Prism::rect(-10.0, -3.0, 10.0, 3.0, 2.6, 2.9))])
+            .unwrap();
+        let terrain = Terrain::from_heights(2, 10.0, [0.0; 3], -10.0, heights)
+            .unwrap()
+            .with_obstacles(Arc::new(deck));
+        let (mut server, mut conn) = walker(-9.0);
+        let (now, _) = walk_for(
+            &mut server,
+            &mut conn,
+            &terrain,
+            EAST,
+            60,
+            false,
+            Instant::now(),
+        );
+        assert!(
+            conn.pos.x > -4.5 && conn.pos.y + BODY_HEIGHT <= 2.6,
+            "{:?}",
+            conn.pos
+        );
+        let (_, top) = walk_for(&mut server, &mut conn, &terrain, EAST, 20, true, now);
+        assert!(
+            top + BODY_HEIGHT <= 2.6,
+            "the jump's head reached {}",
+            top + BODY_HEIGHT
+        );
     }
 
     #[test]

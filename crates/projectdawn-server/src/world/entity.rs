@@ -888,7 +888,7 @@ impl Entity {
             };
             return on_its_way;
         }
-        if !terrain.foot_step_ok(self.pos, to) {
+        if !terrain.foot_step_ok(self.pos, to) || terrain.head_meets_underside(self.pos, footed) {
             return false;
         }
         self.pos = footed;
@@ -1855,10 +1855,14 @@ impl Entity {
             y: to.y,
             z: got.z,
         };
-        if !map.roamable(to.x, to.z) || !terrain.foot_step_ok(self.pos, to) {
+        let footed = terrain.footing(self.pos, to);
+        if !map.roamable(to.x, to.z)
+            || !terrain.foot_step_ok(self.pos, to)
+            || terrain.head_meets_underside(self.pos, footed)
+        {
             return false;
         }
-        self.pos = terrain.footing(self.pos, to);
+        self.pos = footed;
         true
     }
 

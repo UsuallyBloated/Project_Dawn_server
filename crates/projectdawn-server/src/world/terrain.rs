@@ -14,7 +14,7 @@
 //! other can forget the trees and the walls.
 
 use super::connection::Vec3f;
-use super::obstacles::{Obstacles, P2, STEP_UP};
+use super::obstacles::{Obstacles, BODY_HEIGHT, BODY_RADIUS, P2, STEP_UP};
 use super::water::Waters;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -648,6 +648,21 @@ impl Terrain {
             return ground - from.y <= STEP_UP && (gx * gx + gz * gz).sqrt() <= limit;
         }
         self.slope_ok(from, to)
+    }
+
+    /// Whether a body on foot rising from `from` to `to` (both on their
+    /// footing) would put its head into the underside of a solid it was
+    /// walking under. A step up a slope or onto a top under a deck is not
+    /// taken then: the span a step is judged by is the body's before the
+    /// step, so the deck that cleared its head there would otherwise let the
+    /// head into it, and a jump from there would not see it as a ceiling
+    /// (the walk soak's find, 2026-12-10).
+    pub fn head_meets_underside(&self, from: Vec3f, to: Vec3f) -> bool {
+        to.y > from.y
+            && self
+                .obstacles
+                .ceiling(P2::new(to.x, to.z), BODY_RADIUS, from.y + BODY_HEIGHT)
+                .is_some_and(|underside| to.y + BODY_HEIGHT > underside)
     }
 
     /// `at`'s XZ on the footing a body on foot with its feet at `from.y`
@@ -1502,5 +1517,37 @@ mod tests {
             "the slope did not bend the step onto the block"
         );
         assert_eq!(step.pos.y, 21.8, "not on the block's top: {:?}", step.pos);
+    }
+
+    /// The walk soak's second find of 2026-12-10: walking up a ramp under a
+    /// deck, the step whose feet would put the head into the deck's
+    /// underside is the one not taken. A step that keeps the head under it,
+    /// a step down, and a deck already in the body's span (a column, not a
+    /// ceiling) are not caught.
+    #[test]
+    fn a_step_up_under_a_deck_stops_before_the_head_meets_it() {
+        use crate::world::obstacles::{Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        // Rising 0.5 m a metre along x, from 0 at x = -2.
+        let row = [0.0, 1.0, 2.0];
+        let heights: Vec<f32> = (0..3).flat_map(|_| row).collect();
+        let mut deck = Prism::rect(-2.0, -2.0, 2.0, 2.0, 2.6, 2.9);
+        deck.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+        let t = Terrain::from_heights(2, 2.0, [0.0; 3], -10.0, heights)
+            .unwrap()
+            .with_obstacles(std::sync::Arc::new(
+                Obstacles::from_prisms(&[deck]).unwrap(),
+            ));
+        let on = |x: f32| t.ground_vec(at(x, 0.0));
+        let from = on(-0.9);
+        assert!((from.y - 0.55).abs() < 1e-4);
+        // Its head under the deck, and still under it after a short step.
+        assert!(!t.head_meets_underside(from, on(-0.82)));
+        // A step up to where the head would be 5 cm into it.
+        assert!(t.head_meets_underside(from, on(-0.7)));
+        // Down, never.
+        assert!(!t.head_meets_underside(on(-0.7), from));
+        // A body whose span the deck is already in meets it as a column,
+        // which the resolve handles; it is no ceiling to it.
+        assert!(!t.head_meets_underside(on(-0.7), on(-0.6)));
     }
 }

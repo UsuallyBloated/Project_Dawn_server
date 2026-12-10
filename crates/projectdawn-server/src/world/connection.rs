@@ -385,6 +385,10 @@ pub struct PerConnection {
     /// The `jumping` flag of the last accepted Move, so a jump is relayed on
     /// its rising edge and a held flag relays nothing more.
     pub last_move_jumping: bool,
+    /// A jump asked for (a Move's `jumping` flag rising) that the movement
+    /// step has not yet taken or turned down. The step takes it only for a
+    /// body on the ground, on foot, able to move (docs/design/standing_on_scenery.md).
+    pub jump_wanted: bool,
     /// When this player's last jump was relayed (`JUMP_RELAY_MIN_INTERVAL`).
     pub last_jump_relayed_at: Option<Instant>,
     /// The `crouching` flag of the last accepted Move (PD_W0033). Read into
@@ -810,6 +814,7 @@ impl PerConnection {
             latest_direction: Vec3f::ZERO,
             last_move_received: None,
             last_move_jumping: false,
+            jump_wanted: false,
             last_jump_relayed_at: None,
             crouching: false,
             pose_told: protocol::world::Pose::Standing,
@@ -1087,14 +1092,17 @@ impl PerConnection {
     /// Record a Move's `jumping` flag and say whether a jump should be
     /// relayed now: only on the flag's rising edge (a held flag is one jump),
     /// and at most once per [`super::JUMP_RELAY_MIN_INTERVAL`]. A relayed
-    /// jump stands the player, as a step does. The flag never touches
-    /// position: the relay is for the peers' screens only.
+    /// jump stands the player, as a step does. The rising edge also asks the
+    /// movement step for a jump (`jump_wanted`), which the step takes only
+    /// for a body that can jump: the flag does what the space bar does, and
+    /// nothing else.
     pub fn note_move_jump(&mut self, jumping: bool, now: Instant) -> bool {
         let rising = jumping && !self.last_move_jumping;
         self.last_move_jumping = jumping;
         if !rising {
             return false;
         }
+        self.jump_wanted = true;
         let due = self
             .last_jump_relayed_at
             .is_none_or(|t| now.duration_since(t) >= super::JUMP_RELAY_MIN_INTERVAL);

@@ -10,7 +10,7 @@
 //! launcher-mode client will be a render-only consumer (sub-task 2).
 
 use super::buffs::{ActiveBuff, BuffEffect};
-use super::obstacles::{BODY_RADIUS, P2};
+use super::obstacles::{Span, BODY_RADIUS, P2};
 use super::roam::{self, Roam};
 use super::roam_map::RoamMap;
 use super::{connection::Vec3f, zones::MobTemplate};
@@ -753,7 +753,12 @@ impl Entity {
         goal: Vec3f,
         step: f32,
     ) -> bool {
-        if !self.is_pet() && terrain.float_height(self.pos.x, self.pos.z).is_some() {
+        // (A creature on a bridge over the water is not in it.)
+        if !self.is_pet()
+            && terrain
+                .float_height(self.pos.x, self.pos.z)
+                .is_some_and(|float| self.pos.y <= float + 0.05)
+        {
             let shore = Self::ashore(terrain, self.pos, self.spawn_pos);
             if terrain.float_height(shore.x, shore.z).is_some() {
                 // Nowhere to go (its home is under water too): held, as any
@@ -778,8 +783,13 @@ impl Entity {
         let aim = P2::of(to);
         let want = from.dist_to(aim);
         let enough = want * crate::world::DETOUR_BELOW;
+        // Mobs and pets step up onto what a walker steps onto and walk under
+        // what a walker walks under (docs/design/standing_on_scenery.md);
+        // they never jump, so a top a body reaches only by jumping holds
+        // them below it (the stuck clock, the evade rule).
+        let span = Span::on_foot(self.pos.y);
         let walk = |to: P2| {
-            let r = obstacles.resolve(from, to, BODY_RADIUS);
+            let r = obstacles.resolve_at(from, to, BODY_RADIUS, span);
             (P2::new(r.x, r.z), r.deflected)
         };
 
@@ -795,7 +805,7 @@ impl Entity {
             } else {
                 from
             };
-            if obstacles.run_clear(from, ahead, BODY_RADIUS) {
+            if obstacles.run_clear_at(from, ahead, BODY_RADIUS, span) {
                 self.detour = None;
             }
         }
@@ -835,7 +845,7 @@ impl Entity {
                             P2::new(from.x + dx * cos - dz * s, from.z + dx * s + dz * cos);
                         let (got, _) = walk(turned);
                         if from.dist_to(got) >= enough {
-                            let cost = scout_way_round(obstacles, from, got, P2::of(goal));
+                            let cost = scout_way_round(obstacles, span, from, got, P2::of(goal));
                             if best.is_none_or(|(_, b)| cost < b - 1e-3) {
                                 best = Some((got, cost));
                             }
@@ -861,7 +871,13 @@ impl Entity {
         // as it holds below a cliff: the water is an escape and never a
         // place to kill from. A pet is carried instead: it swims with its
         // owner, riding at the floating height.
-        if let Some(float) = terrain.float_height(to.x, to.z) {
+        // On its footing there: the ground, or a top it stepped onto.
+        let footed = terrain.footing(self.pos, to);
+        let on_a_top = terrain.deck_at(footed.x, footed.z, footed.y).is_some();
+        if let Some(float) = terrain
+            .float_height(to.x, to.z)
+            .filter(|float| !(on_a_top && footed.y > *float))
+        {
             if !self.is_pet() {
                 return false;
             }
@@ -872,10 +888,10 @@ impl Entity {
             };
             return on_its_way;
         }
-        if !terrain.slope_ok(self.pos, to) {
+        if !terrain.foot_step_ok(self.pos, to) {
             return false;
         }
-        self.pos = terrain.ground_vec(to);
+        self.pos = footed;
         on_its_way
     }
 
@@ -1448,7 +1464,7 @@ impl Entity {
                     if self.stuck_too_long(moved, Some(owner_id), dist, now) {
                         // An owner it cannot reach (on a ledge): EQ's pets warp
                         // to their owner. Only to where the owner already is.
-                        self.pos = terrain.ground_vec(owner_pos);
+                        self.pos = terrain.support_vec(owner_pos, 0.0);
                         self.stuck = None;
                     }
                 } else {
@@ -1622,7 +1638,7 @@ impl Entity {
         if self.stuck_too_long(moved, None, dist, now) {
             // Home is up a face it came down: EQ's mobs warp home. The home
             // check next tick heals it and resets the fight.
-            self.pos = terrain.ground_vec(self.spawn_pos);
+            self.pos = terrain.support_vec(self.spawn_pos, 0.0);
             self.stuck = None;
         }
         false
@@ -1723,7 +1739,7 @@ impl Entity {
         // which is on the map, so the walk below starts from ground it can
         // leave.
         if !map.roamable(self.pos.x, self.pos.z) {
-            self.pos = terrain.ground_vec(self.spawn_pos);
+            self.pos = terrain.support_vec(self.spawn_pos, 0.0);
             walk = walk.rested();
         }
         if self.is_rooted() {
@@ -1823,7 +1839,12 @@ impl Entity {
         to: Vec3f,
     ) -> bool {
         let from = P2::of(self.pos);
-        let r = terrain.obstacles().resolve(from, P2::of(to), BODY_RADIUS);
+        let r = terrain.obstacles().resolve_at(
+            from,
+            P2::of(to),
+            BODY_RADIUS,
+            Span::on_foot(self.pos.y),
+        );
         let got = P2::new(r.x, r.z);
         if r.deflected && from.dist_to(got) < from.dist_to(P2::of(to)) * crate::world::DETOUR_BELOW
         {
@@ -1834,10 +1855,10 @@ impl Entity {
             y: to.y,
             z: got.z,
         };
-        if !map.roamable(to.x, to.z) || !terrain.slope_ok(self.pos, to) {
+        if !map.roamable(to.x, to.z) || !terrain.foot_step_ok(self.pos, to) {
             return false;
         }
-        self.pos = terrain.ground_vec(to);
+        self.pos = terrain.footing(self.pos, to);
         true
     }
 
@@ -1861,6 +1882,7 @@ impl Entity {
 /// between two such ways the one that ends nearer the goal costs less.
 fn scout_way_round(
     obstacles: &crate::world::obstacles::Obstacles,
+    span: Span,
     from: P2,
     first: P2,
     goal: P2,
@@ -1883,13 +1905,14 @@ fn scout_way_round(
         } else {
             p
         };
-        if obstacles.run_clear(p, ahead, BODY_RADIUS) {
+        if obstacles.run_clear_at(p, ahead, BODY_RADIUS, span) {
             return walked + left;
         }
-        let r = obstacles.resolve(
+        let r = obstacles.resolve_at(
             p,
             P2::new(p.x + dir.0 * STRIDE, p.z + dir.1 * STRIDE),
             BODY_RADIUS,
+            span,
         );
         let got = P2::new(r.x, r.z);
         let moved = p.dist_to(got);

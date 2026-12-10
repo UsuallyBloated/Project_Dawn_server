@@ -406,10 +406,11 @@ pub(super) async fn apply_drops(
                         owner_cid,
                         location: intent.location,
                         slot: intent.slot,
-                        // On the ground under the dropper, as a corpse is: a
-                        // bag let go in mid-air would float where nobody
-                        // could reach it (the pickup range is a 3D distance).
-                        pos: terrain.ground_vec(conn.pos),
+                        // On the floor under the dropper (a deck it stands
+                        // on, else the ground), as a corpse is: a bag let go
+                        // in mid-air would float where nobody could reach it
+                        // (the pickup range is a 3D distance).
+                        pos: terrain.support_vec(conn.pos, 0.0),
                         item_path,
                         count,
                     });

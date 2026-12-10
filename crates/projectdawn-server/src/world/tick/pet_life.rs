@@ -30,16 +30,20 @@ pub(super) fn summon_scaled_pet(
     // capsule, standing on the ground there (the height model). The 1.5 m is
     // walked from the owner, not jumped to: with a wall at the owner's
     // shoulder the pet appears on the owner's side of it, never beyond.
-    let beside = terrain.obstacles().resolve(
+    let beside = terrain.obstacles().resolve_at(
         crate::world::obstacles::P2::of(owner_pos),
         crate::world::obstacles::P2::new(owner_pos.x + 1.5, owner_pos.z),
         crate::world::obstacles::BODY_RADIUS,
+        crate::world::obstacles::Span::on_foot(owner_pos.y),
     );
-    let spawn_pos = terrain.ground_vec(Vec3f {
-        x: beside.x,
-        y: owner_pos.y,
-        z: beside.z,
-    });
+    let spawn_pos = terrain.footing(
+        owner_pos,
+        Vec3f {
+            x: beside.x,
+            y: owner_pos.y,
+            z: beside.z,
+        },
+    );
     let pet_id = summon_pet_for_owner(
         server,
         in_world_recipients,

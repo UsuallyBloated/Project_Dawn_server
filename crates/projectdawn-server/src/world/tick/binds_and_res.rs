@@ -96,7 +96,7 @@ pub(super) async fn apply_res_accepts(world: &mut WorldState, q: &mut Intents, n
         // One the landing kills is not summoned; the offer stays pending as
         // for any accept that did not go through.
         if let Some(c) = connections.get_mut(&responder_cid) {
-            let ground_here = terrain.ground(c.pos.x, c.pos.z);
+            let ground_here = terrain.support(c.pos.x, c.pos.z, c.pos.y, 0.0);
             if let Some(landing) = crate::world::fall::settle(&mut c.vertical, ground_here) {
                 super::movement::land(&mut *server, responder_cid, c, landing, now);
                 if c.hp <= 0.0 {

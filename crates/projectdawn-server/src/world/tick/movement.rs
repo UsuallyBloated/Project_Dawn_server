@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::world::fall;
-use crate::world::obstacles::{BODY_RADIUS, P2};
+use crate::world::obstacles::{Span, BODY_HEIGHT, BODY_RADIUS, P2};
+use crate::world::terrain::DECK_EPS;
 use crate::world::water;
 
 /// A landing's consequences (`fall.rs`): the damage as a share of max HP, with
@@ -131,6 +132,26 @@ fn move_body(
         .float_height(before.x, before.z)
         .filter(|float| !conn.vertical.airborne && before.y <= *float + SWIM_ENTER_SLACK);
     conn.swimming = false;
+    // The jump (docs/design/standing_on_scenery.md): a Move's `jumping` flag
+    // rising asks for one, and the server takes it only for a body that
+    // could jump: alive, on foot, standing on its footing (not in the air, not
+    // swimming, not flying) and free to move (not rooted, stunned or
+    // mezzed). It then rises and falls by the fall model this same tick. A
+    // jump asked for when it cannot be taken is dropped, not kept for later.
+    if std::mem::take(&mut conn.jump_wanted)
+        && conn.hp > 0.0
+        && !conn.death_processed
+        && !conn.is_flying()
+        && !conn.vertical.airborne
+        && before.y - terrain.support(before.x, before.z, before.y, DECK_EPS) <= DECK_EPS
+        && float_here.is_none()
+        && !buffs::is_rooted(&conn.active_buffs)
+        && !buffs::is_stunned(&conn.active_buffs)
+        && !buffs::is_mezzed(&conn.active_buffs)
+    {
+        conn.vertical = fall::jump(before.y);
+        conn.is_sitting = false;
+    }
     if conn.hp <= 0.0 || conn.death_processed {
         // The dead lie on the ground where they are (the death lock holds
         // their Moves); a body killed in the air stops falling, its corpse
@@ -138,7 +159,7 @@ fn move_body(
         // client ends its own on the death screen.
         conn.vertical = fall::Vertical::default();
         conn.end_flight();
-        conn.pos = terrain.ground_vec(before);
+        conn.pos = terrain.support_vec(before, 0.0);
     } else if let Some(flight) = conn.flight.as_mut() {
         // GM flight (docs/design/handoff_gm_flight.md): three dimensions
         // at the flier's own speed (the boost is the direction's length),
@@ -186,7 +207,8 @@ fn move_body(
         // (world/obstacles.rs): a falling body is turned aside by it as a
         // walking one is, so it comes down beside a trunk or a house and
         // never inside one. Turned onto ground above it, it holds its place.
-        let walked = obstacles.resolve(P2::of(before), P2::new(x, z), BODY_RADIUS);
+        let air = Span::in_air(before.y);
+        let walked = obstacles.resolve_at(P2::of(before), P2::new(x, z), BODY_RADIUS, air);
         if walked.deflected {
             (x, z) = if terrain.ground(walked.x, walked.z) > before.y {
                 (before.x, before.z)
@@ -203,8 +225,8 @@ fn move_body(
         // set down at the edge inside the rock).
         if terrain.leaves_plate(before, x, z) {
             let (hx, hz) = terrain.hold_to_plate(before, x, z);
-            let into_a_solid = obstacles.is_free(P2::of(before), BODY_RADIUS)
-                && !obstacles.is_free(P2::new(hx, hz), BODY_RADIUS);
+            let into_a_solid = obstacles.is_free_at(P2::of(before), BODY_RADIUS, air)
+                && !obstacles.is_free_at(P2::new(hx, hz), BODY_RADIUS, air);
             (x, z) = if terrain.ground(hx, hz) > before.y || into_a_solid {
                 (before.x, before.z)
             } else {
@@ -219,9 +241,18 @@ fn move_body(
         // there) is in the water where it is; it is not carried up to the
         // floating height (the walk soak's find, 2026-12-01: such a body
         // rose 13 m in a tick).
+        // The floor it comes down onto: the ground, or a standable top no
+        // higher than its feet now (it lands on a deck it falls onto, never
+        // on one above it). A top over the water catches it before the
+        // water does: a body falling onto a bridge lands on the bridge.
+        let floor_y = terrain.support(x, z, before.y, 0.0);
+        let on_a_top = floor_y > terrain.ground(x, z);
         if let Some(level) = terrain.water_level(x, z) {
             let float = level - water::FLOAT_DRAFT;
-            if level - terrain.ground(x, z) >= water::CUSHION_DEPTH && falling_to <= float {
+            if level - terrain.ground(x, z) >= water::CUSHION_DEPTH
+                && falling_to <= float
+                && !(on_a_top && floor_y > float)
+            {
                 conn.vertical = fall::Vertical::default();
                 conn.swimming = true;
                 conn.pos = Vec3f {
@@ -233,14 +264,26 @@ fn move_body(
             }
         }
         let to = Vec3f { x, y: before.y, z };
-        let (y, landing) = fall::vertical_step(
+        let (mut y, landing) = fall::vertical_step(
             &mut conn.vertical,
             before.y,
-            terrain.ground(x, z),
-            fall::is_floor(terrain.gradient(x, z)),
+            floor_y,
+            on_a_top || fall::is_floor(terrain.gradient(x, z)),
             before.xz_distance_to(to),
             dt,
         );
+        // A body going up stops under what hangs over it (a jump under a
+        // bridge or an arch): its head never enters a solid from below.
+        if y > before.y {
+            if let Some(ceiling) =
+                obstacles.ceiling(P2::new(x, z), BODY_RADIUS, before.y + BODY_HEIGHT)
+            {
+                if y + BODY_HEIGHT > ceiling {
+                    y = (ceiling - BODY_HEIGHT).max(before.y);
+                    conn.vertical.vy = conn.vertical.vy.min(0.0);
+                }
+            }
+        }
         conn.pos = Vec3f { x, y, z };
         if let Some(landing) = landing {
             land(&mut *server, client_id, conn, landing, now);
@@ -266,6 +309,11 @@ fn move_body(
         let reach = run_speed(conn) * water::swim_speed_share(skill) * dt;
         let from_y = before.y.min(float_here);
         let want_y = from_y + dir.y * reach;
+        // A swimmer under a deck rises no further than its head allows.
+        let want_y = match obstacles.ceiling(P2::of(before), BODY_RADIUS, from_y + BODY_HEIGHT) {
+            Some(ceiling) => want_y.min((ceiling - BODY_HEIGHT).max(from_y)),
+            None => want_y,
+        };
         // A river's current carries the body as well as its own stroke
         // (docs/design/rivers_and_currents.md), whatever its player sends or
         // whether its player is there at all; the step it makes goes through
@@ -280,7 +328,14 @@ fn move_body(
             before.x + dir.x * reach + drift_x,
             before.z + dir.z * reach + drift_z,
         );
-        let walked = obstacles.resolve(P2::of(before), P2::new(x, z), BODY_RADIUS);
+        // A swimmer steps up onto nothing (a solid it meets is a wall), and
+        // passes under a deck whose underside is over its head.
+        let walked = obstacles.resolve_at(
+            P2::of(before),
+            P2::new(x, z),
+            BODY_RADIUS,
+            Span::in_air(before.y),
+        );
         if walked.deflected {
             (x, z) = if terrain.leaves_plate(before, walked.x, walked.z) {
                 (before.x, before.z)
@@ -288,10 +343,12 @@ fn move_body(
                 (walked.x, walked.z)
             };
         }
-        // Held where it is, the body still rises and dives.
+        // Held where it is, the body still rises and dives. Its bed is the
+        // ground, or a standable top under it (the content keeps tops out of
+        // the water, and this keeps a diver out of one if a top ever is).
         let stay = Vec3f {
             x: before.x,
-            y: want_y.clamp(terrain.ground(before.x, before.z), float_here),
+            y: want_y.clamp(terrain.support(before.x, before.z, from_y, 0.0), float_here),
             z: before.z,
         };
         let ground = terrain.ground(x, z);
@@ -303,9 +360,19 @@ fn move_body(
         match terrain.float_height(x, z) {
             _ if blocked => conn.pos = stay,
             Some(float_there) => {
+                // Under a deck where it swims to, its head no higher than the
+                // deck's underside allows, as where it swam from.
+                let want_y =
+                    match obstacles.ceiling(P2::new(x, z), BODY_RADIUS, from_y + BODY_HEIGHT) {
+                        Some(ceiling) => want_y.min((ceiling - BODY_HEIGHT).max(from_y)),
+                        None => want_y,
+                    };
                 conn.pos = Vec3f {
                     x,
-                    y: want_y.clamp(ground, float_there),
+                    y: want_y.clamp(
+                        terrain.support(x, z, from_y, 0.0).min(float_there),
+                        float_there,
+                    ),
                     z,
                 };
             }
@@ -356,13 +423,16 @@ fn move_body(
         // ground and begins to fall (fall.rs). A standing player is held
         // the same way, so a teleport or a load never leaves one in the
         // air.
-        let step = terrain.player_step(before, dx, dz);
+        let step = terrain.foot_step(before, dx, dz);
         if step.refused {
             tick_health.record_slope_refusal();
         }
         // Then what stands on the ground (world/obstacles.rs): the step
         // the terrain allowed is turned aside or stopped by a trunk, a
         // rock or a wall, the body sliding along it as the client's does.
+        // Only what meets the body's own span is in its way
+        // (docs/design/standing_on_scenery.md): a deck it walks under, a
+        // step it steps onto, a rock below the deck it stands on are not.
         // The server takes the step itself, so a client that ignores its
         // own obstacles is held at the server's. A step turned onto a face
         // the slope rule forbids is not taken (a rock at a cliff's foot
@@ -373,8 +443,9 @@ fn move_body(
         // the plate's edge taken (the step itself was already held there,
         // `Terrain::player_step`); a body put out of a solid at the edge
         // is put out on the plate.
+        let span = Span::on_foot(before.y);
         let mut to = step.pos;
-        let walked = obstacles.resolve(P2::of(before), P2::of(step.pos), BODY_RADIUS);
+        let walked = obstacles.resolve_at(P2::of(before), P2::of(step.pos), BODY_RADIUS, span);
         if walked.deflected {
             let off_the_plate = terrain.leaves_plate(before, walked.x, walked.z);
             let (ax, az) = terrain.hold_to_plate(before, walked.x, walked.z);
@@ -383,19 +454,21 @@ fn move_body(
                 y: before.y,
                 z: az,
             };
-            to = if obstacles.is_free(P2::of(before), BODY_RADIUS)
-                && (off_the_plate || !terrain.slope_ok(before, aside))
+            to = if obstacles.is_free_at(P2::of(before), BODY_RADIUS, span)
+                && (off_the_plate || !terrain.foot_step_ok(before, aside))
             {
-                terrain.ground_vec(before)
+                terrain.footing(before, before)
             } else {
-                terrain.ground_vec(aside)
+                terrain.footing(before, aside)
             };
         }
+        // A standable top is a floor whatever the ground under it.
+        let on_a_top = terrain.deck_at(to.x, to.z, to.y).is_some();
         let (y, landing) = fall::vertical_step(
             &mut conn.vertical,
             before.y,
             to.y,
-            fall::is_floor(terrain.gradient(to.x, to.z)),
+            on_a_top || fall::is_floor(terrain.gradient(to.x, to.z)),
             before.xz_distance_to(to),
             dt,
         );
@@ -712,7 +785,8 @@ mod tests {
     /// the air as on foot: the body stops at the column.
     #[test]
     fn a_falling_body_turned_past_the_edge_by_a_solid_is_not_set_down_inside_it() {
-        let column = Prism::round(0.0, 9.3, 0.5, 8, 0.0, 3.0);
+        // Taller than the fall, so the body is beside it and never over it.
+        let column = Prism::round(0.0, 9.3, 0.5, 8, 0.0, 12.0);
         let obstacles = Obstacles::from_prisms(&[column]).unwrap();
         let terrain = Terrain::flat(4, 5.0, 0.0).with_obstacles(Arc::new(obstacles));
         let start = Vec3f {
@@ -1247,5 +1321,220 @@ mod tests {
         let x0 = conn.pos.x;
         swim(&mut server, &mut conn, &terrain, WEST, 1, now);
         assert!(x0 - conn.pos.x > 0.2, "walking again: {}", x0 - conn.pos.x);
+    }
+
+    // Standing on scenery (the client repo's docs/design/standing_on_scenery.md).
+
+    fn stand(prism: Prism) -> Prism {
+        let mut p = prism;
+        p.flags = crate::world::obstacles::FLAG_WALK
+            | crate::world::obstacles::FLAG_SIGHT
+            | crate::world::obstacles::FLAG_STAND;
+        p
+    }
+
+    /// Flat ground at 0, 80 m across round the origin, with a step 0.4 m
+    /// high at x 4 to 6, a block 1.0 m high at x 10 to 12, a block 1.6 m
+    /// high at x 16 to 18 and a bridge whose underside is 2.5 m up at x 22
+    /// to 26, each from z -3 to 3.
+    fn yard() -> Terrain {
+        let obstacles = Obstacles::from_prisms(&[
+            stand(Prism::rect(4.0, -3.0, 6.0, 3.0, -1.0, 0.4)),
+            stand(Prism::rect(10.0, -3.0, 12.0, 3.0, -1.0, 1.0)),
+            stand(Prism::rect(16.0, -3.0, 18.0, 3.0, -1.0, 1.6)),
+            stand(Prism::rect(22.0, -3.0, 26.0, 3.0, 2.5, 2.8)),
+        ])
+        .unwrap();
+        Terrain::flat(8, 10.0, 0.0).with_obstacles(Arc::new(obstacles))
+    }
+
+    /// A body standing on the yard's ground at (x, 0).
+    fn walker(x: f32) -> (RenetServer, PerConnection) {
+        let mut server = RenetServer::new(crate::world::connection_config());
+        server.add_connection(CLIENT);
+        let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), Instant::now());
+        conn.ready = true;
+        conn.in_world = true;
+        conn.pos = Vec3f { x, y: 0.0, z: 0.0 };
+        (server, conn)
+    }
+
+    /// `ticks` ticks heading `dir`, a jump asked for on the first when
+    /// `jump`. Returns the instant after the last and the highest the feet
+    /// reached.
+    fn walk_for(
+        server: &mut RenetServer,
+        conn: &mut PerConnection,
+        terrain: &Terrain,
+        dir: Vec3f,
+        ticks: u32,
+        jump: bool,
+        from: Instant,
+    ) -> (Instant, f32) {
+        let mut now = from;
+        let mut top = conn.pos.y;
+        for n in 0..ticks {
+            now += TICK_DT;
+            conn.latest_direction = dir;
+            conn.last_move_received = Some(now);
+            if jump && n == 0 {
+                conn.jump_wanted = true;
+            }
+            tick(server, conn, terrain, now);
+            top = top.max(conn.pos.y);
+        }
+        (now, top)
+    }
+
+    #[test]
+    fn a_body_steps_onto_a_low_deck_and_off_it_again() {
+        let terrain = yard();
+        let (mut server, mut conn) = walker(2.0);
+        let (now, top) = walk_for(
+            &mut server,
+            &mut conn,
+            &terrain,
+            EAST,
+            12,
+            false,
+            Instant::now(),
+        );
+        assert!((4.0..6.0).contains(&conn.pos.x), "{:?}", conn.pos);
+        assert_eq!(conn.pos.y, 0.4, "on the step: {:?}", conn.pos);
+        assert!(!conn.vertical.airborne && top <= 0.4);
+        walk_for(&mut server, &mut conn, &terrain, EAST, 12, false, now);
+        assert!(
+            conn.pos.x > 6.0 && conn.pos.y == 0.0 && !conn.vertical.airborne,
+            "{:?}",
+            conn.pos
+        );
+    }
+
+    #[test]
+    fn a_block_higher_than_a_step_is_a_wall_to_a_walker() {
+        let terrain = yard();
+        let (mut server, mut conn) = walker(8.0);
+        walk_for(
+            &mut server,
+            &mut conn,
+            &terrain,
+            EAST,
+            40,
+            false,
+            Instant::now(),
+        );
+        assert!(conn.pos.x <= 10.0 - BODY_RADIUS + 0.01, "{:?}", conn.pos);
+        assert_eq!(conn.pos.y, 0.0);
+    }
+
+    #[test]
+    fn a_body_jumps_onto_a_block_and_lands_on_it_for_nothing() {
+        let terrain = yard();
+        let (mut server, mut conn) = walker(9.0);
+        let hp = conn.hp;
+        // Up against the block and over it, then no further input: it comes
+        // down where the jump carried it.
+        let (now, top) = walk_for(
+            &mut server,
+            &mut conn,
+            &terrain,
+            EAST,
+            9,
+            true,
+            Instant::now(),
+        );
+        let (_, rest) = walk_for(
+            &mut server,
+            &mut conn,
+            &terrain,
+            Vec3f::ZERO,
+            20,
+            false,
+            now,
+        );
+        let top = top.max(rest);
+        assert!((10.0..12.0).contains(&conn.pos.x), "{:?}", conn.pos);
+        assert_eq!(conn.pos.y, 1.0, "on the block: {:?}", conn.pos);
+        assert!(
+            !conn.vertical.airborne && top > 1.1 && top < 1.3,
+            "the top of the jump: {top}"
+        );
+        assert_eq!(conn.hp, hp, "a jump onto a block costs nothing");
+    }
+
+    #[test]
+    fn no_jump_reaches_a_block_higher_than_a_jump() {
+        let terrain = yard();
+        let (mut server, mut conn) = walker(15.0);
+        let mut now = Instant::now();
+        for _ in 0..5 {
+            (now, _) = walk_for(&mut server, &mut conn, &terrain, EAST, 20, true, now);
+        }
+        assert!(conn.pos.x < 16.0 && conn.pos.y == 0.0, "{:?}", conn.pos);
+    }
+
+    #[test]
+    fn a_jump_is_taken_only_from_a_footing_and_a_fall_counts_from_its_top() {
+        let terrain = yard();
+        // In the air already: the jump asked for is dropped, not kept.
+        let (mut server, mut conn) = faller(
+            Vec3f {
+                x: 30.0,
+                y: 5.0,
+                z: 0.0,
+            },
+            0.0,
+            5.0,
+        );
+        conn.jump_wanted = true;
+        tick(&mut server, &mut conn, &terrain, Instant::now());
+        assert!(!conn.jump_wanted && conn.vertical.vy <= 0.0 && conn.pos.y < 5.0);
+        // From the ground: up at the jump's speed, the fall measured from
+        // the top of the jump and not from the ground it left.
+        let (mut server, mut conn) = walker(30.0);
+        conn.jump_wanted = true;
+        let began = Instant::now();
+        let mut top = 0.0f32;
+        for n in 0..10u32 {
+            // The fall's height counts every height the body began a tick
+            // at: the top of the jump once it is past it.
+            let reached = top;
+            tick(&mut server, &mut conn, &terrain, began + TICK_DT * n);
+            if conn.vertical.airborne {
+                assert!(
+                    conn.vertical.from_y >= reached - 1e-6,
+                    "tick {n}: the fall is measured from {}, under the {reached} reached",
+                    conn.vertical.from_y
+                );
+            }
+            top = top.max(conn.pos.y);
+        }
+        assert!(top > 1.1 && top < 1.3, "{top}");
+    }
+
+    #[test]
+    fn a_body_walks_under_a_bridge_and_a_jump_under_it_stops_at_its_underside() {
+        let terrain = yard();
+        let (mut server, mut conn) = walker(20.0);
+        let (now, top) = walk_for(
+            &mut server,
+            &mut conn,
+            &terrain,
+            EAST,
+            20,
+            false,
+            Instant::now(),
+        );
+        assert!(
+            conn.pos.x > 24.0 && top == 0.0,
+            "under the bridge: {:?}",
+            conn.pos
+        );
+        let (_, top) = walk_for(&mut server, &mut conn, &terrain, Vec3f::ZERO, 20, true, now);
+        assert!(
+            top > 0.0 && top + BODY_HEIGHT <= 2.5 + 1e-4,
+            "the head under the bridge: {top}"
+        );
+        assert_eq!(conn.pos.y, 0.0);
     }
 }

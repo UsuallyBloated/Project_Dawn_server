@@ -224,7 +224,8 @@ pub(super) async fn run_death_sweep(
             cid,
             owner_name,
             zone,
-            terrain.ground_vec(pos),
+            // On the floor under the body: a deck it died on, else the ground.
+            terrain.support_vec(pos, 0.0),
             stacks,
             coins,
             lost_xp,

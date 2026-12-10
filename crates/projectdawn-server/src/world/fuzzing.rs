@@ -13,7 +13,10 @@
 
 use super::connection::{PerConnection, Vec3f};
 use super::inventory::{self, ItemVault, PlayerInventory, VaultKind};
-use super::obstacles::{Obstacles, Prism, BODY_RADIUS, P2, PIECE_STRETCH};
+use super::obstacles::{
+    Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_SIGHT, FLAG_STAND, FLAG_WALK, P2,
+    PIECE_STRETCH,
+};
 use super::terrain::{Terrain, SLOPE_LIMIT_DEG, SLOPE_SLACK};
 use super::tick::{apply_fling, apply_fly, breathe, run_body_step, run_item_bank_ops, BankOp};
 use super::water::{River, RiverPoint, Water, Waters};
@@ -611,6 +614,12 @@ pub struct WalkReport {
     pub caught: usize,
     /// Times a body out of air was hurt.
     pub drowned: usize,
+    /// Jumps the server took.
+    pub jumped: usize,
+    /// Ticks that ended with the body standing on a standable top.
+    pub on_top: usize,
+    /// Ticks that ended with a deck or an arch over the body's head.
+    pub under_a_top: usize,
 }
 
 /// What the walk's own bookkeeping knows of a fall in progress: the height it
@@ -646,6 +655,66 @@ const CUSHION: f32 = 2.0;
 const HEAD_UNDER: f32 = 0.3;
 /// Ground this little above a swimmer is no rise.
 const SWIM_STEP_UP: f32 = 0.02;
+
+// Standing on scenery (the client repo's docs/design/standing_on_scenery.md),
+// written out again here and not read from `obstacles` or `terrain`.
+/// How far up a body on foot steps onto a standable top.
+const STEP: f32 = 0.5;
+/// How near its feet a top must be for a body to be standing on it.
+const ON_TOP: f32 = 0.02;
+/// A jump's upward speed, m/s.
+const JUMP: f32 = 7.0;
+/// Feet this far over the floating height still count as in the water (the
+/// movement step's slack for the last step down a bank).
+const SWIM_ENTER: f32 = 0.05;
+
+/// The tops of the standable solids whose outlines hold `(x, z)` (the edge
+/// included), read from the prisms one by one.
+fn tops_over(terrain: &Terrain, x: f32, z: f32) -> Vec<f32> {
+    let obstacles = terrain.obstacles();
+    (0..obstacles.len())
+        .filter_map(|i| obstacles.prism(i))
+        .filter(|p| p.flags & FLAG_STAND != 0 && holds(&p.corners, x, z))
+        .map(|p| p.top)
+        .collect()
+}
+
+/// The undersides of the walk solids whose outlines hold `(x, z)`.
+fn bases_over(terrain: &Terrain, x: f32, z: f32) -> Vec<f32> {
+    let obstacles = terrain.obstacles();
+    (0..obstacles.len())
+        .filter_map(|i| obstacles.prism(i))
+        .filter(|p| p.flags & FLAG_WALK != 0 && holds(&p.corners, x, z))
+        .map(|p| p.base)
+        .collect()
+}
+
+/// Whether a counter-clockwise convex outline holds a point, its edge included.
+fn holds(corners: &[P2], x: f32, z: f32) -> bool {
+    let n = corners.len();
+    (0..n).all(|k| {
+        let (a, b) = (corners[k], corners[(k + 1) % n]);
+        (x - a.x) * (b.z - a.z) - (z - a.z) * (b.x - a.x) <= 0.0
+    })
+}
+
+/// The floor under `(x, z)` for feet at `feet` stepping up `up`: the ground,
+/// or a higher standable top no more than `up` over the feet.
+fn floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
+    let ground = terrain.ground(x, z);
+    tops_over(terrain, x, z)
+        .into_iter()
+        .filter(|t| *t <= feet + up && *t > ground)
+        .fold(ground, f32::max)
+}
+
+/// Whether a body with its feet at `y` over `(x, z)` stands on a standable top.
+fn on_a_top(terrain: &Terrain, x: f32, z: f32, y: f32) -> bool {
+    let ground = terrain.ground(x, z);
+    tops_over(terrain, x, z)
+        .into_iter()
+        .any(|t| t > ground && (t - y).abs() <= ON_TOP)
+}
 
 /// The fastest a river's current may run, m/s.
 const CURRENT_MAX: f32 = 1.3;
@@ -718,9 +787,52 @@ fn draw_ground(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Terrain> {
     let obstacles = draw_obstacles(u, &terrain)?;
     let terrain = terrain.with_obstacles(Arc::new(obstacles));
     Ok(match draw_water(u, &terrain)? {
-        Some(waters) => terrain.with_waters(Arc::new(waters)),
+        Some(waters) => {
+            let terrain = terrain.with_waters(Arc::new(waters));
+            let dry = tops_out_of_the_water(&terrain);
+            terrain.with_obstacles(Arc::new(dry))
+        }
         None => terrain,
     })
+}
+
+/// The ground's obstacles less every standable piece any part of which has
+/// water over the ground under it reaching its underside: the content rule
+/// (no standable top stands in the water) the terrain author's report holds
+/// the zone to.
+fn tops_out_of_the_water(terrain: &Terrain) -> Obstacles {
+    let obstacles = terrain.obstacles();
+    let kept: Vec<Prism> = (0..obstacles.len())
+        .filter_map(|i| obstacles.prism(i))
+        .filter(|p| {
+            if p.flags & FLAG_STAND == 0 {
+                return true;
+            }
+            let (x0, x1) = p
+                .corners
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), c| {
+                    (a.min(c.x), b.max(c.x))
+                });
+            let (z0, z1) = p
+                .corners
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), c| {
+                    (a.min(c.z), b.max(c.z))
+                });
+            let steps = 16;
+            !(0..=steps).any(|i| {
+                (0..=steps).any(|k| {
+                    let x = x0 + (x1 - x0) * i as f32 / steps as f32;
+                    let z = z0 + (z1 - z0) * k as f32 / steps as f32;
+                    terrain
+                        .water_level(x, z)
+                        .is_some_and(|level| level >= p.base)
+                })
+            })
+        })
+        .collect();
+    Obstacles::from_prisms(&kept).unwrap_or_else(|_| Obstacles::empty())
 }
 
 /// Half the grounds lie partly under one still water: a level over all the
@@ -892,14 +1004,58 @@ fn draw_obstacles(
     for _ in 0..count {
         let (cx, cz) = draw_point(u, terrain)?;
         let size = f32::from(u.int_in_range(1..=12u8)?) * 0.25;
-        prisms.push(if u.arbitrary()? {
-            let depth = f32::from(u.int_in_range(1..=12u8)?) * 0.25;
-            Prism::rect(cx - size, cz - depth, cx + size, cz + depth, 0.0, 3.0)
-        } else {
-            Prism::round(cx, cz, size, u.int_in_range(3..=8usize)?, 0.0, 3.0)
-        });
+        let depth = f32::from(u.int_in_range(1..=12u8)?) * 0.25;
+        let (x0, z0, x1, z1) = (cx - size, cz - depth, cx + size, cz + depth);
+        match u.int_in_range(0..=5u8)? {
+            // A column standing from under the ground, as before.
+            0 | 1 => prisms.push(Prism::rect(x0, z0, x1, z1, 0.0, 3.0)),
+            2 => prisms.push(Prism::round(
+                cx,
+                cz,
+                size,
+                u.int_in_range(3..=8usize)?,
+                0.0,
+                3.0,
+            )),
+            // A standable block: its top over the highest ground under it by a
+            // step, a jump or more, its underside under the lowest.
+            3 | 4 => {
+                let (low, high) = ground_under(terrain, x0, z0, x1, z1);
+                let rise = *u.choose(&[0.2f32, 0.45, 0.6, 1.0, 1.2, 1.6])?;
+                let mut deck = Prism::rect(x0, z0, x1, z1, low - 1.0, high + rise);
+                deck.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+                prisms.push(deck);
+            }
+            // A bridge: a slab 0.3 m thick whose underside is a head over the
+            // highest ground under it, or nearly.
+            _ => {
+                let (_, high) = ground_under(terrain, x0, z0, x1, z1);
+                let under = *u.choose(&[2.05f32, 2.5, 4.0, 1.9])?;
+                let mut slab = Prism::rect(x0, z0, x1, z1, high + under, high + under + 0.3);
+                slab.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+                prisms.push(slab);
+            }
+        }
     }
     Ok(Obstacles::from_prisms(&prisms).unwrap_or_else(|_| Obstacles::empty()))
+}
+
+/// The lowest and highest ground under a rectangle, read on a 0.25 m grid
+/// with its corners.
+fn ground_under(terrain: &Terrain, x0: f32, z0: f32, x1: f32, z1: f32) -> (f32, f32) {
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    let steps_x = ((x1 - x0) / 0.25).ceil().max(1.0) as usize;
+    let steps_z = ((z1 - z0) / 0.25).ceil().max(1.0) as usize;
+    for i in 0..=steps_x {
+        for k in 0..=steps_z {
+            let x = x0 + (x1 - x0) * i as f32 / steps_x as f32;
+            let z = z0 + (z1 - z0) * k as f32 / steps_z as f32;
+            let g = terrain.ground(x, z);
+            low = low.min(g);
+            high = high.max(g);
+        }
+    }
+    (low, high)
 }
 
 /// A Move's direction: mostly one of sixteen ways round the compass at a run,
@@ -1137,7 +1293,6 @@ impl Walk {
         let flight_before = self.conn.flight;
         let dead = self.conn.hp <= 0.0 || self.conn.death_processed;
         let on_plate_before = terrain.on_plate(before.x, before.z);
-        let free_before = obstacles.is_free(P2::of(before), BODY_RADIUS);
         let heard = self.conn.linkdead_since.is_none()
             && self
                 .conn
@@ -1160,6 +1315,25 @@ impl Walk {
                 && !vertical_before.airborne
                 && before.y <= *float + WALK_EPS
         });
+        // A jump is taken from a body alive, on foot and standing on its
+        // footing (the ground or a top), out of swimming depth, that asked
+        // for one with a Move's rising `jumping` flag; and from no other.
+        let wanted_jump = self.conn.jump_wanted;
+        let floor_before = floor_at(terrain, before.x, before.z, before.y, ON_TOP);
+        let jumps = wanted_jump
+            && !dead
+            && flight_before.is_none()
+            && !vertical_before.airborne
+            && before.y - floor_before <= ON_TOP
+            && float_before.is_none_or(|float| before.y > float + SWIM_ENTER);
+        // What stands in the body's way this tick: in the air or the water
+        // what meets it from its feet up; on foot what is more than a step up.
+        let span_before = if vertical_before.airborne || jumps || swim_from.is_some() {
+            Span::in_air(before.y)
+        } else {
+            Span::on_foot(before.y)
+        };
+        let free_before = obstacles.is_free_at(P2::of(before), BODY_RADIUS, span_before);
 
         // The state the tick begins in is itself held to rules.
         let booked = self.fall;
@@ -1181,13 +1355,14 @@ impl Walk {
                 self.conn.latest_direction
             );
             if !vertical_before.airborne {
-                // Standing on the ground, or in the water between the bed
-                // and the floating height: nowhere else.
-                let standing = (before.y - ground_before).abs() <= WALK_EPS;
+                // Standing on the ground or a standable top, or in the water
+                // between the bed and the floating height: nowhere else.
+                let standing = (before.y - ground_before).abs() <= WALK_EPS
+                    || on_a_top(terrain, before.x, before.z, before.y);
                 assert!(
                     standing || (swim_from.is_some() && before.y >= ground_before - WALK_EPS),
                     "tick {n}: a body at {before:?} is neither standing on the ground \
-                     ({ground_before}) nor in the water (floating height {float_before:?})"
+                     ({ground_before}) or a top nor in the water (floating height {float_before:?})"
                 );
             }
         }
@@ -1243,9 +1418,10 @@ on {terrain:?}"
         self.report.ticks += 1;
         if dead {
             self.report.dead += 1;
+            let lies_on = floor_at(terrain, before.x, before.z, before.y, 0.0);
             assert!(
-                after.x == before.x && after.z == before.z && after.y == ground,
-                "the dead moved, {}",
+                after.x == before.x && after.z == before.z && after.y == lies_on,
+                "the dead moved, or lie on nothing ({lies_on}), {}",
                 what()
             );
             assert!(
@@ -1280,34 +1456,81 @@ on {terrain:?}"
                 "a flier falls or is hurt, {}",
                 what()
             );
-        } else if vertical_before.airborne {
+        } else if vertical_before.airborne || jumps {
             self.report.airborne += 1;
+            // The fall the tick plays: the one in progress, or a jump begun
+            // this tick from where the body stood, going up at `JUMP`.
+            let (book, vy) = if jumps {
+                self.report.jumped += 1;
+                (
+                    Some(FallBook {
+                        from_y: before.y,
+                        harmless: false,
+                    }),
+                    JUMP,
+                )
+            } else {
+                (booked, vertical_before.vy)
+            };
+            // The height the fall is measured from: the highest the body has
+            // been since it left the ground (the top of a jump, not where it
+            // left the ground).
+            let apex = book.map_or(before.y, |b| b.from_y.max(before.y));
             assert!(
-                after.y <= before.y + WALK_EPS,
-                "a falling body rose, {}",
+                after.y <= before.y + vy.max(0.0) * dt + WALK_EPS,
+                "a body in the air rose past its own speed ({vy}), {}",
                 what()
             );
+            if after.y > before.y {
+                // Its head never comes up into what hangs over it.
+                for base in bases_over(terrain, after.x, after.z) {
+                    if base >= before.y + BODY_HEIGHT - WALK_EPS {
+                        assert!(
+                            after.y + BODY_HEIGHT <= base + WALK_EPS,
+                            "a rising body put its head into an underside at {base}, {}",
+                            what()
+                        );
+                    }
+                }
+            }
             if free_before {
                 assert!(
-                    obstacles.is_free(P2::of(after), BODY_RADIUS),
-                    "a falling body ended inside a solid, {}",
+                    obstacles.is_free_at(P2::of(after), BODY_RADIUS, Span::in_air(before.y)),
+                    "a body in the air ended inside a solid, {}",
                     what()
                 );
             }
+            // The floor it could come down on there: the ground, or a top no
+            // higher than its feet were; never one it is already under.
+            let floor_y = floor_at(terrain, after.x, after.z, before.y, 0.0);
+            let lands_on_a_top = floor_y > ground;
+            assert!(
+                after.y >= floor_y - WALK_EPS,
+                "a body in the air fell through the floor under it ({floor_y}), {}",
+                what()
+            );
+            // Deep water catches a fall, but not over a top that stands above
+            // its floating height (a bridge over the water).
+            let catches =
+                deep_after && !(lands_on_a_top && float_after.is_some_and(|f| floor_y > f));
             if vertical.airborne {
                 assert!(hp == hp_before, "hurt in the air, {}", what());
                 assert!(
-                    vertical.from_y == vertical_before.from_y
-                        && vertical.harmless == vertical_before.harmless,
-                    "the fall changed in the air ({vertical_before:?} to {vertical:?}), {}",
+                    vertical.from_y == apex
+                        && vertical.harmless == book.is_some_and(|b| b.harmless),
+                    "the fall changed in the air ({vertical_before:?} to {vertical:?}, from {apex}), {}",
                     what()
                 );
                 assert!(
-                    !(deep_after && float_after.is_some_and(|f| after.y < f - WALK_EPS)),
+                    !(catches && float_after.is_some_and(|f| after.y < f - WALK_EPS)),
                     "a body fell on through deep water, {}",
                     what()
                 );
-            } else if deep_after {
+                self.fall = Some(FallBook {
+                    from_y: apex,
+                    harmless: vertical.harmless,
+                });
+            } else if catches {
                 // Deep water caught it: in the water where it met it (at the
                 // floating height, or where it already was if lower), and for
                 // nothing, whatever the fall.
@@ -1327,14 +1550,15 @@ on {terrain:?}"
                 self.report.caught += 1;
             } else {
                 assert!(
-                    (after.y - ground).abs() <= WALK_EPS && floor,
+                    (after.y - floor_y).abs() <= WALK_EPS && (lands_on_a_top || floor),
                     "landed on what is no floor, {}",
                     what()
                 );
-                let cost = match self.fall.take() {
-                    Some(book) if !book.harmless => landing_cost((book.from_y - after.y).max(0.0)),
+                let cost = match book {
+                    Some(book) if !book.harmless => landing_cost((apex - after.y).max(0.0)),
                     _ => 0.0,
                 };
+                self.fall = None;
                 assert!(
                     hp == (hp_before - cost).max(0.0),
                     "a landing that should cost {cost} took {hp_before} to {hp}, {}",
@@ -1384,7 +1608,7 @@ on {terrain:?}"
                     );
                 }
                 assert!(
-                    obstacles.is_free(P2::of(after), BODY_RADIUS),
+                    obstacles.is_free_at(P2::of(after), BODY_RADIUS, Span::in_air(before.y)),
                     "a swimmer swam into a solid, {}",
                     what()
                 );
@@ -1485,12 +1709,21 @@ on {terrain:?}"
                     assert!(moved == 0.0, "a body moved on no input, {}", what());
                 }
                 assert!(
-                    obstacles.is_free(P2::of(after), BODY_RADIUS),
+                    obstacles.is_free_at(P2::of(after), BODY_RADIUS, Span::on_foot(before.y)),
                     "a body walked into a solid, {}",
                     what()
                 );
             }
             assert!(hp == hp_before, "hurt by a step, {}", what());
+            assert!(
+                !wanted_jump
+                    || dead
+                    || flight_before.is_some()
+                    || before.y - floor_before > ON_TOP
+                    || float_before.is_some_and(|float| before.y <= float + SWIM_ENTER),
+                "a jump was asked for and not taken, {}",
+                what()
+            );
             if vertical.airborne {
                 assert!(
                     vertical.from_y == before.y && !vertical.harmless,
@@ -1506,7 +1739,8 @@ on {terrain:?}"
                     from_y: before.y,
                     harmless: false,
                 });
-            } else if let Some(float_there) = float_after {
+            } else if let Some(float_there) = float_after.filter(|f| after.y <= f + WALK_EPS) {
+                // (A body on a deck over the water stands on the deck.)
                 // Walked down a bank into swimming depth: afloat at the
                 // floating height, and not lifted to it, but for what a
                 // river's surface rose over the step (wading up a river into
@@ -1543,12 +1777,35 @@ on {terrain:?}"
                 }
                 self.report.waded_in += 1;
             } else {
+                // It stands on its footing there: the ground, or a top no
+                // more than a step over its feet.
+                let footing = floor_at(terrain, after.x, after.z, before.y, STEP);
+                let onto_a_top = footing > ground;
+                let off_a_top = on_a_top(terrain, before.x, before.z, before.y);
                 assert!(
-                    (after.y - ground).abs() <= WALK_EPS,
-                    "a body on the ground is not standing on it ({ground}), {}",
+                    (after.y - footing).abs() <= WALK_EPS,
+                    "a body on foot is not standing on its footing ({footing}), {}",
                     what()
                 );
-                if after.y > before.y {
+                if after.y > before.y && (onto_a_top || off_a_top) {
+                    // Onto a top, or off one onto higher ground: a step up,
+                    // and never onto a face (judged for a body that began
+                    // free: one put out of a solid is placed, not stepped).
+                    assert!(
+                        !free_before || after.y - before.y <= STEP + WALK_EPS,
+                        "a body stepped up {} m, {}",
+                        after.y - before.y,
+                        what()
+                    );
+                    if free_before && !onto_a_top {
+                        let (gx, gz) = terrain.gradient(after.x, after.z);
+                        assert!(
+                            (gx * gx + gz * gz).sqrt() <= climb_limit + 1e-5,
+                            "a step off a top climbed onto a face, {}",
+                            what()
+                        );
+                    }
+                } else if after.y > before.y {
                     if free_before {
                         assert!(
                             after.y - before.y <= moved * climb_limit + WALK_EPS,
@@ -1563,7 +1820,7 @@ on {terrain:?}"
                         );
                     }
                 } else {
-                    assert!(floor, "a body stands on a face, {}", what());
+                    assert!(onto_a_top || floor, "a body stands on a face, {}", what());
                     assert!(
                         before.y - after.y
                             <= moved * fall::floor_tan() + fall::FLOOR_SNAP_LENGTH + WALK_EPS,
@@ -1581,6 +1838,15 @@ on {terrain:?}"
             if refused {
                 self.report.refused += 1;
             }
+        }
+        if !self.conn.vertical.airborne && on_a_top(terrain, after.x, after.z, after.y) {
+            self.report.on_top += 1;
+        }
+        if bases_over(terrain, after.x, after.z)
+            .iter()
+            .any(|b| *b > after.y + 0.5)
+        {
+            self.report.under_a_top += 1;
         }
         if !dead && run > 0.0 && terrain.on_plate(after.x, after.z) {
             let d = 0.01;
@@ -1937,12 +2203,15 @@ mod tests {
             total.climbed_out += report.climbed_out;
             total.caught += report.caught;
             total.drowned += report.drowned;
+            total.jumped += report.jumped;
+            total.on_top += report.on_top;
+            total.under_a_top += report.under_a_top;
         }
         // The soak means nothing if the bodies stood still on flat ground:
         // it has to have walked, been refused, been held at an edge, been
         // turned by a solid, fallen, landed hard, flown and died, many times;
         // and swum, dived, waded in, climbed out, been caught by deep water
-        // and drowned.
+        // and drowned; and jumped, stood on decks and gone under them.
         let enough = total.ticks > 500_000
             && total.steps > 120_000
             && total.refused > 10_000
@@ -1958,7 +2227,10 @@ mod tests {
             && total.waded_in - total.over_an_open_edge > 80
             && total.climbed_out > 120
             && total.caught > 1_000
-            && total.drowned > 400;
+            && total.drowned > 400
+            && total.jumped > 2_000
+            && total.on_top > 5_000
+            && total.under_a_top > 2_000;
         assert!(
             enough,
             "the walks did not go where the rules bite: {total:?}"

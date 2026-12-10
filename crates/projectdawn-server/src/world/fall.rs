@@ -11,8 +11,11 @@
 //! height fallen alone (the user's call of 2026-12-01: no height is a
 //! guaranteed kill, and a character with more hit points than the fall costs
 //! walks away; until then it was a share of max HP, which killed everyone at
-//! 42 m); a drop near 2 m is safe, and nothing a client sends enters it. The jump stays cosmetic: it never adds to a fall. Mobs and pets
-//! never fall (they are pinned to the ground as they move).
+//! 42 m); a drop near 2 m is safe, and nothing a client sends enters it. The
+//! jump is the server's too (docs/design/standing_on_scenery.md): a body on
+//! the ground given `JUMP_SPEED` upward rises and falls by the same rule, and
+//! its fall is measured from the highest point it reached. Mobs and pets
+//! never fall or jump (they are pinned to their footing as they move).
 //!
 //! The pure rules live here with their unit tests; `tick/movement.rs` applies
 //! them each tick and `tick/casting.rs` settles a fall before a port.
@@ -20,6 +23,9 @@
 /// Gravity, m/s². Lockstep with `player.gd`'s `GRAVITY` (which carries the
 /// sign; `tools/check_constant_lockstep.gd` compares the magnitude).
 pub const GRAVITY: f32 = 20.0;
+/// A jump's upward speed, m/s: about 1.2 m and 0.7 s on flat ground with
+/// `GRAVITY`. Lockstep with `player.gd`'s `JUMP_VELOCITY`.
+pub const JUMP_SPEED: f32 = 7.0;
 /// The steepest floor the client's body walks, degrees (`player.gd`'s
 /// `floor_max_angle`). Steeper ground is a wall: the body never stands on it
 /// and slides down it.
@@ -86,11 +92,13 @@ pub fn max_drop(horizontal_step: f32) -> f32 {
 }
 
 /// One tick of falling: the speed and height after `dt` from a body moving
-/// down at `vy` at height `y`. The one integrator (`vertical_step` and
-/// `next_height` both read it, so the two can never disagree).
+/// at `vy` (up is positive) at height `y`. The one integrator (`vertical_step`
+/// and `next_height` both read it, so the two can never disagree). Gravity is
+/// constant, so the parabola is exact at any tick rate: a jump at `JUMP_SPEED`
+/// peaks at `JUMP_SPEED² / 2g` (1.225 m), where stepping the speed first and
+/// then the height peaked at 1.05 m at 20 Hz.
 fn fallen(vy: f32, y: f32, dt: f32) -> (f32, f32) {
-    let vy = vy - GRAVITY * dt;
-    (vy, y + vy * dt)
+    (vy - GRAVITY * dt, y + vy * dt - 0.5 * GRAVITY * dt * dt)
 }
 
 /// The body's height at the end of a tick of falling from `y`, before the
@@ -133,6 +141,9 @@ pub fn vertical_step(
             harmless: false,
         };
     }
+    // A fall is measured from the highest point the body reached: where it
+    // left the ground, or the top of its jump.
+    v.from_y = v.from_y.max(y);
     let (vy, next) = fallen(v.vy, y, dt);
     v.vy = vy;
     if next <= ground_y {
@@ -167,6 +178,17 @@ fn touch_down(v: &mut Vertical, ground_y: f32) -> Landing {
         impact_speed: (2.0 * GRAVITY * drop).sqrt(),
         drop,
         harmless,
+    }
+}
+
+/// A body on the ground at `y` jumping: in the air, going up at
+/// `JUMP_SPEED`, its fall to be measured from the top of the jump.
+pub fn jump(y: f32) -> Vertical {
+    Vertical {
+        airborne: true,
+        vy: JUMP_SPEED,
+        from_y: y,
+        harmless: false,
     }
 }
 
@@ -373,7 +395,7 @@ mod tests {
         // The height a tick of falling reaches, from rest and at speed: the
         // same integrator `vertical_step` moves the body with.
         let still = Vertical::default();
-        assert!((next_height(&still, 10.0, DT) - (10.0 - GRAVITY * DT * DT)).abs() < 1e-6);
+        assert!((next_height(&still, 10.0, DT) - (10.0 - 0.5 * GRAVITY * DT * DT)).abs() < 1e-6);
         let mut fast = Vertical {
             airborne: true,
             vy: -20.0,
@@ -381,7 +403,7 @@ mod tests {
             harmless: false,
         };
         let predicted = next_height(&fast, 10.0, DT);
-        assert!((predicted - (10.0 - 21.0 * DT)).abs() < 1e-5);
+        assert!((predicted - (10.0 - 20.0 * DT - 0.5 * GRAVITY * DT * DT)).abs() < 1e-5);
         let (stepped, _) = vertical_step(&mut fast, 10.0, 0.0, true, 0.0, DT);
         assert_eq!(stepped, predicted);
     }

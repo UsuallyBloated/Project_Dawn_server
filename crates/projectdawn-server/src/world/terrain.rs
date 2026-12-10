@@ -14,7 +14,7 @@
 //! other can forget the trees and the walls.
 
 use super::connection::Vec3f;
-use super::obstacles::Obstacles;
+use super::obstacles::{Obstacles, P2, STEP_UP};
 use super::water::Waters;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -39,6 +39,9 @@ pub const SLOPE_SLACK: f32 = 0.001;
 /// everything until creatures carry a height; the same at both ends, so sight
 /// is symmetric.
 pub const LOS_HEIGHT: f32 = 1.2;
+/// How near its feet a standable top must be for a body to be standing on
+/// it (`Terrain::deck_at`), metres: rounding.
+pub const DECK_EPS: f32 = 0.02;
 /// A sight line this far under the ground still sees, so a cast along flat
 /// ground never fails on rounding.
 pub const LOS_TOLERANCE: f32 = 0.01;
@@ -430,6 +433,39 @@ impl Terrain {
         }
     }
 
+    /// The floor under `(x, z)` for a body whose feet are at `y`: the higher
+    /// of the ground and the top of a standable solid there no more than `up`
+    /// over the feet (`Obstacles::stand_top`; docs/design/standing_on_scenery.md).
+    /// A body on foot asks with `STEP_UP` (it steps onto a stair), a body in
+    /// the air with nothing (it lands on a top it comes down onto, never one
+    /// above it). The ground for a point or a height that is not a number.
+    /// The shape of TrinityCore's `Map::GetHeight`: the floor is asked with
+    /// the body's own height in the question.
+    pub fn support(&self, x: f32, z: f32, y: f32, up: f32) -> f32 {
+        let ground = self.ground(x, z);
+        match self.obstacles.stand_top(P2::new(x, z), y + up) {
+            Some(top) if top > ground => top,
+            _ => ground,
+        }
+    }
+
+    /// `pos` on its floor (`support`).
+    pub fn support_vec(&self, pos: Vec3f, up: f32) -> Vec3f {
+        Vec3f {
+            x: pos.x,
+            y: self.support(pos.x, pos.z, pos.y, up),
+            z: pos.z,
+        }
+    }
+
+    /// The top of the standable solid a body with its feet at `y` over
+    /// `(x, z)` stands on, if it stands on one (within `DECK_EPS` of the
+    /// feet, and above the ground there): `None` on the ground.
+    pub fn deck_at(&self, x: f32, z: f32, y: f32) -> Option<f32> {
+        let top = self.obstacles.stand_top(P2::new(x, z), y + DECK_EPS)?;
+        (top >= y - DECK_EPS && top > self.ground(x, z)).then_some(top)
+    }
+
     /// Whether a player may step from `from` to `to` in one tick: the rise
     /// between the two grounds is at most the run times `tan(SLOPE_LIMIT_DEG)`,
     /// with `SLOPE_SLACK` of that for rounding, and a step that rises does not
@@ -553,6 +589,74 @@ impl Terrain {
             };
         }
         Step::taken(self.ground_vec(to))
+    }
+
+    /// One tick of a body's step on foot with the standable solids in it
+    /// (docs/design/standing_on_scenery.md). On the ground, onto ground, the
+    /// step is `player_step`'s. On a standable top, or onto one no more than
+    /// `STEP_UP` over the feet, it is a flat step (a top is level) onto the
+    /// footing there; one that would climb from a top onto ground more than
+    /// `STEP_UP` over the feet, or onto a face, is refused as a face is. The
+    /// plate's edge holds it either way. The result stands on its footing.
+    pub fn foot_step(&self, from: Vec3f, dx: f32, dz: f32) -> Step {
+        if !(dx.is_finite() && dz.is_finite()) {
+            return Step::taken(self.footing(from, from));
+        }
+        let (x, z) = self.hold_to_plate(from, from.x + dx, from.z + dz);
+        let on_top = self.deck_at(from.x, from.z, from.y).is_some();
+        let onto_top = self.top_within_step(from, x, z).is_some();
+        if !(on_top || onto_top) {
+            return self.player_step(from, dx, dz);
+        }
+        let to = Vec3f { x, y: from.y, z };
+        if !self.foot_step_ok(from, to) {
+            return Step {
+                pos: self.footing(from, from),
+                refused: true,
+            };
+        }
+        Step::taken(self.footing(from, to))
+    }
+
+    /// Whether a body on foot at `from` may stand at `to`'s XZ after a step:
+    /// onto a standable top within `STEP_UP` of its feet, yes; off a top,
+    /// onto ground no more than `STEP_UP` over its feet that is no face (or
+    /// any ground lower than its feet); on the ground, the slope rule.
+    pub fn foot_step_ok(&self, from: Vec3f, to: Vec3f) -> bool {
+        if self.top_within_step(from, to.x, to.z).is_some() {
+            return true;
+        }
+        if self.deck_at(from.x, from.z, from.y).is_some() {
+            let ground = self.ground(to.x, to.z);
+            if !(ground.is_finite() && from.y.is_finite()) {
+                return false;
+            }
+            if ground <= from.y {
+                return true;
+            }
+            let (gx, gz) = self.gradient(to.x, to.z);
+            let limit = slope_limit_tan() * (1.0 + SLOPE_SLACK);
+            return ground - from.y <= STEP_UP && (gx * gx + gz * gz).sqrt() <= limit;
+        }
+        self.slope_ok(from, to)
+    }
+
+    /// `at`'s XZ on the footing a body on foot with its feet at `from.y`
+    /// finds there (`support`, stepping up `STEP_UP`).
+    pub fn footing(&self, from: Vec3f, at: Vec3f) -> Vec3f {
+        Vec3f {
+            x: at.x,
+            y: self.support(at.x, at.z, from.y, STEP_UP),
+            z: at.z,
+        }
+    }
+
+    /// The top of a standable solid over `(x, z)` that a body on foot at
+    /// `from` steps onto (no more than `STEP_UP` over its feet, above the
+    /// ground there).
+    fn top_within_step(&self, from: Vec3f, x: f32, z: f32) -> Option<f32> {
+        let top = self.obstacles.stand_top(P2::new(x, z), from.y + STEP_UP)?;
+        (top > self.ground(x, z)).then_some(top)
     }
 
     /// Whether `a` and `b`, each raised by `LOS_HEIGHT`, see each other: over

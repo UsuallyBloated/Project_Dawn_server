@@ -498,17 +498,18 @@ async fn a_swimmer_is_carried_down_a_river_and_can_swim_up_it() {
         (up.y - (LEVEL - FLOAT_DRAFT)).abs() < 0.05,
         "afloat at the floating height: {up:?}"
     );
-    let since = Instant::now();
     // No stroke for forty ticks: carried down the river at the current's speed, not
-    // across it. The server's ticks run on the clock, so the speed is measured over the
-    // time between the two readings (the harness's own ticks can run slow under load).
-    steer(&mut c, &mut seq, v(0.0, 0.0, 0.0), 40).await;
+    // across it. Measured per server tick, between consecutive Positions: the world
+    // loop delays a late tick rather than bunching them, so a wall-clock speed reads
+    // low on a loaded machine.
+    let step = median_step(&mut c, char_id, &mut seq, v(0.0, 0.0, 0.0), 40).await;
     let drifted = own_position_now(&mut c, char_id).await;
-    let secs = since.elapsed().as_secs_f32();
-    let speed = (up.z - drifted.z) / secs;
+    let per_tick = RIVER_SPEED * TICK_DT.as_secs_f32();
     assert!(
-        speed > RIVER_SPEED * 0.8 && speed < RIVER_SPEED * 1.15 && (drifted.x - up.x).abs() < 0.05,
-        "carried down the river at {speed} m/s over {secs} s, not about {RIVER_SPEED}:          {up:?} to {drifted:?}"
+        (step - per_tick).abs() < per_tick * 0.1
+            && drifted.z < up.z - 1.0
+            && (drifted.x - up.x).abs() < 0.05,
+        "carried {step} m a tick, not {per_tick}: {up:?} to {drifted:?}"
     );
     // Stroking up it: headway.
     steer(&mut c, &mut seq, v(0.0, 0.0, 1.0), 40).await;

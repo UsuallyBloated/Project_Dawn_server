@@ -606,7 +606,16 @@ impl Terrain {
         let on_top = self.deck_at(from.x, from.z, from.y).is_some();
         let onto_top = self.top_within_step(from, x, z).is_some();
         if !(on_top || onto_top) {
-            return self.player_step(from, dx, dz);
+            // Uphill the ground step is bent along the slope, so it can end
+            // on a top the straight step missed: it stands on it there, as
+            // the client's body does (the walk soak's find, 2026-12-10: a
+            // slide along a hillside onto a block's edge kept the body 0.2 m
+            // under the block's top).
+            let step = self.player_step(from, dx, dz);
+            return Step {
+                pos: self.footing(from, step.pos),
+                ..step
+            };
         }
         let to = Vec3f { x, y: from.y, z };
         if !self.foot_step_ok(from, to) {
@@ -1458,5 +1467,40 @@ mod tests {
             Terrain::from_heights(1, 2.0, [0.0; 3], 0.0, vec![0.0, f32::NAN, 0.0, 0.0]).is_err()
         );
         assert!(Terrain::from_heights(1, 2.0, [0.0; 3], f32::NAN, vec![0.0; 4]).is_err());
+    }
+
+    /// The walk soak's find of 2026-12-10, on its own ground: a step up a
+    /// hillside aimed just past a block's edge is bent along the slope onto
+    /// the block, and the body stands on the block's top there (it was left
+    /// 0.2 m under it, on the ground the block stands in).
+    #[test]
+    fn a_step_bent_onto_a_top_stands_on_it() {
+        use crate::world::obstacles::{Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        let heights = vec![
+            17.0, 18.6, 17.0, 17.0, 21.8, 17.0, 21.0, 21.0, 21.0, 18.6, 17.0, 21.8, 17.0, 21.0,
+            21.0, 21.0, 18.6, 17.0, 17.0, 21.8, 17.0, 21.8, 17.0, 21.0, 21.0,
+        ];
+        let mut block = Prism::rect(18.25, -23.0, 23.75, -17.0, -1.0, 21.8);
+        block.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+        let t = Terrain::from_heights(4, 4.0, [12.0, 0.0, -20.0], 0.0, heights)
+            .unwrap()
+            .with_obstacles(std::sync::Arc::new(
+                Obstacles::from_prisms(&[block]).unwrap(),
+            ));
+        let from = Vec3f {
+            x: 20.0,
+            y: 21.610907,
+            z: -16.94546,
+        };
+        let (dx, dz) = (0.115484945, -0.04783543);
+        // Aimed off the block, at ground the body could walk on.
+        assert!(from.z + dz > -17.0);
+        let step = t.foot_step(from, dx, dz);
+        assert!(!step.refused);
+        assert!(
+            step.pos.z < -17.0,
+            "the slope did not bend the step onto the block"
+        );
+        assert_eq!(step.pos.y, 21.8, "not on the block's top: {:?}", step.pos);
     }
 }

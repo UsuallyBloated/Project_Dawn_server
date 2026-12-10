@@ -117,6 +117,10 @@ pub const ESCAPE_NEED: f32 = 3.0;
 /// A body pushed out to exactly its radius counts as free: this much overlap
 /// is allowed when asking whether a point is free.
 pub const FREE_SLACK: f32 = 0.001;
+/// How many tops, each within a step of the last, `place` follows up to find
+/// where a body put down comes to rest (the zone's tallest stack, the lookout
+/// tors, has three tiers).
+pub const PLACE_STEPS: usize = 16;
 /// A piece of a step that ends further than this from where it aimed was
 /// deflected.
 pub const DEFLECT_EPS: f32 = 0.0001;
@@ -918,7 +922,24 @@ impl Obstacles {
     /// terrain's business, as it was.
     pub fn place(&self, terrain: &super::terrain::Terrain, pos: Vec3f) -> Vec3f {
         let at = P2::of(pos);
-        let footing = |p: P2| terrain.support(p.x, p.z, pos.y, STEP_UP);
+        // The floor a body put here comes to rest on: from the height asked,
+        // it steps onto a top within a step of its feet, and from that one
+        // onto the next (the movement step lifts a standing body so, a top a
+        // tick), so the spot is judged where that ends and not on the ground
+        // under a step (the walk soak's find, 2026-12-10: a body put on the
+        // ground in a low step's footprint was lifted onto the step the next
+        // tick, its head into a deck over it).
+        let footing = |p: P2| {
+            let mut y = terrain.support(p.x, p.z, pos.y, STEP_UP);
+            for _ in 0..PLACE_STEPS {
+                let up = terrain.support(p.x, p.z, y, STEP_UP);
+                if !(up > y) {
+                    break;
+                }
+                y = up;
+            }
+            y
+        };
         let span = |p: P2| Span::on_foot(footing(p));
         let floor = |p: P2| {
             terrain.deck_at(p.x, p.z, footing(p)).is_some()
@@ -2081,6 +2102,33 @@ mod tests {
             z: -3.0,
         };
         assert_eq!(o.place(&ground, free).into_tuple(), free.into_tuple());
+    }
+
+    /// The walk soak's find of 2026-12-10: a body put down where it would
+    /// come to rest on a low step, under a deck too low over the step for its
+    /// head, is put somewhere else, even when asked with a height under the
+    /// ground (the step is then above that height, but the body is lifted
+    /// onto it the next tick all the same).
+    #[test]
+    fn a_body_is_not_put_where_it_would_be_lifted_into_a_deck() {
+        let o = Obstacles::from_prisms(&[
+            deck(0.0, -1.0, 2.0, 1.0, 9.0, 10.3),
+            deck(-1.0, -2.0, 3.0, 2.0, 12.2, 12.5),
+        ])
+        .unwrap();
+        let ground = super::super::terrain::Terrain::flat(20, 20.0, 10.0)
+            .with_obstacles(std::sync::Arc::new(o));
+        let put = ground.obstacles().place(
+            &ground,
+            Vec3f {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        );
+        let on_the_step = (0.0..=2.0).contains(&put.x) && (-1.0..=1.0).contains(&put.z);
+        assert!(!on_the_step, "put on the step under the deck: {put:?}");
+        assert_eq!(put.y, 10.0, "on the ground beside it: {put:?}");
     }
 
     #[test]

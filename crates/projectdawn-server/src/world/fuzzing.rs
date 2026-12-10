@@ -1481,8 +1481,11 @@ on {terrain:?}"
                 "a body in the air rose past its own speed ({vy}), {}",
                 what()
             );
-            if after.y > before.y {
-                // Its head never comes up into what hangs over it.
+            if after.y > before.y && free_before {
+                // Its head never comes up into what hangs over it (a body
+                // already in a solid is the solids' to put out; the fuzzer's
+                // find of 2026-12-10: a GM's flight ended on a plate a deck
+                // covered whole, with nowhere free to put it).
                 for base in bases_over(terrain, after.x, after.z) {
                     if base >= before.y + BODY_HEIGHT - WALK_EPS {
                         assert!(
@@ -1794,6 +1797,30 @@ on {terrain:?}"
                     "a body on foot is not standing on its footing ({footing}), {}",
                     what()
                 );
+                // A body below a top within a step of its feet is lifted onto
+                // it, a placement and not a step (a GM's flight ended in a
+                // step's footprint, under a deck over the step).
+                let on_its_footing =
+                    (before.y - floor_at(terrain, before.x, before.z, before.y, STEP)).abs()
+                        <= WALK_EPS;
+                if after.y > before.y && free_before && on_its_footing {
+                    // A step up a slope or onto a top never puts the head
+                    // into an underside that cleared it before the step
+                    // (the fuzzer's find of 2026-12-10: walking up a ramp
+                    // under a deck, the head went 0.1 mm into it, and from
+                    // there a jump no longer saw it as a ceiling). Exact, as
+                    // the server's own check is: no tolerance hides the
+                    // first fraction of a millimetre.
+                    for base in bases_over(terrain, after.x, after.z) {
+                        if base >= before.y + BODY_HEIGHT {
+                            assert!(
+                                after.y + BODY_HEIGHT <= base,
+                                "a step up put the head into an underside at {base}, {}",
+                                what()
+                            );
+                        }
+                    }
+                }
                 if after.y > before.y && (onto_a_top || off_a_top) {
                     // Onto a top, or off one onto higher ground: a step up,
                     // and never onto a face (judged for a body that began

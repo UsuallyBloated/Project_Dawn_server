@@ -558,3 +558,66 @@ fn nobody_steps_off_the_plate() {
     assert!(walkers > 3000, "only {walkers} walkers round the edge");
     assert!(bad.is_empty(), "steps off the plate: {bad:#?}");
 }
+
+/// Nobody is put out of the zone (`Obstacles::place`, `Terrain::walks_to`). A
+/// body put inside a solid near the zone's edge (the crags at the mountains'
+/// foot) is put on free floor beside it; the nearest such floor can be the top
+/// of the foot's cliff, outside the zone, and on 2026-12-10 it was, for 41 of
+/// 237,947 bodies put inside solids on walkable ground. Every walk solid within
+/// 20 m of ground the walk from the town does not reach: a body put at its
+/// middle and at points just inside its corners, on ground the walk reaches,
+/// must be put on ground the walk reaches.
+#[test]
+fn nobody_is_put_out_of_the_zone() {
+    use crate::world::obstacles::{FLAG_WALK, P2};
+    let t = compiled()
+        .clone()
+        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+    let walk = walk_from_town(&t);
+    let obs = t.obstacles();
+    let near_the_edge = |q: P2| {
+        (0..8).any(|k| {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4;
+            !walk.reached[walk.triangle_at(q.x + 20.0 * a.cos(), q.z + 20.0 * a.sin())]
+        })
+    };
+    let (mut tried, mut out) = (0usize, Vec::new());
+    for i in 0..obs.len() {
+        let Some(p) = obs.prism(i) else { continue };
+        if p.flags & FLAG_WALK == 0 {
+            continue;
+        }
+        let n = p.corners.len() as f32;
+        let mid = P2::new(
+            p.corners.iter().map(|c| c.x).sum::<f32>() / n,
+            p.corners.iter().map(|c| c.z).sum::<f32>() / n,
+        );
+        if !near_the_edge(mid) {
+            continue;
+        }
+        let inner = p
+            .corners
+            .iter()
+            .map(|c| P2::new(mid.x + (c.x - mid.x) * 0.8, mid.z + (c.z - mid.z) * 0.8));
+        for q in std::iter::once(mid).chain(inner) {
+            if !walk.reached[walk.triangle_at(q.x, q.z)] {
+                continue;
+            }
+            tried += 1;
+            let asked = t.ground_vec(Vec3f {
+                x: q.x,
+                y: 0.0,
+                z: q.z,
+            });
+            let put = obs.place(&t, asked);
+            if !walk.reached[walk.triangle_at(put.x, put.z)] {
+                out.push(format!(
+                    "put at ({:.1}, {:.1}, {:.1}), set at ({:.1}, {:.1}, {:.1})",
+                    asked.x, asked.y, asked.z, put.x, put.y, put.z
+                ));
+            }
+        }
+    }
+    assert!(tried > 1000, "only {tried} placements near the zone's edge");
+    assert!(out.is_empty(), "bodies put out of the zone: {out:#?}");
+}

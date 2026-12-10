@@ -913,7 +913,9 @@ impl Obstacles {
     /// there, else the nearest point that is clear of every solid, that a
     /// body can walk away from, and that is ground a body stands on (a floor,
     /// not a face: moved out of a rock at a cliff's foot, a body must not be
-    /// stood on the cliff). On its footing there: the ground, or the top of a
+    /// stood on the cliff), and that its feet could take it to from `pos` on
+    /// the bare ground (`Terrain::walks_to`: nor on the ground above the cliff,
+    /// which at the zone's edge is outside the zone). On its footing there: the ground, or the top of a
     /// standable solid no more than `STEP_UP` over `pos.y` (`Terrain::support`:
     /// a body saved on a bridge comes back on the bridge, one saved under it
     /// under it). Every placement goes through this (a login, a respawn, a
@@ -945,7 +947,12 @@ impl Obstacles {
             terrain.deck_at(p.x, p.z, footing(p)).is_some()
                 || super::fall::is_floor(terrain.gradient(p.x, p.z))
         };
-        let good = |p: P2| self.stands_at(p, BODY_RADIUS, span(p)) && floor(p);
+        // And ground a body's feet could take it to from where it was asked,
+        // on the bare ground (`Terrain::walks_to`): the nearest free floor to a
+        // crag at the mountains' foot can be the top of the cliff behind it,
+        // outside the zone (the measurement of 2026-12-10).
+        let good =
+            |p: P2| self.stands_at(p, BODY_RADIUS, span(p)) && floor(p) && terrain.walks_to(at, p);
         let out = if !at.is_finite() || self.stands_at(at, BODY_RADIUS, span(at)) {
             at
         } else {
@@ -2129,6 +2136,48 @@ mod tests {
         let on_the_step = (0.0..=2.0).contains(&put.x) && (-1.0..=1.0).contains(&put.z);
         assert!(!on_the_step, "put on the step under the deck: {put:?}");
         assert_eq!(put.y, 10.0, "on the ground beside it: {put:?}");
+    }
+
+    /// A body put inside a solid at a cliff's foot is put on the ground it came
+    /// from, never on the ground above the cliff, even when that is nearer (the
+    /// zone's edge, measured 2026-12-10: the top of the cliff at the mountains'
+    /// foot is outside the zone). Flat ground at 0 to z = 0, a face of 30 m to
+    /// z = 10, a plateau at 30 beyond; a rock across the foot from z = -15 to
+    /// 10.5, so from z = -0.5 the plateau's free edge (11.4 m) is nearer than the
+    /// low ground's (14.9 m).
+    #[test]
+    fn a_body_put_out_of_a_rock_at_a_cliff_foot_is_not_put_on_the_cliff_top() {
+        let gs = 6;
+        let mut heights = vec![0.0; (gs + 1) * (gs + 1)];
+        for iz in 4..=gs {
+            for ix in 0..=gs {
+                heights[iz * (gs + 1) + ix] = 30.0;
+            }
+        }
+        let rock =
+            Obstacles::from_prisms(&[Prism::rect(-30.0, -15.0, 30.0, 10.5, -1.0, 40.0)]).unwrap();
+        let ground = super::super::terrain::Terrain::from_heights(gs, 10.0, [0.0; 3], 0.0, heights)
+            .unwrap()
+            .with_obstacles(std::sync::Arc::new(rock));
+        let put = ground.obstacles().place(
+            &ground,
+            Vec3f {
+                x: 0.0,
+                y: 0.0,
+                z: -0.5,
+            },
+        );
+        assert!(put.y < 1.0, "put on the cliff top: {put:?}");
+        assert!(
+            put.z < -15.0,
+            "put beside the rock on the low ground: {put:?}"
+        );
+        assert!(ground.walks_to(p(0.0, -0.5), p(put.x, put.z)));
+        assert!(
+            !ground.walks_to(p(0.0, -0.5), p(0.0, 11.0)),
+            "the face is no walk"
+        );
+        assert!(ground.walks_to(p(0.0, 11.0), p(0.0, -0.5)), "down it is");
     }
 
     #[test]

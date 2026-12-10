@@ -42,6 +42,9 @@ pub const LOS_HEIGHT: f32 = 1.2;
 /// How near its feet a standable top must be for a body to be standing on
 /// it (`Terrain::deck_at`), metres: rounding.
 pub const DECK_EPS: f32 = 0.02;
+/// The longest piece `walks_to` takes along its line: a twentieth of the zone's
+/// 10 m cell, so no face is stepped over between two pieces.
+pub const WALK_PIECE: f32 = 0.5;
 /// A sight line this far under the ground still sees, so a cast along flat
 /// ground never fails on rounding.
 pub const LOS_TOLERANCE: f32 = 0.01;
@@ -493,6 +496,32 @@ impl Terrain {
         }
         let (gx, gz) = self.gradient(to.x, to.z);
         (gx * gx + gz * gz).sqrt() <= limit
+    }
+
+    /// Whether a body on the bare ground at `from` could walk to `to`: the
+    /// straight line between them, in pieces no longer than `WALK_PIECE`, each a
+    /// step `slope_ok` takes (downhill always, never up onto a face). Solids are
+    /// not asked: what asks is `Obstacles::place`, putting a body out of one, and
+    /// what it must not do is put the body somewhere its feet could not have
+    /// taken it, such as the top of the cliff at the mountains' foot (the
+    /// measurement of 2026-12-10: 41 of 237,947 bodies put inside a solid on
+    /// walkable ground were set on the mountains, 30 m or more up). Not finite:
+    /// never.
+    pub fn walks_to(&self, from: P2, to: P2) -> bool {
+        if !(from.x.is_finite() && from.z.is_finite() && to.x.is_finite() && to.z.is_finite()) {
+            return false;
+        }
+        let len = from.dist_to(to);
+        let pieces = ((len / WALK_PIECE).ceil() as usize).max(1);
+        let at = |k: usize| {
+            let s = k as f32 / pieces as f32;
+            Vec3f {
+                x: from.x + (to.x - from.x) * s,
+                y: 0.0,
+                z: from.z + (to.z - from.z) * s,
+            }
+        };
+        (0..pieces).all(|k| self.slope_ok(at(k), at(k + 1)))
     }
 
     /// The slope of the ground under a point, as (dh/dx, dh/dz): the plane of

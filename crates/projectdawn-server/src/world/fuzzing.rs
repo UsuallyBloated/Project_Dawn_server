@@ -14,8 +14,8 @@
 use super::connection::{PerConnection, Vec3f};
 use super::inventory::{self, ItemVault, PlayerInventory, VaultKind};
 use super::obstacles::{
-    Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_SIGHT, FLAG_STAND, FLAG_WALK, P2,
-    PIECE_STRETCH,
+    Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_SIGHT, FLAG_STAND, FLAG_WALK,
+    FREE_SLACK, P2, PIECE_STRETCH, SUBSTEP,
 };
 use super::terrain::{Terrain, SLOPE_LIMIT_DEG, SLOPE_SLACK};
 use super::tick::{apply_fling, apply_fly, breathe, run_body_step, run_item_bank_ops, BankOp};
@@ -1601,8 +1601,15 @@ on {terrain:?}"
                     what()
                 );
                 if run == 0.0 {
+                    // Carried by the current alone: no further than the
+                    // current, give or take what the solids' rule allows a
+                    // slide along one (each piece of a step may end
+                    // `FREE_SLACK` twice over past its stretched length; the
+                    // fuzzer's find of 2026-12-10, a 0.16 mm drift grazing a
+                    // rock and put clear of it 0.26 mm further).
+                    let pieces = (drift / SUBSTEP).floor() + 1.0;
                     assert!(
-                        moved <= drift * PIECE_STRETCH + 1e-4,
+                        moved <= drift * PIECE_STRETCH + pieces * 2.0 * FREE_SLACK + 1e-4,
                         "a swimmer drifted {moved} m on no input with a current of {drift}, {}",
                         what()
                     );

@@ -283,6 +283,21 @@ fn move_body(
                     conn.vertical.vy = conn.vertical.vy.min(0.0);
                 }
             }
+            // Held so under the floating height of deep water (a jump
+            // toward a rising river's surface, stopped by an underside over
+            // it), the body is in the water: afloat where it is, as a fall
+            // into it would be (the walk soak's find, 2026-12-10).
+            if let Some(level) = terrain.water_level(x, z) {
+                if level - terrain.ground(x, z) >= water::CUSHION_DEPTH
+                    && y <= level - water::FLOAT_DRAFT
+                    && !(on_a_top && floor_y > level - water::FLOAT_DRAFT)
+                {
+                    conn.vertical = fall::Vertical::default();
+                    conn.swimming = true;
+                    conn.pos = Vec3f { x, y, z };
+                    return;
+                }
+            }
         }
         conn.pos = Vec3f { x, y, z };
         if let Some(landing) = landing {
@@ -1398,6 +1413,63 @@ mod tests {
     /// the body stops where its head would meet the underside (it used to
     /// take one more step, its head a little into the deck, and a jump from
     /// there no longer saw the deck as a ceiling and rose into it).
+    /// The walk soak's find of 2026-12-10: a body jumping upstream, toward a
+    /// river's rising surface, under a solid whose underside stops its head
+    /// below the water's floating height, is afloat there. (Its rise had
+    /// been judged against the water before the underside stopped it, so it
+    /// was held for a tick in the air, its feet under the floating height of
+    /// deep water.)
+    #[test]
+    fn a_jump_stopped_under_a_floating_height_is_afloat() {
+        let point = |x: f32, level: f32| water::RiverPoint {
+            at: [x, -3.0],
+            level,
+            speed: 0.4,
+        };
+        let waters = water::Waters::new(vec![water::Water {
+            name: "the test pool".into(),
+            center: [2.2, -3.0],
+            level: -2.4,
+            radius: 5.0,
+        }])
+        .unwrap()
+        .with_rivers(vec![water::River {
+            name: "the test river".into(),
+            width: 30.0,
+            points: vec![point(-0.2, -0.4), point(1.0, -1.4), point(2.2, -2.4)],
+        }])
+        .unwrap();
+        let roof = Obstacles::from_prisms(&[Prism::rect(-6.0, -6.0, 6.0, 6.0, 0.0, 3.0)]).unwrap();
+        let terrain = Terrain::flat(4, 4.0, -3.0)
+            .with_obstacles(Arc::new(roof))
+            .with_waters(Arc::new(waters));
+        let at = Vec3f {
+            x: 0.368,
+            y: -2.0000005,
+            z: -3.0,
+        };
+        // Above the floating height where it is, and rising.
+        let float_at = |x: f32| terrain.water_level(x, -3.0).unwrap() - water::FLOAT_DRAFT;
+        assert!(at.y > float_at(at.x));
+        let (mut server, mut conn) = faller(at, 3.0, -2.175);
+        let now = Instant::now() + TICK_DT;
+        conn.latest_direction = WEST;
+        conn.last_move_received = Some(now);
+        tick(&mut server, &mut conn, &terrain, now);
+        // Upstream, held at the roof, its feet under the floating height.
+        assert!(
+            conn.pos.x < at.x && conn.pos.y < float_at(conn.pos.x),
+            "{:?}",
+            conn.pos
+        );
+        assert!(
+            conn.swimming && !conn.vertical.airborne,
+            "not afloat: {:?} {:?}",
+            conn.pos,
+            conn.vertical
+        );
+    }
+
     #[test]
     fn a_body_walking_up_under_a_deck_stops_with_its_head_under_it() {
         // A ramp rising 0.1 m a metre along x from 0 at x = -10, under a

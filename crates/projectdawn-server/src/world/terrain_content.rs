@@ -476,6 +476,374 @@ fn unreached_floor_from(walk: &Walk, start: usize) -> (usize, bool) {
     (size, outer)
 }
 
+/// Every way out of the zone a climb over the scenery offers, as lines to read
+/// (none, on the compiled ground and scenery). Since 2026-12-11 every solid
+/// that stands in a body's way is stood on (the client repo's
+/// `zone_obstacle_bake.gd`): a body climbs from a crate to a wall to a roof,
+/// from one rock to the next, and a chain of tops is a road the jumpers of
+/// `nobody_jumps_out_of_the_zone`, who leave from the ground, never walk.
+///
+/// This reads every chain a jump could make, generously: onto a top from
+/// floor the walk reaches (no more than a jump's lift below the top), from a
+/// top onto another, and from a top down onto any floor; a jump rises by its
+/// whole lift and carries as far as a hasted run over its airtime (further
+/// when it drops), edge to edge with a body's width either side. Floor a climb
+/// reaches that the walk did not is a ledge at most, as for the jumpers, and a
+/// climb carries on from it; none may lead to the plate's outer rows or spread
+/// wide.
+fn ways_up(t: &Terrain) -> (Vec<String>, usize) {
+    use super::obstacles::{Prism, BODY_RADIUS, FLAG_STAND, P2};
+    use std::collections::{HashMap, VecDeque};
+    // The most triangles of unreached floor a climb may get a body onto.
+    const LEDGE_MOST: usize = 8;
+    // Selos' Melody at its full 1.65 on the 5 m/s run.
+    const SPEED: f32 = 5.0 * 1.65;
+    // The tops are found through a grid of this size, in metres.
+    const GRID: f32 = 8.0;
+    let lift = fall::JUMP_SPEED * fall::JUMP_SPEED / (2.0 * fall::GRAVITY);
+    // How far a jump carries a body, edge to edge, from feet at `from` to feet
+    // at `to` (no higher than `from + lift`).
+    let carry = |from: f32, to: f32| -> f32 {
+        let drop = (from - to).max(-lift);
+        let v = fall::JUMP_SPEED;
+        let time = (v + (v * v + 2.0 * fall::GRAVITY * drop).max(0.0).sqrt()) / fall::GRAVITY;
+        SPEED * time + 2.0 * BODY_RADIUS
+    };
+    let o = t.obstacles();
+    let tops: Vec<Prism> = (0..o.len())
+        .map(|i| o.prism(i).expect("every index under len is a prism"))
+        .collect();
+    let boxes: Vec<(P2, P2)> = tops
+        .iter()
+        .map(|p| {
+            p.corners.iter().fold(
+                (P2::new(f32::MAX, f32::MAX), P2::new(f32::MIN, f32::MIN)),
+                |(lo, hi), c| {
+                    (
+                        P2::new(lo.x.min(c.x), lo.z.min(c.z)),
+                        P2::new(hi.x.max(c.x), hi.z.max(c.z)),
+                    )
+                },
+            )
+        })
+        .collect();
+    let cell_of = |v: f32| (v / GRID).floor() as i32;
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, p) in tops.iter().enumerate() {
+        if p.flags & FLAG_STAND == 0 {
+            continue;
+        }
+        let (lo, hi) = boxes[i];
+        for cz in cell_of(lo.z)..=cell_of(hi.z) {
+            for cx in cell_of(lo.x)..=cell_of(hi.x) {
+                grid.entry((cx, cz)).or_default().push(i);
+            }
+        }
+    }
+    let tops_near = |lo: P2, hi: P2| -> Vec<usize> {
+        let mut out = Vec::new();
+        for cz in cell_of(lo.z)..=cell_of(hi.z) {
+            for cx in cell_of(lo.x)..=cell_of(hi.x) {
+                if let Some(held) = grid.get(&(cx, cz)) {
+                    out.extend_from_slice(held);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
+
+    let walk = walk_from_town(t);
+    let gs = walk.gs;
+    // A triangle's corners in the world, at the walk's own heights (a vertex
+    // under swimming depth at the floating height: a swimmer climbs out too).
+    let vertex = |ix: usize, iz: usize| -> (P2, f32) {
+        let (x, z) = (
+            -walk.half + ix as f32 * walk.cell,
+            -walk.half + iz as f32 * walk.cell,
+        );
+        let ground = t.mesh_height(x, z).expect("a grid vertex is on the mesh");
+        (
+            P2::new(x, z),
+            t.float_height(x, z).unwrap_or(ground).max(ground),
+        )
+    };
+    let triangle = |tri: usize| -> [(P2, f32); 3] {
+        let (cell, which) = (tri / 2, tri % 2);
+        let (cx, cz) = (cell % gs, cell / gs);
+        corners(which).map(|(dx, dz)| vertex(cx + dx as usize, cz + dz as usize))
+    };
+    // Floor a body stands on: the walk's, then any ledge a climb reaches.
+    let mut floor: Vec<bool> = (0..walk.reached.len())
+        .map(|k| walk.reached[k] && !walk.face[k])
+        .collect();
+    // The highest floor in each terrain cell, for finding the floor a top is
+    // jumped onto from.
+    let mut cell_high: Vec<f32> = vec![f32::NEG_INFINITY; gs * gs];
+    for k in 0..floor.len() {
+        if floor[k] {
+            let h = triangle(k)
+                .iter()
+                .fold(f32::NEG_INFINITY, |m, v| m.max(v.1));
+            cell_high[k / 2] = cell_high[k / 2].max(h);
+        }
+    }
+    let cell_rect = |c: usize| -> (P2, P2) {
+        let (cx, cz) = ((c % gs) as f32, (c / gs) as f32);
+        (
+            P2::new(-walk.half + cx * walk.cell, -walk.half + cz * walk.cell),
+            P2::new(
+                -walk.half + (cx + 1.0) * walk.cell,
+                -walk.half + (cz + 1.0) * walk.cell,
+            ),
+        )
+    };
+    let cell_index = |v: f32| (((v + walk.half) / walk.cell).floor().max(0.0) as usize).min(gs - 1);
+
+    let mut reached = vec![false; tops.len()];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut out = Vec::new();
+    // Whether a top is jumped onto from floor in the cells round it: up from
+    // floor at most a lift below, or down from floor up to 60 m above (the
+    // tallest drop off walked ground, the Wraith Gate's cliff, is 58 m).
+    let from_floor = |i: usize, cell_high: &[f32]| -> bool {
+        let top = tops[i].top;
+        let reach = carry(top + 60.0, top);
+        let (lo, hi) = boxes[i];
+        for cz in cell_index(lo.z - reach)..=cell_index(hi.z + reach) {
+            for cx in cell_index(lo.x - reach)..=cell_index(hi.x + reach) {
+                let c = cz * gs + cx;
+                let high = cell_high[c];
+                if high < top - lift {
+                    continue;
+                }
+                let (a, b) = cell_rect(c);
+                let rect = [a, P2::new(b.x, a.z), b, P2::new(a.x, b.z)];
+                if outline_gap(&rect, &tops[i].corners) <= carry(high, top) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    for i in 0..tops.len() {
+        if tops[i].flags & FLAG_STAND != 0 && from_floor(i, &cell_high) {
+            reached[i] = true;
+            queue.push_back(i);
+        }
+    }
+    while let Some(a) = queue.pop_front() {
+        let top = tops[a].top;
+        let (lo, hi) = boxes[a];
+        // The furthest a jump from this top carries: down to the floor of
+        // the plate under it, which bounds every drop here.
+        let reach = carry(top, t.floor_y().min(top - 50.0));
+        // Onto other tops.
+        for b in tops_near(
+            P2::new(lo.x - reach, lo.z - reach),
+            P2::new(hi.x + reach, hi.z + reach),
+        ) {
+            if reached[b] || tops[b].top > top + lift {
+                continue;
+            }
+            if outline_gap(&tops[a].corners, &tops[b].corners) <= carry(top, tops[b].top) {
+                reached[b] = true;
+                queue.push_back(b);
+            }
+        }
+        // Down (or up) onto floor.
+        for cz in cell_index(lo.z - reach)..=cell_index(hi.z + reach) {
+            for cx in cell_index(lo.x - reach)..=cell_index(hi.x + reach) {
+                for which in 0..2 {
+                    let k = (cz * gs + cx) * 2 + which;
+                    if floor[k] || walk.face[k] {
+                        continue;
+                    }
+                    let corners3 = triangle(k);
+                    let lowest = corners3.iter().fold(f32::INFINITY, |m, v| m.min(v.1));
+                    if lowest > top + lift {
+                        continue;
+                    }
+                    let pts: Vec<P2> = corners3.iter().map(|v| v.0).collect();
+                    if outline_gap(&pts, &tops[a].corners) > carry(top, lowest) {
+                        continue;
+                    }
+                    let (size, outer) = unreached_floor_from(&walk, k);
+                    if outer || size > LEDGE_MOST {
+                        if out.len() < 8 {
+                            out.push(format!(
+                                "a climber on the top at {:.2} m round ({:.1}, {:.1}) reaches \
+                                 unreached ground of {size} triangles (to the outer rows: {outer})",
+                                top, lo.x, lo.z
+                            ));
+                        }
+                        continue;
+                    }
+                    // A ledge: its floor is stood on now, and a climb goes on
+                    // from it.
+                    let mut ledge = vec![k];
+                    let mut seen = vec![k];
+                    while let Some(n) = ledge.pop() {
+                        floor[n] = true;
+                        let h = triangle(n)
+                            .iter()
+                            .fold(f32::NEG_INFINITY, |m, v| m.max(v.1));
+                        cell_high[n / 2] = cell_high[n / 2].max(h);
+                        for m in walk.neighbours(n) {
+                            if !floor[m] && !walk.face[m] && !walk.reached[m] && !seen.contains(&m)
+                            {
+                                seen.push(m);
+                                ledge.push(m);
+                            }
+                        }
+                    }
+                    for &n in &seen {
+                        let (x, z) = walk.centre(n);
+                        let r = walk.cell + carry(lift + 50.0, 0.0);
+                        for b in tops_near(P2::new(x - r, z - r), P2::new(x + r, z + r)) {
+                            if !reached[b] && from_floor(b, &cell_high) {
+                                reached[b] = true;
+                                queue.push_back(b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (out, reached.iter().filter(|&&r| r).count())
+}
+
+/// The least distance between two convex outlines, 0 where they overlap.
+fn outline_gap(a: &[super::obstacles::P2], b: &[super::obstacles::P2]) -> f32 {
+    use super::obstacles::P2;
+    fn inside(poly: &[P2], q: P2) -> bool {
+        // Either winding: inside when q is on the same side of every edge.
+        let (mut pos, mut neg) = (false, false);
+        for k in 0..poly.len() {
+            let (p, c) = (poly[k], poly[(k + 1) % poly.len()]);
+            let cross = (c.x - p.x) * (q.z - p.z) - (c.z - p.z) * (q.x - p.x);
+            pos |= cross > 0.0;
+            neg |= cross < 0.0;
+        }
+        !(pos && neg)
+    }
+    fn seg_dist(p: P2, a: P2, b: P2) -> f32 {
+        let (ex, ez) = (b.x - a.x, b.z - a.z);
+        let len2 = ex * ex + ez * ez;
+        let s = if len2 > 0.0 {
+            (((p.x - a.x) * ex + (p.z - a.z) * ez) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (dx, dz) = (a.x + ex * s - p.x, a.z + ez * s - p.z);
+        (dx * dx + dz * dz).sqrt()
+    }
+    fn cross_sign(o: P2, a: P2, b: P2) -> f32 {
+        (a.x - o.x) * (b.z - o.z) - (a.z - o.z) * (b.x - o.x)
+    }
+    if a.iter().any(|&c| inside(b, c)) || b.iter().any(|&c| inside(a, c)) {
+        return 0.0;
+    }
+    let mut best = f32::INFINITY;
+    for i in 0..a.len() {
+        let (a0, a1) = (a[i], a[(i + 1) % a.len()]);
+        for j in 0..b.len() {
+            let (b0, b1) = (b[j], b[(j + 1) % b.len()]);
+            if cross_sign(a0, a1, b0) * cross_sign(a0, a1, b1) < 0.0
+                && cross_sign(b0, b1, a0) * cross_sign(b0, b1, a1) < 0.0
+            {
+                return 0.0;
+            }
+            best = best
+                .min(seg_dist(a0, b0, b1))
+                .min(seg_dist(a1, b0, b1))
+                .min(seg_dist(b0, a0, a1))
+                .min(seg_dist(b1, a0, a1));
+        }
+    }
+    best
+}
+
+/// Nobody climbs out of the zone over its scenery (`ways_up`).
+#[test]
+fn nobody_climbs_out_of_the_zone() {
+    let t = compiled()
+        .clone()
+        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+    let (found, reached) = ways_up(&t);
+    assert!(
+        found.is_empty(),
+        "ways out of the zone by a climb: {found:#?}"
+    );
+    // The proof reads real chains: most of the zone's tops stand within a
+    // jump of walked ground (a crate, a boulder, a wall's foot).
+    let stand = (0..t.obstacles().len())
+        .filter(|&i| {
+            t.obstacles()
+                .prism(i)
+                .is_some_and(|p| p.flags & crate::world::obstacles::FLAG_STAND != 0)
+        })
+        .count();
+    eprintln!("{reached} of {stand} standable tops reached by a climb");
+    assert!(
+        reached * 4 > stand,
+        "only {reached} of {stand} tops reached"
+    );
+}
+
+/// The climb above reads a real way out: a basin walled by a cliff with open
+/// ground behind it to the plate's edge, and a stair of crates up the cliff.
+/// Stopped short of the top, the same stair leads nowhere.
+#[test]
+fn a_stair_up_a_cliff_is_a_way_out() {
+    use super::obstacles::{Obstacles, Prism, FLAG_STAND};
+    const GS: usize = 40;
+    const CELL: f32 = 10.0;
+    let half = GS as f32 * CELL * 0.5;
+    // The basin: flat at 0 within 100 m of the middle; past it a 30 m step
+    // (a face, rising 30 m in a cell) onto flat ground running to the edge.
+    let mut heights = Vec::with_capacity((GS + 1) * (GS + 1));
+    for iz in 0..=GS {
+        for ix in 0..=GS {
+            let (x, z) = (-half + ix as f32 * CELL, -half + iz as f32 * CELL);
+            heights.push(if x.abs().max(z.abs()) > 105.0 {
+                30.0
+            } else {
+                0.0
+            });
+        }
+    }
+    let ground = Terrain::from_heights(GS, CELL, [0.0, 0.0, 0.0], 0.0, heights).expect("a grid");
+    let stair = |steps: usize| -> Terrain {
+        let prisms: Vec<Prism> = (0..steps)
+            .map(|k| {
+                let x = 66.0 + 1.3 * k as f32;
+                let mut p = Prism::rect(x, -0.5, x + 1.0, 0.5, 0.0, 1.0 + k as f32);
+                p.flags |= FLAG_STAND;
+                p
+            })
+            .collect();
+        let obstacles = Obstacles::from_prisms(&prisms).expect("the stair");
+        ground
+            .clone()
+            .with_obstacles(std::sync::Arc::new(obstacles))
+    };
+    assert!(
+        ways_up(&ground).0.is_empty(),
+        "the bare basin has a way out"
+    );
+    let (short, reached) = ways_up(&stair(15));
+    assert!(short.is_empty(), "a stair to 15 m leads out");
+    assert_eq!(reached, 15, "every step of the stair is climbed");
+    let (found, _) = ways_up(&stair(30));
+    assert!(
+        found.iter().any(|line| line.contains("outer rows: true")),
+        "a stair up the cliff went unseen: {found:#?}"
+    );
+}
+
 /// The test above reads a real hole: the same ground with a level corridor cut
 /// through the mountains behind the east door, out to the plate's edge.
 #[test]

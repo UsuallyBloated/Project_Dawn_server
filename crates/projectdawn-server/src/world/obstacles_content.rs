@@ -8,7 +8,7 @@
 //! all the way round fails here before anyone meets it.
 
 use super::connection::Vec3f;
-use super::obstacles::{compiled, Obstacles, Prism, BODY_RADIUS, P2};
+use super::obstacles::{compiled, Obstacles, Prism, Span, BODY_RADIUS, P2};
 use super::{npcs, safe_areas, terrain, zones};
 use std::collections::HashMap;
 
@@ -251,21 +251,29 @@ fn xz(v: Vec3f) -> P2 {
     P2::new(v.x, v.z)
 }
 
+/// Free for a body standing there on the ground: a roof or an awning over a
+/// shopkeeper's head is no wall to them (every solid in a body's way is a
+/// floor since 2026-12-11, and a floor is met only where it meets the body).
+fn free_standing(o: &Obstacles, at: Vec3f) -> bool {
+    let feet = terrain::compiled().ground(at.x, at.z);
+    o.is_free_at(xz(at), BODY_RADIUS, Span::on_foot(feet))
+}
+
 #[test]
 fn the_towns_people_and_every_arrival_point_stand_on_free_ground() {
     let o = compiled();
     let mut bad = Vec::new();
     for n in npcs::all() {
-        if !o.is_free(xz(n.position()), BODY_RADIUS) {
+        if !free_standing(o, n.position()) {
             bad.push(format!("{} at {:?}", n.name, n.pos));
         }
     }
     for area in safe_areas::areas() {
-        if !o.is_free(xz(area.arrival()), BODY_RADIUS) {
+        if !free_standing(o, area.arrival()) {
             bad.push(format!("the arrival point of {}", area.name));
         }
     }
-    if !o.is_free(xz(super::STARTER_SPAWN), BODY_RADIUS) {
+    if !free_standing(o, super::STARTER_SPAWN) {
         bad.push("the starter spawn".into());
     }
     assert!(bad.is_empty(), "standing inside the scenery: {bad:?}");

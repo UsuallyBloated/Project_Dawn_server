@@ -34,11 +34,15 @@ use std::env;
 /// tors, and has no swimming, breath or poses (PD_W0033): it would walk into
 /// water this server swims it through and stand on ground that is not there.
 ///
+/// 0.5.1: every solid in a body's way is stood on (2026-12-11). A 0.5.0 client
+/// takes a barrel, a crate or a wall for a column a jump cannot land on, where
+/// this server stands the body on its top: the two would part at every one.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.5.0";
+pub const MIN_CLIENT_VERSION: &str = "0.5.1";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -301,5 +305,15 @@ mod tests {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.5.0")), "{compiled}");
         assert!(!v("0.4.0").at_least(&compiled), "0.4.0 would still log in");
+    }
+
+    /// The last build that stands a body on only the pieces built for it says
+    /// 0.5.0; the compiled minimum has to be above it, or that build logs in
+    /// and stops at every barrel this server lets a body climb.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_with_few_tops() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.5.1")), "{compiled}");
+        assert!(!v("0.5.0").at_least(&compiled), "0.5.0 would still log in");
     }
 }

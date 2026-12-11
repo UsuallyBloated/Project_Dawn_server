@@ -29,11 +29,16 @@ use std::env;
 /// 0.4.0: the town rebuilt at 100 m (2026-12-01). A 0.3.0 client draws the
 /// old 180 m town, walls and houses and all, over this server's.
 ///
+/// 0.5.0: the broken ground, the water, the scenery that is stood on (2026-12-10).
+/// A 0.4.0 client draws a zone with no cliffs, crags, lakes, river, bridge or
+/// tors, and has no swimming, breath or poses (PD_W0033): it would walk into
+/// water this server swims it through and stand on ground that is not there.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.4.0";
+pub const MIN_CLIENT_VERSION: &str = "0.5.0";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -286,5 +291,15 @@ mod tests {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.4.0")), "{compiled}");
         assert!(!v("0.3.0").at_least(&compiled), "0.3.0 would still log in");
+    }
+
+    /// The last build without the broken ground, the water and the standable
+    /// scenery says 0.4.0; the compiled minimum has to be above it, or that
+    /// build logs in and shows a zone this server does not hold.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_the_water() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.5.0")), "{compiled}");
+        assert!(!v("0.4.0").at_least(&compiled), "0.4.0 would still log in");
     }
 }

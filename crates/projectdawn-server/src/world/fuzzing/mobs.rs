@@ -401,8 +401,17 @@ pub fn mob_chase(data: &[u8]) -> ChaseReport {
         },
     );
     // A land mob's home is dry (camps and wanderers are set on dry ground),
-    // and on the plate.
-    if in_swimming_depth(&terrain, home) || !terrain.on_plate(home.x, home.z) {
+    // on the plate, and clear of every solid: `place` gives up and hands
+    // back the nearest clear point only where it finds no floor in reach,
+    // which the soak's packed perches can make and the zone's ground never
+    // does (every camp spawn and wanderer spot is held clear by the zone's
+    // own tests). A home inside a solid would put a warped mob in one.
+    if in_swimming_depth(&terrain, home)
+        || !terrain.on_plate(home.x, home.z)
+        || !terrain
+            .obstacles()
+            .is_free_at(P2::of(home), BODY_RADIUS, Span::on_foot(home.y))
+    {
         return ChaseReport::default();
     }
     let Ok(speed) = input.choose(&[1.5f32, 2.5, 3.0, 4.5, 6.0]).copied() else {

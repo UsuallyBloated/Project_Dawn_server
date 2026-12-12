@@ -63,6 +63,7 @@ pub mod terrain;
 mod terrain_content;
 mod tick;
 mod trade;
+pub mod water;
 mod zones;
 
 use crate::Config;
@@ -319,6 +320,10 @@ pub const FLY_CEILING: f32 = 1000.0;
 /// so this never clips a real jump, and it caps what a forged stream of
 /// `jumping` flags can make peers' screens draw.
 pub const JUMP_RELAY_MIN_INTERVAL: Duration = Duration::from_millis(500);
+/// The least time between two `PlayerPose` messages about one player (the
+/// pose relay, `tick/pose_relay.rs`). The relay compares states, so a burst
+/// of Sit and Stand inside it ends with the true pose told when it is up.
+pub const POSE_RELAY_MIN_INTERVAL: Duration = Duration::from_millis(500);
 /// How long we keep integrating the last received direction after the
 /// most recent Move message. Beyond this window, the connection is
 /// treated as idle and integration stops — protects against a crashed

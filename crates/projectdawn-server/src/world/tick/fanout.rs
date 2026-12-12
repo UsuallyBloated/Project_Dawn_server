@@ -403,9 +403,10 @@ pub(super) fn fan_out_events(
     //     to the in-world players who can see the jumper (the AOI view,
     //     the same audience as the jumper's Position fan in step 6; a
     //     jump is seen, not heard: the user's "jump check" on someone
-    //     far off, 2026-10-29), never to the jumper, whose own client
-    //     already played the hop. Position is untouched: the relay is
-    //     the peers' animation cue and nothing else.
+    //     far off, 2026-10-29), never to the jumper. The relay is the
+    //     peers' animation cue and nothing else: since the server took
+    //     over the jump (docs/design/standing_on_scenery.md) the arc
+    //     itself reaches them in the jumper's Positions.
     for jumper_id in jump_fanouts.drain(..) {
         if to_disconnect.contains(&jumper_id) {
             continue;

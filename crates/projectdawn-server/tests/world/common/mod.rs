@@ -592,6 +592,7 @@ impl WorldClient {
             direction,
             jumping: false,
             yaw: 0.0,
+            crouching: false,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -604,6 +605,7 @@ impl WorldClient {
             direction,
             jumping,
             yaw: 0.0,
+            crouching: false,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -615,6 +617,20 @@ impl WorldClient {
             direction,
             jumping: false,
             yaw,
+            crouching: false,
+        };
+        send_msg(&mut self.client, CHANNEL_POSITION, &msg);
+    }
+
+    /// A Move carrying the crouch flag (PD_W0033): read into the pose other
+    /// players are told and nothing else.
+    pub fn send_move_crouch(&mut self, sequence: u32, direction: Vec3, crouching: bool) {
+        let msg = ClientWorldMsg::Move {
+            sequence,
+            direction,
+            jumping: false,
+            yaw: 0.0,
+            crouching,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -1937,8 +1953,8 @@ pub async fn try_connect(
 }
 
 /// Send a Move along `dir` every tick for `ticks` ticks and return the median
-/// distance the server moved this player between consecutive Positions of its
-/// own. The server integrates a fixed TICK_DT and fans a moving player's
+/// horizontal distance the server moved this player between consecutive
+/// Positions of its own. The server integrates a fixed TICK_DT and fans a moving player's
 /// Position each tick, so one step is speed x 0.05 whatever the wall clock
 /// does; the median shrugs off a skipped or doubled tick.
 pub async fn median_step(
@@ -1948,7 +1964,7 @@ pub async fn median_step(
     dir: Vec3,
     ticks: u32,
 ) -> f32 {
-    let mut xs: Vec<f32> = Vec::new();
+    let mut xz: Vec<(f32, f32)> = Vec::new();
     for _ in 0..ticks {
         c.send_move(*seq, dir);
         *seq += 1;
@@ -1958,15 +1974,15 @@ pub async fn median_step(
                 bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
             {
                 if id == char_id as u64 {
-                    xs.push(pos.x);
+                    xz.push((pos.x, pos.z));
                 }
             }
         }
         tokio::time::sleep(TICK_DT).await;
     }
-    let mut steps: Vec<f32> = xs
+    let mut steps: Vec<f32> = xz
         .windows(2)
-        .map(|w| (w[1] - w[0]).abs())
+        .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
         .filter(|d| *d > 0.001)
         .collect();
     assert!(

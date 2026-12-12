@@ -44,6 +44,7 @@ use state::*;
 // The steps, in the order `run` calls them.
 mod banking;
 mod binds_and_res;
+mod breath;
 mod buff_tick;
 mod camp;
 mod casting;
@@ -57,6 +58,7 @@ mod looting;
 mod melee;
 mod movement;
 mod pet_commands;
+mod pose_relay;
 mod position_fan;
 mod quest_steps;
 mod regen_tick;
@@ -106,6 +108,9 @@ pub(in crate::world) use banking::{run_item_bank_ops, BankOp};
 pub(in crate::world) use intake::{apply_fling, apply_fly};
 #[cfg(any(test, feature = "fuzzing"))]
 pub(in crate::world) use movement::run_body_step;
+// One body's breath for one tick, for the same soak.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) use breath::breathe;
 
 /// Wall-clock unix seconds (the logout stamp for NO RENT items; the ledger's
 /// rows are stamped by the same clock).
@@ -193,6 +198,11 @@ pub async fn run(
         .clone()
         .unwrap_or_else(|| Arc::clone(super::obstacles::compiled()));
     tracing::info!(obstacles = %obstacles.describe(), "what stands on the ground");
+    tracing::info!(
+        waters = %terrain.waters().describe(),
+        rivers = %terrain.waters().describe_rivers(),
+        "water"
+    );
     let terrain = Arc::new((*terrain).clone().with_obstacles(obstacles));
     // Wandering wildlife (world/roam.rs): the roam map is the ground an
     // animal may stand on, flooded once from the town (the starter spawn)
@@ -302,6 +312,7 @@ pub async fn run(
         corpses,
         terrain,
         roam_map,
+        air_ledger: breath::AirLedger::new(),
     };
 
     loop {
@@ -442,6 +453,8 @@ pub async fn run(
 
         movement::run_movement(&mut world, &mut q, now, dt, &in_world_recipients_now);
 
+        breath::run_breath(&mut world, now, dt);
+
         buff_tick::run_buff_tick(&mut world, &mut q, now, dt, &in_world_recipients_now);
 
         camp::camp_sweep(&mut world, &mut q, now);
@@ -451,6 +464,8 @@ pub async fn run(
         grouping::refan_rosters_on_level_change(&mut world);
 
         regen_tick::run_regen(&mut world, &mut q, now, dt);
+
+        pose_relay::fan_out_poses(&mut world, now, &in_world_recipients_now);
 
         position_fan::fan_out_positions(&mut world, &mut q, now, &in_world_recipients_now);
 

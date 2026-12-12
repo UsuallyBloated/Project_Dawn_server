@@ -7,11 +7,15 @@
 //! that it has walked off an edge and falls at `GRAVITY` until a floor catches
 //! it. Ground too steep to stand on is a wall: a falling body rests against
 //! it for a tick and slides down it (the movement step moves it clear), the
-//! fall still open from where it began. The landing's damage is a share of
-//! max HP by the height fallen (the user's call of 2026-10-24: a drop near
-//! 2 m is safe, and the rule hurts every level alike); nothing a client sends
-//! enters it. The jump stays cosmetic: it never adds to a fall. Mobs and pets
-//! never fall (they are pinned to the ground as they move).
+//! fall still open from where it began. The landing's damage is set by the
+//! height fallen alone (the user's call of 2026-12-01: no height is a
+//! guaranteed kill, and a character with more hit points than the fall costs
+//! walks away; until then it was a share of max HP, which killed everyone at
+//! 42 m); a drop near 2 m is safe, and nothing a client sends enters it. The
+//! jump is the server's too (docs/design/standing_on_scenery.md): a body on
+//! the ground given `JUMP_SPEED` upward rises and falls by the same rule, and
+//! its fall is measured from the highest point it reached. Mobs and pets
+//! never fall or jump (they are pinned to their footing as they move).
 //!
 //! The pure rules live here with their unit tests; `tick/movement.rs` applies
 //! them each tick and `tick/casting.rs` settles a fall before a port.
@@ -19,6 +23,9 @@
 /// Gravity, m/s². Lockstep with `player.gd`'s `GRAVITY` (which carries the
 /// sign; `tools/check_constant_lockstep.gd` compares the magnitude).
 pub const GRAVITY: f32 = 20.0;
+/// A jump's upward speed, m/s: about 1.2 m and 0.7 s on flat ground with
+/// `GRAVITY`. Lockstep with `player.gd`'s `JUMP_VELOCITY`.
+pub const JUMP_SPEED: f32 = 7.0;
 /// The steepest floor the client's body walks, degrees (`player.gd`'s
 /// `floor_max_angle`). Steeper ground is a wall: the body never stands on it
 /// and slides down it.
@@ -28,9 +35,12 @@ pub const FLOOR_MAX_ANGLE_DEG: f32 = 55.0;
 pub const FLOOR_SNAP_LENGTH: f32 = 0.5;
 /// A drop this high or less hurts nobody (the design's safe drop).
 pub const SAFE_DROP: f32 = 2.0;
-/// A drop this high takes all of max HP; between the two the share is linear
-/// (2.5% of max HP a metre). A tuning knob with `SAFE_DROP`.
-pub const LETHAL_DROP: f32 = 42.0;
+/// The landing's damage is this times the square of the metres fallen past
+/// the safe drop: 10 points at 10 m, 49 at 20 m, 118 at 30 m, 505 at 60 m. It
+/// grows faster than the height, so a great drop stays dangerous to a
+/// character with thousands of hit points while a small one soon stops
+/// mattering. A tuning knob with `SAFE_DROP`.
+pub const FALL_DAMAGE_PER_M2: f32 = 0.15;
 
 /// The vertical state a player carries between ticks: standing on the ground
 /// (the default) or in the air, with a vertical speed (negative is down) and
@@ -82,11 +92,13 @@ pub fn max_drop(horizontal_step: f32) -> f32 {
 }
 
 /// One tick of falling: the speed and height after `dt` from a body moving
-/// down at `vy` at height `y`. The one integrator (`vertical_step` and
-/// `next_height` both read it, so the two can never disagree).
+/// at `vy` (up is positive) at height `y`. The one integrator (`vertical_step`
+/// and `next_height` both read it, so the two can never disagree). Gravity is
+/// constant, so the parabola is exact at any tick rate: a jump at `JUMP_SPEED`
+/// peaks at `JUMP_SPEED² / 2g` (1.225 m), where stepping the speed first and
+/// then the height peaked at 1.05 m at 20 Hz.
 fn fallen(vy: f32, y: f32, dt: f32) -> (f32, f32) {
-    let vy = vy - GRAVITY * dt;
-    (vy, y + vy * dt)
+    (vy - GRAVITY * dt, y + vy * dt - 0.5 * GRAVITY * dt * dt)
 }
 
 /// The body's height at the end of a tick of falling from `y`, before the
@@ -129,6 +141,9 @@ pub fn vertical_step(
             harmless: false,
         };
     }
+    // A fall is measured from the highest point the body reached: where it
+    // left the ground, or the top of its jump.
+    v.from_y = v.from_y.max(y);
     let (vy, next) = fallen(v.vy, y, dt);
     v.vy = vy;
     if next <= ground_y {
@@ -166,6 +181,17 @@ fn touch_down(v: &mut Vertical, ground_y: f32) -> Landing {
     }
 }
 
+/// A body on the ground at `y` jumping: in the air, going up at
+/// `JUMP_SPEED`, its fall to be measured from the top of the jump.
+pub fn jump(y: f32) -> Vertical {
+    Vertical {
+        airborne: true,
+        vy: JUMP_SPEED,
+        from_y: y,
+        harmless: false,
+    }
+}
+
 /// A body let go in the air at `y` that costs nothing when it lands: the
 /// state a GM's `/fly off` leaves them in.
 pub fn harmless_drop(y: f32) -> Vertical {
@@ -177,18 +203,21 @@ pub fn harmless_drop(y: f32) -> Vertical {
     }
 }
 
-/// The landing's damage: nothing up to `SAFE_DROP`, all of `max_hp` from
-/// `LETHAL_DROP`, linear between, never less than a point once it hurts. No
-/// armor, evasion or shield enters it (the user's call), and no attacker.
-pub fn damage(drop: f32, max_hp: f32) -> f32 {
+/// The landing's damage: nothing up to `SAFE_DROP`, then
+/// `FALL_DAMAGE_PER_M2` times the square of the metres past it, never less
+/// than a point once it hurts. The height alone sets it: the faller's hit
+/// points do not, so no height kills by rule and a tougher character survives
+/// a higher drop. No armor, evasion or shield enters it (the user's call),
+/// and no attacker.
+pub fn damage(drop: f32) -> f32 {
     if !drop.is_finite() {
         return 0.0;
     }
-    let share = ((drop - SAFE_DROP) / (LETHAL_DROP - SAFE_DROP)).clamp(0.0, 1.0);
-    if share <= 0.0 {
+    let past = drop - SAFE_DROP;
+    if past <= 0.0 {
         return 0.0;
     }
-    (share * max_hp).round().max(1.0)
+    (FALL_DAMAGE_PER_M2 * past * past).round().max(1.0)
 }
 
 #[cfg(test)]
@@ -332,16 +361,28 @@ mod tests {
     }
 
     #[test]
-    fn the_damage_is_a_share_of_max_hp() {
-        assert_eq!(damage(0.0, 100.0), 0.0);
-        assert_eq!(damage(SAFE_DROP, 100.0), 0.0);
-        assert_eq!(damage(SAFE_DROP + 20.0, 100.0), 50.0);
-        assert_eq!(damage(LETHAL_DROP, 100.0), 100.0);
-        assert_eq!(damage(90.0, 100.0), 100.0);
-        // A Warrior 1 (28 HP) off a 3 m drop: 2.5% is 0.7, so one point.
-        assert_eq!(damage(3.0, 28.0), 1.0);
-        assert_eq!(damage(10.0, 28.0), 6.0);
-        assert_eq!(damage(f32::NAN, 100.0), 0.0);
+    fn the_damage_is_set_by_the_height_alone() {
+        assert_eq!(damage(0.0), 0.0);
+        assert_eq!(damage(SAFE_DROP), 0.0);
+        // Just past the safe drop it is a point, never nothing.
+        assert_eq!(damage(SAFE_DROP + 0.1), 1.0);
+        assert_eq!(damage(3.0), 1.0);
+        // The design's table: 10, 20, 30 and 60 m.
+        assert_eq!(damage(10.0), 10.0);
+        assert_eq!(damage(20.0), 49.0);
+        assert_eq!(damage(30.0), 118.0);
+        assert_eq!(damage(60.0), 505.0);
+        assert_eq!(damage(f32::NAN), 0.0);
+        // It never stops growing: no height is a fixed kill, and each further
+        // metre costs more than the one before it.
+        let mut last = 0.0;
+        let mut last_step = 0.0;
+        for metres in (5..=400).step_by(5) {
+            let d = damage(metres as f32);
+            assert!(d > last && d - last >= last_step, "{metres} m: {d}");
+            last_step = d - last;
+            last = d;
+        }
     }
 
     #[test]
@@ -354,7 +395,7 @@ mod tests {
         // The height a tick of falling reaches, from rest and at speed: the
         // same integrator `vertical_step` moves the body with.
         let still = Vertical::default();
-        assert!((next_height(&still, 10.0, DT) - (10.0 - GRAVITY * DT * DT)).abs() < 1e-6);
+        assert!((next_height(&still, 10.0, DT) - (10.0 - 0.5 * GRAVITY * DT * DT)).abs() < 1e-6);
         let mut fast = Vertical {
             airborne: true,
             vy: -20.0,
@@ -362,7 +403,7 @@ mod tests {
             harmless: false,
         };
         let predicted = next_height(&fast, 10.0, DT);
-        assert!((predicted - (10.0 - 21.0 * DT)).abs() < 1e-5);
+        assert!((predicted - (10.0 - 20.0 * DT - 0.5 * GRAVITY * DT * DT)).abs() < 1e-5);
         let (stepped, _) = vertical_step(&mut fast, 10.0, 0.0, true, 0.0, DT);
         assert_eq!(stepped, predicted);
     }

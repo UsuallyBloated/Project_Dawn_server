@@ -520,9 +520,10 @@ pub const MAX_CHAT_CHARS: usize = 250;
 /// client wrote.
 pub const CAST_CANCELLED_RELAY: &str = "cancelled";
 
-/// The highest a GM may fling themselves (`DevFling`): past
-/// `fall::LETHAL_DROP`, so a lethal fall can be tested, and bounded, so no
-/// height a client sends puts a body wherever it likes.
+/// The highest a GM may fling themselves (`DevFling`): high enough that the
+/// landing kills most characters (1,441 points), so a deadly fall can be
+/// tested, and bounded, so no height a client sends puts a body wherever it
+/// likes.
 pub const MAX_FLING_HEIGHT: f32 = 100.0;
 
 /// The refusal a GM in flight gets for a cast or a skill: a flier does not
@@ -928,6 +929,7 @@ pub fn handle_message(
             direction,
             jumping,
             yaw,
+            crouching,
         } => {
             // Death lock: a dead player stays put. Without this you could walk
             // your corpse around during the respawn countdown, and worse, keep
@@ -983,12 +985,24 @@ pub fn handle_message(
                     z: direction.z,
                 }
                 .clamp_length(super::FLY_BOOST)
+            } else if conn.swimming {
+                // A swimmer dives and rises (world/water.rs): the vertical is
+                // its own while the movement step has it in swimming-depth
+                // water, the whole direction clamped to one length so a
+                // diagonal is no faster. The step clamps where it goes: never
+                // above the floating height, never under the bed.
+                Vec3f {
+                    x: direction.x,
+                    y: direction.y,
+                    z: direction.z,
+                }
+                .clamp_length(1.0)
             } else {
                 // Only the XZ direction is the client's. Nothing vertical is ever
                 // read from it: the ground decides height (the height model,
                 // `terrain::player_step` pins every player each tick), and there
-                // is no gravity or jumping to simulate. (A GM in flight is the
-                // one exception, above.)
+                // is no gravity or jumping to simulate. (A GM in flight and a
+                // swimmer are the two exceptions, above.)
                 let v = Vec3f {
                     x: direction.x,
                     y: 0.0,
@@ -1012,9 +1026,15 @@ pub fn handle_message(
             // forged huge value stays a facing and not a 1e30 in the database.
             conn.yaw = (yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
-            // The jump is cosmetic and separate from the direction: it is
-            // relayed as a one-shot for peers to animate, and nothing here
-            // reads it into `pos` (the ground alone decides Y).
+            // The crouch (PD_W0033): cosmetic, read into the pose other
+            // players are told (`PerConnection::pose`) and nothing else. The
+            // crouch's slower walk is the client's shorter direction.
+            conn.crouching = crouching;
+            // The jump (docs/design/standing_on_scenery.md): the flag's
+            // rising edge asks the movement step for one, which takes it only
+            // from a body that could jump (`jump_wanted`); nothing here moves
+            // the body. The edge is also relayed as a one-shot cue for peers'
+            // animation: the arc itself reaches them in the Positions.
             if conn.note_move_jump(jumping, now) {
                 Outcome::JumpFanOut
             } else {
@@ -1975,6 +1995,12 @@ pub fn handle_message(
             if !conn.ready {
                 return Outcome::Continue;
             }
+            // Nobody sits in swimming-depth water (so nobody meditates or
+            // camps there either): swim to a bank first.
+            if conn.swimming {
+                send_refusal(server, client_id, "You cannot sit while swimming.");
+                return Outcome::Continue;
+            }
             if !conn.is_sitting {
                 conn.sat_at = Some(now);
             }
@@ -2781,6 +2807,30 @@ pub fn send_entity_spawn(server: &mut RenetServer, recipient_id: ClientId, conn:
     };
     if let Some(bytes) = encode(&msg) {
         server.send_message(recipient_id, CHANNEL_SYSTEM, bytes);
+    }
+    // The pose relay's newcomer rule: whoever is shown this player is told
+    // the pose every other viewer holds, so a late arrival sees a seated
+    // player seated. Here, so no site that shows a player can forget it.
+    if conn.pose_told != protocol::world::Pose::Standing {
+        send_player_pose(server, &[recipient_id], conn.char_id as u64, conn.pose_told);
+    }
+}
+
+/// A player's pose to the players who can see them (the pose relay). Never
+/// sent to the player themself.
+pub fn send_player_pose(
+    server: &mut RenetServer,
+    recipients: &[ClientId],
+    id: u64,
+    pose: protocol::world::Pose,
+) {
+    if recipients.is_empty() {
+        return;
+    }
+    let msg = ServerWorldMsg::PlayerPose { id, pose };
+    let Some(bytes) = encode(&msg) else { return };
+    for recipient in recipients {
+        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
     }
 }
 
@@ -3922,6 +3972,22 @@ pub fn send_hunger_update(server: &mut RenetServer, client_id: ClientId, conn: &
     }
 }
 
+/// The air a body has left, to its owner only (`tick/breath.rs` says when).
+pub fn send_breath_update(
+    server: &mut RenetServer,
+    client_id: ClientId,
+    air_secs: f32,
+    full_secs: f32,
+) {
+    let msg = ServerWorldMsg::BreathUpdate {
+        air_secs,
+        full_secs,
+    };
+    if let Some(bytes) = encode(&msg) {
+        server.send_message(client_id, CHANNEL_SYSTEM, bytes);
+    }
+}
+
 pub fn send_coins_update(server: &mut RenetServer, client_id: ClientId, coins: Coins) {
     let msg = ServerWorldMsg::CoinsUpdate { coins };
     if let Some(bytes) = encode(&msg) {
@@ -4019,11 +4085,12 @@ pub fn send_skill_progress_snapshot(
     client_id: ClientId,
     conn: &PerConnection,
 ) {
-    let (weapon, armor, casting) = super::skills::snapshot(conn);
+    let (weapon, armor, casting, utility) = super::skills::snapshot(conn);
     let msg = ServerWorldMsg::SkillProgressSnapshot {
         weapon,
         armor,
         casting,
+        utility,
     };
     if let Some(bytes) = encode(&msg) {
         server.send_message(client_id, CHANNEL_SYSTEM, bytes);

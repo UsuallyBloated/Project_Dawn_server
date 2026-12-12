@@ -12,7 +12,7 @@ went down for everyone).
 | `handle_arbitrary` | A well-formed message of any type, built from the bytes. The useful one. |
 | `decode_and_handle` | Raw bytes as they arrive on the wire, decoded first. Mostly exercises the decoder. |
 | `bank_sitting` | A character at the banker (bags, hand, both vaults) and a run of moves, destroys and bank intents, through the real item-vault step. |
-| `walk` | A small ground with solids on it and a GM stood there, then ticks of the real movement step under Moves, silences, flight, flings, deaths and dropped links. |
+| `walk` | A small ground with solids on it, half the time partly under water, and a GM stood there, then ticks of the real movement step and the breath step under Moves, silences, flight, flings, deaths and dropped links. |
 
 The first two look for panics in the message handler, which only queues most
 intents. `bank_sitting` goes where a bank intent is applied
@@ -25,8 +25,13 @@ it give back. A failure there is a dupe or a loss, not only a crash.
 to the rules of where a body may be: on the plate it stood on, on or above
 the ground, out of every solid, no faster than a run, up no face and down
 none unhurt, the dead still, a flier inside its speed and under its
-ceiling, and a fall costing exactly what its height costs. A failure there
-is a way off the map, through a wall, up a cliff or out of a fall.
+ceiling, and a fall costing exactly what its height costs unless water at
+least two metres deep takes it. In the water: between the bed and the
+floating height, no faster than its Swimming skill's share of a run, out only
+onto ground a walker could step onto, its air used with its head under and
+never otherwise, and the drowning 10 and doubling every two seconds. A failure
+there is a way off the map, through a wall, up a cliff, out of a fall, across
+the top of a lake or through a dive on one breath.
 
 The entry points are `crates/projectdawn-server/src/world/fuzzing.rs`, built
 only with the server's `fuzzing` feature, so none of it reaches the deployed

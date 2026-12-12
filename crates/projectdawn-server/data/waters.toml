@@ -1,0 +1,46 @@
+# Water (world/water.rs; the client repo's docs/design/water_and_swimming.md).
+# One [[water]] table per lake: its name, its centre and the height of its
+# surface, and the radius of its shore before the outline's wobble. A point is
+# in the water where the ground is below the level within WATER_REACH radii of
+# the centre.
+#
+# One [[river]] table per river (docs/design/rivers_and_currents.md in the
+# client repo): its width, and its points from the source down, each with the
+# level of the surface there and the current mid-stream (m/s). Its level never
+# rises, falls no more steeply than RIVER_MAX_GRADE, runs no faster than
+# MAX_CURRENT, and it ends inside a lake at that lake's level: the server
+# refuses to start otherwise. Within a river's reach the river decides the
+# water.
+#
+# World coordinates (north is -z), metres. The client's data/zone_layout.gd
+# WATERS and RIVERS hold the same waters in map coordinates (z the other way
+# round), and the terrain author digs each bed from data/terrain_features.toml's
+# [[lake]] and [[river]]; tools/check_water_lockstep.gd (in check_all.ps1) fails
+# when the two differ.
+
+[[water]]
+name = "Scar Tarn"
+center = [890.0, -478.0]
+level = 29.0
+radius = 75.0
+
+[[water]]
+name = "Coldrun Mere"
+center = [1160.0, -732.0]
+level = 22.5
+radius = 32.0
+
+[[river]]
+name = "the Coldrun"
+width = 24.0
+points = [
+    { at = [1530.0, -590.0], level = 32.6, speed = 1.2 },
+    { at = [1490.0, -625.0], level = 31.6, speed = 1.1 },
+    { at = [1445.0, -662.0], level = 30.8, speed = 1.0 },
+    { at = [1395.0, -688.0], level = 29.2, speed = 0.9 },
+    { at = [1335.0, -698.0], level = 28.4, speed = 0.8 },
+    { at = [1280.0, -694.0], level = 27.6, speed = 0.8 },
+    { at = [1240.0, -692.0], level = 26.6, speed = 1.0 },
+    { at = [1213.0, -704.0], level = 23.4, speed = 1.2 },
+    { at = [1180.0, -718.0], level = 22.5, speed = 0.8 },
+]

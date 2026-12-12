@@ -1208,7 +1208,7 @@ fn cast_port(ctx: CastContext<'_>, w: CastWorld<'_>) {
             // first (fall.rs; the fall design's ledger, row
             // 6): a port is no way out of a fall, and one it
             // kills is not moved.
-            let ground_here = terrain.ground(c.pos.x, c.pos.z);
+            let ground_here = terrain.support(c.pos.x, c.pos.z, c.pos.y, 0.0);
             if let Some(landing) = crate::world::fall::settle(&mut c.vertical, ground_here) {
                 super::movement::land(&mut *server, m, c, landing, now);
                 if c.hp <= 0.0 {
@@ -1274,16 +1274,20 @@ fn cast_port(ctx: CastContext<'_>, w: CastWorld<'_>) {
                 // the same way: with a wall at the arrival
                 // point's shoulder the pet lands on its
                 // owner's side, never in the wall or beyond.
-                let beside = terrain.obstacles().resolve(
+                let beside = terrain.obstacles().resolve_at(
                     crate::world::obstacles::P2::of(dest),
                     crate::world::obstacles::P2::new(dest.x + 1.5, dest.z),
                     crate::world::obstacles::BODY_RADIUS,
+                    crate::world::obstacles::Span::on_foot(dest.y),
                 );
-                pet.pos = terrain.ground_vec(Vec3f {
-                    x: beside.x,
-                    y: dest.y,
-                    z: beside.z,
-                });
+                pet.pos = terrain.footing(
+                    dest,
+                    Vec3f {
+                        x: beside.x,
+                        y: dest.y,
+                        z: beside.z,
+                    },
+                );
                 // last_bcast_pos is left where it was, so the
                 // move fans on the next tick instead of
                 // waiting for the keepalive.

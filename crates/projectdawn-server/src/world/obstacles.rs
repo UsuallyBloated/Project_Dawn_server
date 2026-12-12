@@ -9,9 +9,14 @@
 //! from above: a convex outline in world x and z, counter-clockwise, with the
 //! height of its lowest and highest point, and two flags:
 //!
-//! * `FLAG_WALK`: it stands in a body's way. For walking a prism is a column
-//!   of any height: the server's bodies have an x, a z and the ground under
-//!   them, so nothing is stood on or jumped over.
+//! * `FLAG_WALK`: it stands in a body's way (`Span`,
+//!   docs/design/standing_on_scenery.md): from its underside up, at any
+//!   height, as a column; a body walks under a solid whose underside is above
+//!   its head, and never over one (a body over a rock would have nothing to
+//!   land on, since a rock is no floor).
+//! * `FLAG_STAND`: its top is a flat floor (a deck, a step, a dais, a flat
+//!   rock). A body on foot steps onto it from `STEP_UP` below, and stands on
+//!   it (`stand_top`, `Terrain::support`). Only with `FLAG_WALK`.
 //! * `FLAG_SIGHT`: it blocks a line of sight where the line passes through the
 //!   outline (drawn in by its sight scale, since a cone or a ball is narrower
 //!   on average than its widest) between its base and its top.
@@ -39,16 +44,24 @@ const OBSTACLES_BIN: &[u8] = include_bytes!("../../data/obstacles.bin");
 /// count, then x and z of each corner), then the SHA-256 of everything before
 /// it, so a hand edit or a short file is refused.
 pub const MAGIC: u32 = 0x424F_4450; // "PDOB"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const HEADER_BYTES: usize = 12;
 const HASH_BYTES: usize = 32;
 pub const FLAG_WALK: u8 = 1;
 pub const FLAG_SIGHT: u8 = 2;
+pub const FLAG_STAND: u8 = 4;
 
 /// A body's radius for the walking rule: the client's capsule
 /// (`scenes/player.tscn`). Mobs and pets use the same one, never a larger, so
 /// there is no gap a player fits through and a mob does not.
 pub const BODY_RADIUS: f32 = 0.4;
+/// A body's height for the walking rule: the client's capsule
+/// (`scenes/player.tscn`), for every body, as the radius is.
+pub const BODY_HEIGHT: f32 = 2.0;
+/// The most a body on foot climbs onto a standable top without a jump:
+/// a stair, a step, a low deck. Lockstep with the client's
+/// `ZoneObstacles.STEP_UP`.
+pub const STEP_UP: f32 = 0.5;
 /// The lookup grid's cell, metres.
 pub const CELL: f32 = 8.0;
 /// A step is taken in pieces no longer than this, so no speed carries a body
@@ -104,11 +117,45 @@ pub const ESCAPE_NEED: f32 = 3.0;
 /// A body pushed out to exactly its radius counts as free: this much overlap
 /// is allowed when asking whether a point is free.
 pub const FREE_SLACK: f32 = 0.001;
+/// How many tops, each within a step of the last, `place` follows up to find
+/// where a body put down comes to rest (the zone's tallest stack, the lookout
+/// tors, has three tiers).
+pub const PLACE_STEPS: usize = 16;
 /// A piece of a step that ends further than this from where it aimed was
 /// deflected.
 pub const DEFLECT_EPS: f32 = 0.0001;
 /// Past this many grid cells under a sight line, every prism is tested.
 const SIGHT_CELL_LIMIT: i64 = 1024;
+
+/// The heights a body fills, for the walking rule: from its feet to its
+/// head (`BODY_HEIGHT` up), and how far over its feet the top of a floor may
+/// be and still be stepped onto rather than stop it. A body on foot steps up
+/// `STEP_UP`; a body in the air steps up nothing (it lands on a top it comes
+/// down onto). `COLUMN` is the old rule, every solid a column of any height:
+/// what a question that has no body in it asks (the content checks), and
+/// what a feet height that is not a number gets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Span {
+    pub feet: f32,
+    pub up: f32,
+}
+
+impl Span {
+    pub const COLUMN: Span = Span {
+        feet: f32::NEG_INFINITY,
+        up: 0.0,
+    };
+
+    /// A body on foot standing at `feet`.
+    pub fn on_foot(feet: f32) -> Self {
+        Span { feet, up: STEP_UP }
+    }
+
+    /// A body in the air with its feet at `feet`.
+    pub fn in_air(feet: f32) -> Self {
+        Span { feet, up: 0.0 }
+    }
+}
 
 /// A point on the ground plane.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -286,7 +333,8 @@ impl Obstacles {
             b.copy_from_slice(&bytes[at..at + 4]);
             u32::from_le_bytes(b)
         };
-        if word(0) != MAGIC || word(4) != VERSION {
+        // Version 1 had no standable solids; its prisms mean the same now.
+        if word(0) != MAGIC || !(word(4) == 1 || word(4) == VERSION) {
             return Err("wrong magic or version".into());
         }
         let body_end = bytes.len() - HASH_BYTES;
@@ -315,7 +363,7 @@ impl Obstacles {
                 return Err("the file ends inside a prism".into());
             }
             let flags = floats[i];
-            if !(flags == 1.0 || flags == 2.0 || flags == 3.0) {
+            if !(flags.fract() == 0.0 && (1.0..=7.0).contains(&flags)) {
                 return Err(format!("prism {} has flags {flags}", out.len()));
             }
             let prism = Prism {
@@ -347,7 +395,10 @@ impl Obstacles {
     /// scale in (0, 1], at least three corners that turn left all the way
     /// round (convex, counter-clockwise; a millimetre's rounding is forgiven).
     pub fn add(&mut self, p: &Prism) -> Result<(), String> {
-        if p.flags == 0 || p.flags & !(FLAG_WALK | FLAG_SIGHT) != 0 {
+        if p.flags == 0
+            || p.flags & !(FLAG_WALK | FLAG_SIGHT | FLAG_STAND) != 0
+            || (p.flags & FLAG_STAND != 0 && p.flags & FLAG_WALK == 0)
+        {
             return Err(format!("flags {}", p.flags));
         }
         if !(p.base.is_finite() && p.top.is_finite() && p.top >= p.base) {
@@ -516,6 +567,90 @@ impl Obstacles {
         )
     }
 
+    /// The walk prisms near `p` (`walk_near`) that stand in the way of a body
+    /// filling `span` (`meets`).
+    fn walk_near_span(&self, p: P2, reach: f32, span: Span) -> Vec<u32> {
+        let mut near = self.walk_near(p, reach);
+        near.retain(|&i| self.meets(i, span));
+        near
+    }
+
+    /// Whether prism `i` stands in the way of a body filling `span`. Its
+    /// underside must be below the body's head (a body walks under a deck or
+    /// an arch). A standable solid then stops it only where its top is over
+    /// the body's feet by more than the body steps up (`span.up`): a deck it
+    /// stands on, or steps onto, is no wall. A solid that is no floor is a
+    /// column from its underside up, however high the body is: nothing is
+    /// walked over that cannot be stood on. Every prism meets a `COLUMN`
+    /// span (or one whose numbers are not numbers).
+    fn meets(&self, i: u32, span: Span) -> bool {
+        if !(span.feet.is_finite() && span.up.is_finite()) {
+            return true;
+        }
+        let i = i as usize;
+        if self.base[i] >= span.feet + BODY_HEIGHT {
+            return false;
+        }
+        self.flags[i] & FLAG_STAND == 0 || self.top[i] > span.feet + span.up
+    }
+
+    /// The highest top of a standable prism whose outline holds `p`, no
+    /// higher than `max_y`: the floor a body over `p` could be standing on,
+    /// besides the ground (`Terrain::support`). `None` where there is none,
+    /// and for a point or a height that is not a number.
+    pub fn stand_top(&self, p: P2, max_y: f32) -> Option<f32> {
+        if !(p.is_finite() && max_y.is_finite()) {
+            return None;
+        }
+        let mut best: Option<f32> = None;
+        for i in self.walk_near(p, 0.0) {
+            let k = i as usize;
+            if self.flags[k] & FLAG_STAND == 0 || self.top[k] > max_y || !self.holds(i, p) {
+                continue;
+            }
+            if best.is_none_or(|b| self.top[k] > b) {
+                best = Some(self.top[k]);
+            }
+        }
+        best
+    }
+
+    /// The lowest underside of a walk prism over any part of a body of
+    /// `radius` at `p`, whose underside is above `above`: the ceiling over
+    /// the body (a jump stops under it, and a head never comes up into the
+    /// edge of a deck). An underside exactly at `above` counts. `None` where
+    /// nothing hangs over the body.
+    pub fn ceiling(&self, p: P2, radius: f32, above: f32) -> Option<f32> {
+        if !(p.is_finite() && above.is_finite() && radius.is_finite()) {
+            return None;
+        }
+        let mut best: Option<f32> = None;
+        for i in self.walk_near(p, radius) {
+            let k = i as usize;
+            if self.base[k] < above || !self.blocks(i, p, radius) {
+                continue;
+            }
+            if best.is_none_or(|b| self.base[k] < b) {
+                best = Some(self.base[k]);
+            }
+        }
+        best
+    }
+
+    /// Whether prism `i`'s outline holds the point (its edge included).
+    fn holds(&self, i: u32, q: P2) -> bool {
+        let corners = self.corners(i);
+        let mut p = corners[corners.len() - 1];
+        for &c in corners {
+            let e = c.sub(p);
+            if q.sub(p).dot(P2::new(e.z, -e.x)) > 0.0 {
+                return false;
+            }
+            p = c;
+        }
+        true
+    }
+
     /// Where `p` ends up after prism `i` has had its say: `p` itself when the
     /// body (a circle of `radius` round p) is clear of the outline, otherwise
     /// p moved out the shortest way until it only touches.
@@ -592,19 +727,24 @@ impl Obstacles {
     /// of overlap allowed: a body pushed out to exactly its radius is free).
     /// A point that is not finite is never free.
     pub fn is_free(&self, p: P2, radius: f32) -> bool {
+        self.is_free_at(p, radius, Span::COLUMN)
+    }
+
+    /// `is_free` for a body filling `span`: only the solids that meet it.
+    pub fn is_free_at(&self, p: P2, radius: f32, span: Span) -> bool {
         if !p.is_finite() {
             return false;
         }
-        self.walk_near(p, radius)
+        self.walk_near_span(p, radius, span)
             .into_iter()
             .all(|i| !self.blocks(i, p, radius - FREE_SLACK))
     }
 
     /// `p` after every nearby prism has pushed it, up to `passes` times over.
-    fn settle(&self, mut p: P2, radius: f32, passes: usize) -> P2 {
+    fn settle(&self, mut p: P2, radius: f32, passes: usize, span: Span) -> P2 {
         for _ in 0..passes {
             let mut moved = false;
-            for i in self.walk_near(p, radius) {
+            for i in self.walk_near_span(p, radius, span) {
                 let q = self.push_from(i, p, radius);
                 if q != p {
                     moved = true;
@@ -622,6 +762,13 @@ impl Obstacles {
     /// ends, and whether anything turned it aside or stopped it. With nothing
     /// near the step, the step is taken whole and `to` comes back untouched.
     pub fn resolve(&self, from: P2, to: P2, radius: f32) -> Resolved {
+        self.resolve_at(from, to, radius, Span::COLUMN)
+    }
+
+    /// `resolve` for a body filling `span`: a solid whose span does not meet
+    /// the body's is no wall to it (a floor it steps onto, a deck it walks
+    /// under, a rock below the deck it stands on).
+    pub fn resolve_at(&self, from: P2, to: P2, radius: f32, span: Span) -> Resolved {
         let stay = |deflected| Resolved {
             x: from.x,
             z: from.z,
@@ -646,10 +793,10 @@ impl Obstacles {
                 deflected: false,
             };
         }
-        if !self.is_free(from, radius) {
+        if !self.is_free_at(from, radius, span) {
             // Standing inside something (a scenery change since the body was
             // put here): the step is spent getting out.
-            let out = self.clear_of(from, radius);
+            let out = self.clear_of_at(from, radius, span);
             return Resolved {
                 x: out.x,
                 z: out.z,
@@ -668,8 +815,8 @@ impl Obstacles {
         let mut deflected = false;
         for _ in 0..pieces {
             let want = P2::new(p.x + piece.x, p.z + piece.z);
-            let got = self.settle(want, radius, PASSES);
-            if !self.is_free(got, radius) || got.dist2(p) > furthest * furthest {
+            let got = self.settle(want, radius, PASSES, span);
+            if !self.is_free_at(got, radius, span) || got.dist2(p) > furthest * furthest {
                 return Resolved {
                     x: p.x,
                     z: p.z,
@@ -680,6 +827,16 @@ impl Obstacles {
                 deflected = true;
             }
             p = got;
+        }
+        // Pieces each turned by less than `DEFLECT_EPS` can add up: a long
+        // step nearly along a wall (a slide down a face beside a rock) ends
+        // short of a target that lies inside the solid, with no one piece
+        // counted as turned. A caller takes the target as it stands when
+        // nothing turned the step, so a target that is not free means the
+        // step was turned (the walk fuzz's find, 2026-12-09: a falling body
+        // ended 2.4 mm inside a rock after a 2.9 m slide along its side).
+        if !deflected && !self.is_free_at(to, radius, span) {
+            deflected = true;
         }
         Resolved {
             x: p.x,
@@ -692,12 +849,20 @@ impl Obstacles {
     /// `ESCAPE_REACH` in one of the ring directions ends `ESCAPE_NEED` or more
     /// from `p`. False in a gap closed all round by solids.
     pub fn can_leave(&self, p: P2, radius: f32) -> bool {
-        if self.walk_near(p, radius + ESCAPE_REACH).is_empty() {
+        self.can_leave_at(p, radius, Span::COLUMN)
+    }
+
+    /// `can_leave` for a body filling `span`.
+    pub fn can_leave_at(&self, p: P2, radius: f32, span: Span) -> bool {
+        if self
+            .walk_near_span(p, radius + ESCAPE_REACH, span)
+            .is_empty()
+        {
             return true;
         }
         CLEAR_SPOKES.iter().any(|(sx, sz)| {
             let to = P2::new(p.x + sx * ESCAPE_REACH, p.z + sz * ESCAPE_REACH);
-            let r = self.resolve(p, to, radius);
+            let r = self.resolve_at(p, to, radius, span);
             P2::new(r.x, r.z).dist2(p) >= ESCAPE_NEED * ESCAPE_NEED
         })
     }
@@ -705,7 +870,12 @@ impl Obstacles {
     /// Whether a body may be put at `p`: free of every solid, and able to
     /// walk away.
     pub fn stands(&self, p: P2, radius: f32) -> bool {
-        self.is_free(p, radius) && self.can_leave(p, radius)
+        self.stands_at(p, radius, Span::COLUMN)
+    }
+
+    /// `stands` for a body filling `span`.
+    pub fn stands_at(&self, p: P2, radius: f32, span: Span) -> bool {
+        self.is_free_at(p, radius, span) && self.can_leave_at(p, radius, span)
     }
 
     /// The nearest place to `p` a body of `radius` can be put (`stands`): `p`
@@ -715,18 +885,23 @@ impl Obstacles {
     /// teleport, a port, a summon, a spawn, a landing), so nothing ever stands
     /// inside a solid or in a gap it cannot leave.
     pub fn clear_of(&self, p: P2, radius: f32) -> P2 {
-        if !p.is_finite() || self.stands(p, radius) {
+        self.clear_of_at(p, radius, Span::COLUMN)
+    }
+
+    /// `clear_of` for a body filling `span`.
+    pub fn clear_of_at(&self, p: P2, radius: f32, span: Span) -> P2 {
+        if !p.is_finite() || self.stands_at(p, radius, span) {
             return p;
         }
-        let q = self.settle(p, radius, CLEAR_PASSES);
-        if self.stands(q, radius) {
+        let q = self.settle(p, radius, CLEAR_PASSES, span);
+        if self.stands_at(q, radius, span) {
             return q;
         }
         for ring in 1..=CLEAR_RINGS {
             let reach = ring as f32 * CLEAR_RING_STEP;
             for (sx, sz) in CLEAR_SPOKES {
                 let c = P2::new(p.x + sx * reach, p.z + sz * reach);
-                if self.stands(c, radius) {
+                if self.stands_at(c, radius, span) {
                     return c;
                 }
             }
@@ -738,19 +913,50 @@ impl Obstacles {
     /// there, else the nearest point that is clear of every solid, that a
     /// body can walk away from, and that is ground a body stands on (a floor,
     /// not a face: moved out of a rock at a cliff's foot, a body must not be
-    /// stood on the cliff). On the ground there. Every placement goes through
-    /// this (a login, a respawn, a port, a resurrection summon, a spawn, a
-    /// corpse at load). A point that is already good is never moved, whatever
-    /// its ground: that is the terrain's business, as it was.
+    /// stood on the cliff), and that its feet could take it to from `pos` on
+    /// the bare ground (`Terrain::walks_to`: nor on the ground above the cliff,
+    /// which at the zone's edge is outside the zone). On its footing there: the ground, or the top of a
+    /// standable solid no more than `STEP_UP` over `pos.y` (`Terrain::support`:
+    /// a body saved on a bridge comes back on the bridge, one saved under it
+    /// under it). Every placement goes through this (a login, a respawn, a
+    /// port, a resurrection summon, a spawn, a corpse at load). A point that
+    /// is already good is never moved, whatever its ground: that is the
+    /// terrain's business, as it was.
     pub fn place(&self, terrain: &super::terrain::Terrain, pos: Vec3f) -> Vec3f {
         let at = P2::of(pos);
-        let good = |p: P2| {
-            self.stands(p, BODY_RADIUS) && super::fall::is_floor(terrain.gradient(p.x, p.z))
+        // The floor a body put here comes to rest on: from the height asked,
+        // it steps onto a top within a step of its feet, and from that one
+        // onto the next (the movement step lifts a standing body so, a top a
+        // tick), so the spot is judged where that ends and not on the ground
+        // under a step (the walk soak's find, 2026-12-10: a body put on the
+        // ground in a low step's footprint was lifted onto the step the next
+        // tick, its head into a deck over it).
+        let footing = |p: P2| {
+            let mut y = terrain.support(p.x, p.z, pos.y, STEP_UP);
+            for _ in 0..PLACE_STEPS {
+                let up = terrain.support(p.x, p.z, y, STEP_UP);
+                if !(up > y) {
+                    break;
+                }
+                y = up;
+            }
+            y
         };
-        let out = if !at.is_finite() || self.stands(at, BODY_RADIUS) {
+        let span = |p: P2| Span::on_foot(footing(p));
+        let floor = |p: P2| {
+            terrain.deck_at(p.x, p.z, footing(p)).is_some()
+                || super::fall::is_floor(terrain.gradient(p.x, p.z))
+        };
+        // And ground a body's feet could take it to from where it was asked,
+        // on the bare ground (`Terrain::walks_to`): the nearest free floor to a
+        // crag at the mountains' foot can be the top of the cliff behind it,
+        // outside the zone (the measurement of 2026-12-10).
+        let good =
+            |p: P2| self.stands_at(p, BODY_RADIUS, span(p)) && floor(p) && terrain.walks_to(at, p);
+        let out = if !at.is_finite() || self.stands_at(at, BODY_RADIUS, span(at)) {
             at
         } else {
-            let settled = self.settle(at, BODY_RADIUS, CLEAR_PASSES);
+            let settled = self.settle(at, BODY_RADIUS, CLEAR_PASSES, span(at));
             let mut found = good(settled).then_some(settled);
             'rings: for ring in 1..=CLEAR_RINGS {
                 if found.is_some() {
@@ -767,13 +973,13 @@ impl Obstacles {
             }
             // No floor in reach (it never happens on the zone's ground): the
             // nearest clear point, as `clear_of` gives it.
-            found.unwrap_or_else(|| self.clear_of(at, BODY_RADIUS))
+            found.unwrap_or_else(|| self.clear_of_at(at, BODY_RADIUS, span(at)))
         };
-        terrain.ground_vec(Vec3f {
+        Vec3f {
             x: out.x,
-            y: pos.y,
+            y: footing(out),
             z: out.z,
-        })
+        }
     }
 
     /// Whether a body of `radius` can run straight from `a` to `b` touching
@@ -781,6 +987,11 @@ impl Obstacles {
     /// What a mob walking along a wall asks before it turns for its goal
     /// again (`Entity::step_on`). Not finite: never clear.
     pub fn run_clear(&self, a: P2, b: P2, radius: f32) -> bool {
+        self.run_clear_at(a, b, radius, Span::COLUMN)
+    }
+
+    /// `run_clear` for a body filling `span`.
+    pub fn run_clear_at(&self, a: P2, b: P2, radius: f32, span: Span) -> bool {
         if !(a.is_finite() && b.is_finite()) {
             return false;
         }
@@ -796,6 +1007,7 @@ impl Obstacles {
             a.z.max(b.z) + radius,
         )
         .into_iter()
+        .filter(|&i| self.meets(i, span))
         .all(|i| self.segment_gap(i, a, b) >= reach)
     }
 
@@ -803,18 +1015,7 @@ impl Obstacles {
     /// it crosses it or an end is inside.
     fn segment_gap(&self, i: u32, a: P2, b: P2) -> f32 {
         let corners = self.corners(i);
-        let inside = |q: P2| {
-            let mut p = corners[corners.len() - 1];
-            for &c in corners {
-                let e = c.sub(p);
-                if q.sub(p).dot(P2::new(e.z, -e.x)) > 0.0 {
-                    return false;
-                }
-                p = c;
-            }
-            true
-        };
-        if inside(a) || inside(b) {
+        if self.holds(i, a) || self.holds(i, b) {
             return 0.0;
         }
         // Which side of the line p to q the point r is on.
@@ -952,6 +1153,93 @@ mod tests {
         (dx * dx + dz * dz).sqrt()
     }
 
+    /// A standable piece: a box `rect` with the stand flag.
+    fn deck(x0: f32, z0: f32, x1: f32, z1: f32, base: f32, top: f32) -> Prism {
+        let mut d = Prism::rect(x0, z0, x1, z1, base, top);
+        d.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+        d
+    }
+
+    /// A step 0.4 m high, a block 1.2 m high, a bridge with its underside
+    /// 2.5 m up, and a rock 0.4 m high that is no floor.
+    fn stand_yard() -> Obstacles {
+        Obstacles::from_prisms(&[
+            deck(0.0, 0.0, 2.0, 2.0, -1.0, 0.4),
+            deck(10.0, 0.0, 12.0, 2.0, -1.0, 1.2),
+            deck(20.0, -5.0, 24.0, 5.0, 2.5, 2.8),
+            Prism::rect(30.0, 0.0, 32.0, 2.0, -1.0, 0.4),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn a_step_is_stepped_onto_and_a_block_or_a_rock_is_a_wall() {
+        let o = stand_yard();
+        let foot = Span::on_foot(0.0);
+        // Onto the 0.4 m step from the ground: no wall.
+        assert!(o.is_free_at(p(1.0, 1.0), BODY_RADIUS, foot));
+        // The 1.2 m block is more than a step: a wall from the ground...
+        assert!(!o.is_free_at(p(11.0, 1.0), BODY_RADIUS, foot));
+        // ...and no wall to a body whose feet are on its top or above it.
+        assert!(o.is_free_at(p(11.0, 1.0), BODY_RADIUS, Span::on_foot(1.2)));
+        assert!(o.is_free_at(p(11.0, 1.0), BODY_RADIUS, Span::in_air(1.25)));
+        // In the air a step is a wall until the feet are over it.
+        assert!(!o.is_free_at(p(1.0, 1.0), BODY_RADIUS, Span::in_air(0.2)));
+        // A rock that is no floor is a column, however high the feet.
+        assert!(!o.is_free_at(p(31.0, 1.0), BODY_RADIUS, foot));
+        assert!(!o.is_free_at(p(31.0, 1.0), BODY_RADIUS, Span::in_air(5.0)));
+        // The old question (every prism a column) is unchanged.
+        assert!(!o.is_free(p(1.0, 1.0), BODY_RADIUS));
+    }
+
+    #[test]
+    fn a_body_walks_under_a_bridge_whose_underside_clears_its_head() {
+        let o = stand_yard();
+        // Feet at 0: the head at 2.0, the underside at 2.5.
+        assert!(o.is_free_at(p(22.0, 0.0), BODY_RADIUS, Span::on_foot(0.0)));
+        // Feet at 0.6: the head at 2.6 meets the bridge.
+        assert!(!o.is_free_at(p(22.0, 0.0), BODY_RADIUS, Span::on_foot(0.6)));
+        // A step under it is a step, not a wall.
+        let r = o.resolve_at(p(18.0, 0.0), p(22.0, 0.0), BODY_RADIUS, Span::on_foot(0.0));
+        assert!(
+            !r.deflected && (r.x - 22.0).abs() < 1e-4 && r.z == 0.0,
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn the_top_under_a_point_and_the_ceiling_over_a_body() {
+        let o = stand_yard();
+        assert_eq!(o.stand_top(p(1.0, 1.0), 0.5), Some(0.4));
+        // A top higher than the feet may reach is not the floor.
+        assert_eq!(o.stand_top(p(11.0, 1.0), 0.5), None);
+        assert_eq!(o.stand_top(p(11.0, 1.0), 1.2), Some(1.2));
+        // The rock is no floor.
+        assert_eq!(o.stand_top(p(31.0, 1.0), 10.0), None);
+        // The bridge hangs over a body under it, and over one whose edge
+        // alone is under it.
+        assert_eq!(o.ceiling(p(22.0, 0.0), BODY_RADIUS, 2.0), Some(2.5));
+        assert_eq!(o.ceiling(p(19.8, 0.0), BODY_RADIUS, 2.0), Some(2.5));
+        assert_eq!(o.ceiling(p(19.0, 0.0), BODY_RADIUS, 2.0), None);
+        // Nothing hangs over a body on top of the bridge.
+        assert_eq!(o.ceiling(p(22.0, 0.0), BODY_RADIUS, 4.8), None);
+        // An underside exactly at the head counts.
+        assert_eq!(o.ceiling(p(22.0, 0.0), BODY_RADIUS, 2.5), Some(2.5));
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert_eq!(o.stand_top(p(bad, 1.0), 1.0), None);
+            assert_eq!(o.ceiling(p(22.0, 0.0), BODY_RADIUS, bad), None);
+        }
+    }
+
+    #[test]
+    fn a_stand_flag_without_the_walk_flag_is_refused() {
+        let mut odd = Prism::rect(0.0, 0.0, 1.0, 1.0, 0.0, 1.0);
+        odd.flags = FLAG_SIGHT | FLAG_STAND;
+        assert!(Obstacles::from_prisms(&[odd.clone()]).is_err());
+        let bytes = Obstacles::encode(&[odd]);
+        assert!(Obstacles::parse(&bytes).is_err());
+    }
+
     #[test]
     fn nothing_near_a_step_leaves_it_untouched() {
         let o = yard();
@@ -990,6 +1278,26 @@ mod tests {
             "kept its way along it, got {}",
             r.z
         );
+    }
+
+    /// A long step nearly along a wall, drifting into it by a few millimetres
+    /// over its length: no one piece is turned by `DEFLECT_EPS`, yet the
+    /// target lies inside the solid. The step must say it was turned, so a
+    /// caller does not take the target (the walk fuzz's find, 2026-12-09).
+    #[test]
+    fn a_long_step_drifting_into_a_wall_says_it_was_turned() {
+        let o =
+            Obstacles::from_prisms(&[Prism::rect(-36.0, -37.5, -35.0, -32.5, 0.0, 3.0)]).unwrap();
+        let from = p(-34.6, -36.000336);
+        let to = p(-34.60239, -33.142426);
+        assert!(o.is_free(from, BODY_RADIUS));
+        assert!(
+            !o.is_free(to, BODY_RADIUS),
+            "the case needs a target inside"
+        );
+        let r = o.resolve(from, to, BODY_RADIUS);
+        assert!(r.deflected, "a step whose target is not free was turned");
+        assert!(o.is_free(p(r.x, r.z), BODY_RADIUS));
     }
 
     #[test]
@@ -1452,6 +1760,18 @@ mod tests {
                     prism.sight_scale = 0.5;
                 }
                 4 => prism.sight_scale = 0.8,
+                // A floor: a step, a block or a deck to stand on, and every
+                // other one a slab whose underside is off the ground, to
+                // walk under.
+                1 => {
+                    prism.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+                    if i % 2 == 0 {
+                        prism.base = snap(rng.gen_range(1.8..3.5));
+                        prism.top = prism.base + 0.3;
+                    } else {
+                        prism.top = snap(rng.gen_range(0.2..2.0));
+                    }
+                }
                 _ => {}
             }
             prisms.push(prism);
@@ -1476,7 +1796,10 @@ mod tests {
              # prism flags base top sight_scale n x z ...\n\
              # step from_x from_z to_x to_z radius -> x z deflected\n\
              # clear x z radius -> x z\n\
-             # sight ax ay az bx by bz -> blocked\n",
+             # sight ax ay az bx by bz -> blocked\n\
+             # stepat from_x from_z to_x to_z radius feet up -> x z deflected\n\
+             # top x z max_y -> top (none: no floor)\n\
+             # ceiling x z radius above -> underside (none: nothing over)\n",
         );
         for q in &prisms {
             write!(
@@ -1614,7 +1937,129 @@ mod tests {
             .unwrap();
             sights += 1;
         }
+
+        // Steps with a body's span (docs/design/standing_on_scenery.md): on
+        // foot from the ground or a top, in the air at any height.
+        let mut spanned = 0;
+        while spanned < 400 {
+            let start = p(rng.gen_range(-34.0..34.0), rng.gen_range(-34.0..34.0));
+            let feet = match rng.gen_range(0..4) {
+                0 => 0.0,
+                1 => o.stand_top(start, 10.0).unwrap_or(0.0),
+                _ => snap3(rng.gen_range(0.0..5.0)),
+            };
+            let up = if rng.gen_bool(0.5) { STEP_UP } else { 0.0 };
+            let span = Span { feet, up };
+            let from = if rng.gen_bool(0.9) {
+                o.clear_of_at(start, BODY_RADIUS, span)
+            } else {
+                start
+            };
+            let (dx, dz): (f32, f32) = (rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0));
+            let len = (dx * dx + dz * dz).sqrt();
+            if len < 0.05 {
+                continue;
+            }
+            let step: f32 = rng.gen_range(0.02..0.45);
+            let pieces = step / SUBSTEP;
+            if (pieces - pieces.round()).abs() < 0.01 {
+                continue;
+            }
+            let to = p(from.x + dx / len * step, from.z + dz / len * step);
+            let r = o.resolve_at(from, to, BODY_RADIUS, span);
+            let same = |n: Resolved| n.deflected == r.deflected && close(p(n.x, n.z), p(r.x, r.z));
+            let steady = nudges.iter().all(|(nx, nz)| {
+                same(o.resolve_at(
+                    p(from.x + nx, from.z + nz),
+                    p(to.x + nx, to.z + nz),
+                    BODY_RADIUS,
+                    span,
+                ))
+            }) && [-0.01f32, 0.01].iter().all(|df| {
+                same(o.resolve_at(
+                    from,
+                    to,
+                    BODY_RADIUS,
+                    Span {
+                        feet: feet + df,
+                        up,
+                    },
+                ))
+            });
+            if !steady || (!r.deflected && spanned % 2 == 0) {
+                continue;
+            }
+            writeln!(
+                out,
+                "stepat {:?} {:?} {:?} {:?} {:?} {:?} {:?} -> {:?} {:?} {}",
+                from.x,
+                from.z,
+                to.x,
+                to.z,
+                BODY_RADIUS,
+                feet,
+                up,
+                r.x,
+                r.z,
+                u8::from(r.deflected)
+            )
+            .unwrap();
+            spanned += 1;
+        }
+
+        let show = |v: Option<f32>| v.map_or("none".to_string(), |v| format!("{v:?}"));
+        let mut tops = 0;
+        while tops < 150 {
+            let at = p(rng.gen_range(-32.0..32.0), rng.gen_range(-32.0..32.0));
+            let max_y = snap3(rng.gen_range(0.0..6.0));
+            let t = o.stand_top(at, max_y);
+            let steady = nudges
+                .iter()
+                .all(|(nx, nz)| o.stand_top(p(at.x + nx, at.z + nz), max_y) == t)
+                && [-0.01f32, 0.01]
+                    .iter()
+                    .all(|d| o.stand_top(at, max_y + d) == t);
+            // Mostly points over a floor.
+            if !steady || (t.is_none() && tops % 4 != 0) {
+                continue;
+            }
+            writeln!(out, "top {:?} {:?} {:?} -> {}", at.x, at.z, max_y, show(t)).unwrap();
+            tops += 1;
+        }
+
+        let mut ceilings = 0;
+        while ceilings < 150 {
+            let at = p(rng.gen_range(-32.0..32.0), rng.gen_range(-32.0..32.0));
+            let above = snap3(rng.gen_range(0.0..4.0));
+            let c = o.ceiling(at, BODY_RADIUS, above);
+            let steady = nudges
+                .iter()
+                .all(|(nx, nz)| o.ceiling(p(at.x + nx, at.z + nz), BODY_RADIUS, above) == c)
+                && [-0.01f32, 0.01]
+                    .iter()
+                    .all(|d| o.ceiling(at, BODY_RADIUS, above + d) == c);
+            // Mostly points with something over them.
+            if !steady || (c.is_none() && ceilings % 4 != 0) {
+                continue;
+            }
+            writeln!(
+                out,
+                "ceiling {:?} {:?} {:?} {:?} -> {}",
+                at.x,
+                at.z,
+                BODY_RADIUS,
+                above,
+                show(c)
+            )
+            .unwrap();
+            ceilings += 1;
+        }
         out
+    }
+
+    /// A height to three places, as the fixtures' prisms are.
+    fn snap3(v: f32) -> f32 {
+        (v * 1000.0).round() / 1000.0
     }
 
     /// `data/obstacle_rule_fixtures.txt` is what the rule answers today. The
@@ -1664,6 +2109,75 @@ mod tests {
             z: -3.0,
         };
         assert_eq!(o.place(&ground, free).into_tuple(), free.into_tuple());
+    }
+
+    /// The walk soak's find of 2026-12-10: a body put down where it would
+    /// come to rest on a low step, under a deck too low over the step for its
+    /// head, is put somewhere else, even when asked with a height under the
+    /// ground (the step is then above that height, but the body is lifted
+    /// onto it the next tick all the same).
+    #[test]
+    fn a_body_is_not_put_where_it_would_be_lifted_into_a_deck() {
+        let o = Obstacles::from_prisms(&[
+            deck(0.0, -1.0, 2.0, 1.0, 9.0, 10.3),
+            deck(-1.0, -2.0, 3.0, 2.0, 12.2, 12.5),
+        ])
+        .unwrap();
+        let ground = super::super::terrain::Terrain::flat(20, 20.0, 10.0)
+            .with_obstacles(std::sync::Arc::new(o));
+        let put = ground.obstacles().place(
+            &ground,
+            Vec3f {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        );
+        let on_the_step = (0.0..=2.0).contains(&put.x) && (-1.0..=1.0).contains(&put.z);
+        assert!(!on_the_step, "put on the step under the deck: {put:?}");
+        assert_eq!(put.y, 10.0, "on the ground beside it: {put:?}");
+    }
+
+    /// A body put inside a solid at a cliff's foot is put on the ground it came
+    /// from, never on the ground above the cliff, even when that is nearer (the
+    /// zone's edge, measured 2026-12-10: the top of the cliff at the mountains'
+    /// foot is outside the zone). Flat ground at 0 to z = 0, a face of 30 m to
+    /// z = 10, a plateau at 30 beyond; a rock across the foot from z = -15 to
+    /// 10.5, so from z = -0.5 the plateau's free edge (11.4 m) is nearer than the
+    /// low ground's (14.9 m).
+    #[test]
+    fn a_body_put_out_of_a_rock_at_a_cliff_foot_is_not_put_on_the_cliff_top() {
+        let gs = 6;
+        let mut heights = vec![0.0; (gs + 1) * (gs + 1)];
+        for iz in 4..=gs {
+            for ix in 0..=gs {
+                heights[iz * (gs + 1) + ix] = 30.0;
+            }
+        }
+        let rock =
+            Obstacles::from_prisms(&[Prism::rect(-30.0, -15.0, 30.0, 10.5, -1.0, 40.0)]).unwrap();
+        let ground = super::super::terrain::Terrain::from_heights(gs, 10.0, [0.0; 3], 0.0, heights)
+            .unwrap()
+            .with_obstacles(std::sync::Arc::new(rock));
+        let put = ground.obstacles().place(
+            &ground,
+            Vec3f {
+                x: 0.0,
+                y: 0.0,
+                z: -0.5,
+            },
+        );
+        assert!(put.y < 1.0, "put on the cliff top: {put:?}");
+        assert!(
+            put.z < -15.0,
+            "put beside the rock on the low ground: {put:?}"
+        );
+        assert!(ground.walks_to(p(0.0, -0.5), p(put.x, put.z)));
+        assert!(
+            !ground.walks_to(p(0.0, -0.5), p(0.0, 11.0)),
+            "the face is no walk"
+        );
+        assert!(ground.walks_to(p(0.0, 11.0), p(0.0, -0.5)), "down it is");
     }
 
     #[test]

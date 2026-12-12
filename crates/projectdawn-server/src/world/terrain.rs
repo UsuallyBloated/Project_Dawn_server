@@ -14,7 +14,8 @@
 //! other can forget the trees and the walls.
 
 use super::connection::Vec3f;
-use super::obstacles::Obstacles;
+use super::obstacles::{Obstacles, BODY_HEIGHT, BODY_RADIUS, P2, STEP_UP};
+use super::water::Waters;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
@@ -38,6 +39,12 @@ pub const SLOPE_SLACK: f32 = 0.001;
 /// everything until creatures carry a height; the same at both ends, so sight
 /// is symmetric.
 pub const LOS_HEIGHT: f32 = 1.2;
+/// How near its feet a standable top must be for a body to be standing on
+/// it (`Terrain::deck_at`), metres: rounding.
+pub const DECK_EPS: f32 = 0.02;
+/// The longest piece `walks_to` takes along its line: a twentieth of the zone's
+/// 10 m cell, so no face is stepped over between two pieces.
+pub const WALK_PIECE: f32 = 0.5;
 /// A sight line this far under the ground still sees, so a cast along flat
 /// ground never fails on rounding.
 pub const LOS_TOLERANCE: f32 = 0.01;
@@ -66,6 +73,9 @@ pub struct Terrain {
     /// What stands on this ground (`with_obstacles`); nothing, for a terrain
     /// built on its own.
     obstacles: Arc<Obstacles>,
+    /// The still water lying on this ground (`with_waters`); none, for a
+    /// terrain built on its own.
+    waters: Arc<Waters>,
 }
 
 /// Where one tick of a player's movement ends (`Terrain::player_step`), and
@@ -135,7 +145,37 @@ impl Terrain {
             floor_y,
             heights,
             obstacles: Arc::new(Obstacles::empty()),
+            waters: Arc::new(Waters::empty()),
         })
+    }
+
+    /// The same ground with `waters` lying on it. The compiled ground carries
+    /// the compiled waters; a ground a test builds has none unless it asks.
+    pub fn with_waters(mut self, waters: Arc<Waters>) -> Self {
+        self.waters = waters;
+        self
+    }
+
+    /// The still water on this ground.
+    pub fn waters(&self) -> &Waters {
+        &self.waters
+    }
+
+    /// The level of the water over (x, z), where there is any (world/water.rs).
+    pub fn water_level(&self, x: f32, z: f32) -> Option<f32> {
+        self.waters.level_over(x, z, self.ground(x, z))
+    }
+
+    /// The height a floating body's feet ride at over (x, z): `Some` where the
+    /// water is swimming depth, `None` where it is waded or dry.
+    pub fn float_height(&self, x: f32, z: f32) -> Option<f32> {
+        self.waters.float_height(x, z, self.ground(x, z))
+    }
+
+    /// A river's current over (x, z), metres a second along x and z; nothing
+    /// off a river (world/water.rs).
+    pub fn current(&self, x: f32, z: f32) -> (f32, f32) {
+        self.waters.current_at(x, z, self.ground(x, z))
     }
 
     /// The same ground with `obstacles` standing on it: what the world runs
@@ -396,6 +436,39 @@ impl Terrain {
         }
     }
 
+    /// The floor under `(x, z)` for a body whose feet are at `y`: the higher
+    /// of the ground and the top of a standable solid there no more than `up`
+    /// over the feet (`Obstacles::stand_top`; docs/design/standing_on_scenery.md).
+    /// A body on foot asks with `STEP_UP` (it steps onto a stair), a body in
+    /// the air with nothing (it lands on a top it comes down onto, never one
+    /// above it). The ground for a point or a height that is not a number.
+    /// The shape of TrinityCore's `Map::GetHeight`: the floor is asked with
+    /// the body's own height in the question.
+    pub fn support(&self, x: f32, z: f32, y: f32, up: f32) -> f32 {
+        let ground = self.ground(x, z);
+        match self.obstacles.stand_top(P2::new(x, z), y + up) {
+            Some(top) if top > ground => top,
+            _ => ground,
+        }
+    }
+
+    /// `pos` on its floor (`support`).
+    pub fn support_vec(&self, pos: Vec3f, up: f32) -> Vec3f {
+        Vec3f {
+            x: pos.x,
+            y: self.support(pos.x, pos.z, pos.y, up),
+            z: pos.z,
+        }
+    }
+
+    /// The top of the standable solid a body with its feet at `y` over
+    /// `(x, z)` stands on, if it stands on one (within `DECK_EPS` of the
+    /// feet, and above the ground there): `None` on the ground.
+    pub fn deck_at(&self, x: f32, z: f32, y: f32) -> Option<f32> {
+        let top = self.obstacles.stand_top(P2::new(x, z), y + DECK_EPS)?;
+        (top >= y - DECK_EPS && top > self.ground(x, z)).then_some(top)
+    }
+
     /// Whether a player may step from `from` to `to` in one tick: the rise
     /// between the two grounds is at most the run times `tan(SLOPE_LIMIT_DEG)`,
     /// with `SLOPE_SLACK` of that for rounding, and a step that rises does not
@@ -423,6 +496,32 @@ impl Terrain {
         }
         let (gx, gz) = self.gradient(to.x, to.z);
         (gx * gx + gz * gz).sqrt() <= limit
+    }
+
+    /// Whether a body on the bare ground at `from` could walk to `to`: the
+    /// straight line between them, in pieces no longer than `WALK_PIECE`, each a
+    /// step `slope_ok` takes (downhill always, never up onto a face). Solids are
+    /// not asked: what asks is `Obstacles::place`, putting a body out of one, and
+    /// what it must not do is put the body somewhere its feet could not have
+    /// taken it, such as the top of the cliff at the mountains' foot (the
+    /// measurement of 2026-12-10: 41 of 237,947 bodies put inside a solid on
+    /// walkable ground were set on the mountains, 30 m or more up). Not finite:
+    /// never.
+    pub fn walks_to(&self, from: P2, to: P2) -> bool {
+        if !(from.x.is_finite() && from.z.is_finite() && to.x.is_finite() && to.z.is_finite()) {
+            return false;
+        }
+        let len = from.dist_to(to);
+        let pieces = ((len / WALK_PIECE).ceil() as usize).max(1);
+        let at = |k: usize| {
+            let s = k as f32 / pieces as f32;
+            Vec3f {
+                x: from.x + (to.x - from.x) * s,
+                y: 0.0,
+                z: from.z + (to.z - from.z) * s,
+            }
+        };
+        (0..pieces).all(|k| self.slope_ok(at(k), at(k + 1)))
     }
 
     /// The slope of the ground under a point, as (dh/dx, dh/dz): the plane of
@@ -519,6 +618,98 @@ impl Terrain {
             };
         }
         Step::taken(self.ground_vec(to))
+    }
+
+    /// One tick of a body's step on foot with the standable solids in it
+    /// (docs/design/standing_on_scenery.md). On the ground, onto ground, the
+    /// step is `player_step`'s. On a standable top, or onto one no more than
+    /// `STEP_UP` over the feet, it is a flat step (a top is level) onto the
+    /// footing there; one that would climb from a top onto ground more than
+    /// `STEP_UP` over the feet, or onto a face, is refused as a face is. The
+    /// plate's edge holds it either way. The result stands on its footing.
+    pub fn foot_step(&self, from: Vec3f, dx: f32, dz: f32) -> Step {
+        if !(dx.is_finite() && dz.is_finite()) {
+            return Step::taken(self.footing(from, from));
+        }
+        let (x, z) = self.hold_to_plate(from, from.x + dx, from.z + dz);
+        let on_top = self.deck_at(from.x, from.z, from.y).is_some();
+        let onto_top = self.top_within_step(from, x, z).is_some();
+        if !(on_top || onto_top) {
+            // Uphill the ground step is bent along the slope, so it can end
+            // on a top the straight step missed: it stands on it there, as
+            // the client's body does (the walk soak's find, 2026-12-10: a
+            // slide along a hillside onto a block's edge kept the body 0.2 m
+            // under the block's top).
+            let step = self.player_step(from, dx, dz);
+            return Step {
+                pos: self.footing(from, step.pos),
+                ..step
+            };
+        }
+        let to = Vec3f { x, y: from.y, z };
+        if !self.foot_step_ok(from, to) {
+            return Step {
+                pos: self.footing(from, from),
+                refused: true,
+            };
+        }
+        Step::taken(self.footing(from, to))
+    }
+
+    /// Whether a body on foot at `from` may stand at `to`'s XZ after a step:
+    /// onto a standable top within `STEP_UP` of its feet, yes; off a top,
+    /// onto ground no more than `STEP_UP` over its feet that is no face (or
+    /// any ground lower than its feet); on the ground, the slope rule.
+    pub fn foot_step_ok(&self, from: Vec3f, to: Vec3f) -> bool {
+        if self.top_within_step(from, to.x, to.z).is_some() {
+            return true;
+        }
+        if self.deck_at(from.x, from.z, from.y).is_some() {
+            let ground = self.ground(to.x, to.z);
+            if !(ground.is_finite() && from.y.is_finite()) {
+                return false;
+            }
+            if ground <= from.y {
+                return true;
+            }
+            let (gx, gz) = self.gradient(to.x, to.z);
+            let limit = slope_limit_tan() * (1.0 + SLOPE_SLACK);
+            return ground - from.y <= STEP_UP && (gx * gx + gz * gz).sqrt() <= limit;
+        }
+        self.slope_ok(from, to)
+    }
+
+    /// Whether a body on foot rising from `from` to `to` (both on their
+    /// footing) would put its head into the underside of a solid it was
+    /// walking under. A step up a slope or onto a top under a deck is not
+    /// taken then: the span a step is judged by is the body's before the
+    /// step, so the deck that cleared its head there would otherwise let the
+    /// head into it, and a jump from there would not see it as a ceiling
+    /// (the walk soak's find, 2026-12-10).
+    pub fn head_meets_underside(&self, from: Vec3f, to: Vec3f) -> bool {
+        to.y > from.y
+            && self
+                .obstacles
+                .ceiling(P2::new(to.x, to.z), BODY_RADIUS, from.y + BODY_HEIGHT)
+                .is_some_and(|underside| to.y + BODY_HEIGHT > underside)
+    }
+
+    /// `at`'s XZ on the footing a body on foot with its feet at `from.y`
+    /// finds there (`support`, stepping up `STEP_UP`).
+    pub fn footing(&self, from: Vec3f, at: Vec3f) -> Vec3f {
+        Vec3f {
+            x: at.x,
+            y: self.support(at.x, at.z, from.y, STEP_UP),
+            z: at.z,
+        }
+    }
+
+    /// The top of a standable solid over `(x, z)` that a body on foot at
+    /// `from` steps onto (no more than `STEP_UP` over its feet, above the
+    /// ground there).
+    fn top_within_step(&self, from: Vec3f, x: f32, z: f32) -> Option<f32> {
+        let top = self.obstacles.stand_top(P2::new(x, z), from.y + STEP_UP)?;
+        (top > self.ground(x, z)).then_some(top)
     }
 
     /// Whether `a` and `b`, each raised by `LOS_HEIGHT`, see each other: over
@@ -630,6 +821,7 @@ pub fn compiled() -> &'static Terrain {
     TERRAIN.get_or_init(|| {
         Terrain::parse(TERRAIN_TOML)
             .unwrap_or_else(|e| panic!("terrain.toml must be valid; fix the embedded file: {e}"))
+            .with_waters(Arc::clone(super::water::compiled()))
     })
 }
 
@@ -1319,5 +1511,72 @@ mod tests {
             Terrain::from_heights(1, 2.0, [0.0; 3], 0.0, vec![0.0, f32::NAN, 0.0, 0.0]).is_err()
         );
         assert!(Terrain::from_heights(1, 2.0, [0.0; 3], f32::NAN, vec![0.0; 4]).is_err());
+    }
+
+    /// The walk soak's find of 2026-12-10, on its own ground: a step up a
+    /// hillside aimed just past a block's edge is bent along the slope onto
+    /// the block, and the body stands on the block's top there (it was left
+    /// 0.2 m under it, on the ground the block stands in).
+    #[test]
+    fn a_step_bent_onto_a_top_stands_on_it() {
+        use crate::world::obstacles::{Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        let heights = vec![
+            17.0, 18.6, 17.0, 17.0, 21.8, 17.0, 21.0, 21.0, 21.0, 18.6, 17.0, 21.8, 17.0, 21.0,
+            21.0, 21.0, 18.6, 17.0, 17.0, 21.8, 17.0, 21.8, 17.0, 21.0, 21.0,
+        ];
+        let mut block = Prism::rect(18.25, -23.0, 23.75, -17.0, -1.0, 21.8);
+        block.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+        let t = Terrain::from_heights(4, 4.0, [12.0, 0.0, -20.0], 0.0, heights)
+            .unwrap()
+            .with_obstacles(std::sync::Arc::new(
+                Obstacles::from_prisms(&[block]).unwrap(),
+            ));
+        let from = Vec3f {
+            x: 20.0,
+            y: 21.610907,
+            z: -16.94546,
+        };
+        let (dx, dz) = (0.115484945, -0.04783543);
+        // Aimed off the block, at ground the body could walk on.
+        assert!(from.z + dz > -17.0);
+        let step = t.foot_step(from, dx, dz);
+        assert!(!step.refused);
+        assert!(
+            step.pos.z < -17.0,
+            "the slope did not bend the step onto the block"
+        );
+        assert_eq!(step.pos.y, 21.8, "not on the block's top: {:?}", step.pos);
+    }
+
+    /// The walk soak's second find of 2026-12-10: walking up a ramp under a
+    /// deck, the step whose feet would put the head into the deck's
+    /// underside is the one not taken. A step that keeps the head under it,
+    /// a step down, and a deck already in the body's span (a column, not a
+    /// ceiling) are not caught.
+    #[test]
+    fn a_step_up_under_a_deck_stops_before_the_head_meets_it() {
+        use crate::world::obstacles::{Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        // Rising 0.5 m a metre along x, from 0 at x = -2.
+        let row = [0.0, 1.0, 2.0];
+        let heights: Vec<f32> = (0..3).flat_map(|_| row).collect();
+        let mut deck = Prism::rect(-2.0, -2.0, 2.0, 2.0, 2.6, 2.9);
+        deck.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+        let t = Terrain::from_heights(2, 2.0, [0.0; 3], -10.0, heights)
+            .unwrap()
+            .with_obstacles(std::sync::Arc::new(
+                Obstacles::from_prisms(&[deck]).unwrap(),
+            ));
+        let on = |x: f32| t.ground_vec(at(x, 0.0));
+        let from = on(-0.9);
+        assert!((from.y - 0.55).abs() < 1e-4);
+        // Its head under the deck, and still under it after a short step.
+        assert!(!t.head_meets_underside(from, on(-0.82)));
+        // A step up to where the head would be 5 cm into it.
+        assert!(t.head_meets_underside(from, on(-0.7)));
+        // Down, never.
+        assert!(!t.head_meets_underside(on(-0.7), from));
+        // A body whose span the deck is already in meets it as a column,
+        // which the resolve handles; it is no ceiling to it.
+        assert!(!t.head_meets_underside(on(-0.7), on(-0.6)));
     }
 }

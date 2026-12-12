@@ -57,7 +57,9 @@ impl RoamMap {
         let floor: Vec<bool> = (0..gs * gs * 2)
             .map(|tri| {
                 let (x, z) = map.centre(tri);
-                fall::is_floor(terrain.gradient(x, z))
+                // Swimming-depth water is no floor to a land animal: nothing
+                // roams there and nothing is put there (world/water.rs).
+                fall::is_floor(terrain.gradient(x, z)) && terrain.float_height(x, z).is_none()
             })
             .collect();
         let Some(start) = map.triangle_at(from.0, from.1) else {
@@ -286,5 +288,38 @@ mod tests {
                 "({x}, {z}) is not in the triangle whose middle is ({cx}, {cz})"
             );
         }
+    }
+
+    /// Swimming-depth water is no floor to a land animal: the shallows are
+    /// roamed and the deep is not, so nothing wanders the bed of a lake and
+    /// nothing is put there.
+    #[test]
+    fn swimming_depth_is_never_roamable() {
+        // Dry ground at 10 m, a bank, a bed at 4 m; the water's level is 9 m.
+        let profile = [10.0, 10.0, 9.5, 8.0, 6.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0];
+        let mut heights = Vec::with_capacity(11 * 11);
+        for _ in 0..11 {
+            heights.extend_from_slice(&profile);
+        }
+        let lake = |level: f32| {
+            let waters = crate::world::water::Waters::new(vec![crate::world::water::Water {
+                name: "the test lake".into(),
+                center: [0.0, 0.0],
+                level,
+                radius: 10.0,
+            }])
+            .unwrap();
+            Terrain::from_heights(10, 2.0, [0.0; 3], 0.0, heights.clone())
+                .unwrap()
+                .with_waters(std::sync::Arc::new(waters))
+        };
+        let map = RoamMap::build(&lake(9.0), (-9.0, 0.5));
+        assert!(map.roamable(-9.0, 0.5), "dry ground");
+        assert!(map.roamable(-5.0, 0.5), "the shallows are waded");
+        assert!(!map.roamable(-2.5, 0.5), "swimming depth");
+        assert!(!map.roamable(5.0, 0.5), "the middle of the lake");
+        // The same ground with no water on it is roamed to the far side.
+        let dry = RoamMap::build(&lake(-50.0), (-9.0, 0.5));
+        assert!(dry.roamable(5.0, 0.5));
     }
 }

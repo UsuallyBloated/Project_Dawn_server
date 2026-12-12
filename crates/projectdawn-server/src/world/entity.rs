@@ -10,7 +10,7 @@
 //! launcher-mode client will be a render-only consumer (sub-task 2).
 
 use super::buffs::{ActiveBuff, BuffEffect};
-use super::obstacles::{BODY_RADIUS, P2};
+use super::obstacles::{Span, BODY_RADIUS, P2};
 use super::roam::{self, Roam};
 use super::roam_map::RoamMap;
 use super::{connection::Vec3f, zones::MobTemplate};
@@ -741,12 +741,34 @@ impl Entity {
     /// slope rule refused, a held one, and every step along a wall return
     /// false: the stuck clock starts on those, and the evade rule reads them
     /// as "not on a clear run at its target".
+    ///
+    /// A land creature never stands in swimming depth (world/water.rs). One
+    /// that finds itself there (a charm that ended out in a lake, where the
+    /// pet it was swam with its owner) is set down ashore before it takes a
+    /// step (`ashore`), and goes on from there the next tick. Held where it
+    /// was by its own rule, it evaded for `MOB_STUCK_SECS` and warped home.
     fn step_on(
         &mut self,
         terrain: &crate::world::terrain::Terrain,
         goal: Vec3f,
         step: f32,
     ) -> bool {
+        // (A creature on a bridge over the water is not in it.)
+        if !self.is_pet()
+            && terrain
+                .float_height(self.pos.x, self.pos.z)
+                .is_some_and(|float| self.pos.y <= float + 0.05)
+        {
+            let shore = Self::ashore(terrain, self.pos, self.spawn_pos);
+            if terrain.float_height(shore.x, shore.z).is_some() {
+                // Nowhere to go (its home is under water too): held, as any
+                // land creature at swimming depth is.
+                return false;
+            }
+            self.pos = shore;
+            self.detour = None;
+            return true;
+        }
         // Sine and cosine of the two turns tried.
         const TURNS: [(f32, f32); 2] = [
             (
@@ -761,8 +783,13 @@ impl Entity {
         let aim = P2::of(to);
         let want = from.dist_to(aim);
         let enough = want * crate::world::DETOUR_BELOW;
+        // Mobs and pets step up onto what a walker steps onto and walk under
+        // what a walker walks under (docs/design/standing_on_scenery.md);
+        // they never jump, so a top a body reaches only by jumping holds
+        // them below it (the stuck clock, the evade rule).
+        let span = Span::on_foot(self.pos.y);
         let walk = |to: P2| {
-            let r = obstacles.resolve(from, to, BODY_RADIUS);
+            let r = obstacles.resolve_at(from, to, BODY_RADIUS, span);
             (P2::new(r.x, r.z), r.deflected)
         };
 
@@ -778,7 +805,7 @@ impl Entity {
             } else {
                 from
             };
-            if obstacles.run_clear(from, ahead, BODY_RADIUS) {
+            if obstacles.run_clear_at(from, ahead, BODY_RADIUS, span) {
                 self.detour = None;
             }
         }
@@ -818,7 +845,7 @@ impl Entity {
                             P2::new(from.x + dx * cos - dz * s, from.z + dx * s + dz * cos);
                         let (got, _) = walk(turned);
                         if from.dist_to(got) >= enough {
-                            let cost = scout_way_round(obstacles, from, got, P2::of(goal));
+                            let cost = scout_way_round(obstacles, span, from, got, P2::of(goal));
                             if best.is_none_or(|(_, b)| cost < b - 1e-3) {
                                 best = Some((got, cost));
                             }
@@ -838,11 +865,65 @@ impl Entity {
             y: to.y,
             z: end.z,
         };
-        if !terrain.slope_ok(self.pos, to) {
+        // Water (world/water.rs): a land creature wades and does not swim.
+        // A step into swimming depth is refused as a step up a face is, so
+        // the stuck clock starts and the evade rule holds at a shore exactly
+        // as it holds below a cliff: the water is an escape and never a
+        // place to kill from. A pet is carried instead: it swims with its
+        // owner, riding at the floating height.
+        // On its footing there: the ground, or a top it stepped onto.
+        let footed = terrain.footing(self.pos, to);
+        let on_a_top = terrain.deck_at(footed.x, footed.z, footed.y).is_some();
+        if let Some(float) = terrain
+            .float_height(to.x, to.z)
+            .filter(|float| !(on_a_top && footed.y > *float))
+        {
+            if !self.is_pet() {
+                return false;
+            }
+            self.pos = Vec3f {
+                x: to.x,
+                y: float,
+                z: to.z,
+            };
+            return on_its_way;
+        }
+        if !terrain.foot_step_ok(self.pos, to) || terrain.head_meets_underside(self.pos, footed) {
             return false;
         }
-        self.pos = terrain.ground_vec(to);
+        self.pos = footed;
         on_its_way
+    }
+
+    /// Where a land creature found in swimming depth at `from` is set down:
+    /// the first ground out of swimming depth on the straight line to its
+    /// `home` (a lake is closed by its banks and nothing has its home in one,
+    /// so the line crosses a shore), stood there as every placement stands a
+    /// body (`Obstacles::place`: clear of solids, on the ground). `home`
+    /// itself when the line finds no such ground.
+    fn ashore(terrain: &crate::world::terrain::Terrain, from: Vec3f, home: Vec3f) -> Vec3f {
+        /// How far apart the line is looked at, metres, and how many times at
+        /// most (the zone is 4 km across).
+        const PROBE_M: f32 = 1.0;
+        const PROBES: u32 = 4096;
+        let dist = from.xz_distance_to(home);
+        if dist.is_finite() && dist > 0.0 {
+            for i in 1..=((dist / PROBE_M).ceil() as u32).min(PROBES) {
+                let t = (i as f32 * PROBE_M / dist).min(1.0);
+                let at = Vec3f {
+                    x: from.x + (home.x - from.x) * t,
+                    y: from.y,
+                    z: from.z + (home.z - from.z) * t,
+                };
+                if terrain.float_height(at.x, at.z).is_none() {
+                    let placed = terrain.obstacles().place(terrain, at);
+                    if terrain.float_height(placed.x, placed.z).is_none() {
+                        return placed;
+                    }
+                }
+            }
+        }
+        terrain.obstacles().place(terrain, home)
     }
 
     /// The stuck clock after a step toward `goal`, now `dist` away, was tried
@@ -1383,7 +1464,7 @@ impl Entity {
                     if self.stuck_too_long(moved, Some(owner_id), dist, now) {
                         // An owner it cannot reach (on a ledge): EQ's pets warp
                         // to their owner. Only to where the owner already is.
-                        self.pos = terrain.ground_vec(owner_pos);
+                        self.pos = terrain.support_vec(owner_pos, 0.0);
                         self.stuck = None;
                     }
                 } else {
@@ -1557,7 +1638,7 @@ impl Entity {
         if self.stuck_too_long(moved, None, dist, now) {
             // Home is up a face it came down: EQ's mobs warp home. The home
             // check next tick heals it and resets the fight.
-            self.pos = terrain.ground_vec(self.spawn_pos);
+            self.pos = terrain.support_vec(self.spawn_pos, 0.0);
             self.stuck = None;
         }
         false
@@ -1658,7 +1739,7 @@ impl Entity {
         // which is on the map, so the walk below starts from ground it can
         // leave.
         if !map.roamable(self.pos.x, self.pos.z) {
-            self.pos = terrain.ground_vec(self.spawn_pos);
+            self.pos = terrain.support_vec(self.spawn_pos, 0.0);
             walk = walk.rested();
         }
         if self.is_rooted() {
@@ -1758,7 +1839,12 @@ impl Entity {
         to: Vec3f,
     ) -> bool {
         let from = P2::of(self.pos);
-        let r = terrain.obstacles().resolve(from, P2::of(to), BODY_RADIUS);
+        let r = terrain.obstacles().resolve_at(
+            from,
+            P2::of(to),
+            BODY_RADIUS,
+            Span::on_foot(self.pos.y),
+        );
         let got = P2::new(r.x, r.z);
         if r.deflected && from.dist_to(got) < from.dist_to(P2::of(to)) * crate::world::DETOUR_BELOW
         {
@@ -1769,10 +1855,14 @@ impl Entity {
             y: to.y,
             z: got.z,
         };
-        if !map.roamable(to.x, to.z) || !terrain.slope_ok(self.pos, to) {
+        let footed = terrain.footing(self.pos, to);
+        if !map.roamable(to.x, to.z)
+            || !terrain.foot_step_ok(self.pos, to)
+            || terrain.head_meets_underside(self.pos, footed)
+        {
             return false;
         }
-        self.pos = terrain.ground_vec(to);
+        self.pos = footed;
         true
     }
 
@@ -1796,6 +1886,7 @@ impl Entity {
 /// between two such ways the one that ends nearer the goal costs less.
 fn scout_way_round(
     obstacles: &crate::world::obstacles::Obstacles,
+    span: Span,
     from: P2,
     first: P2,
     goal: P2,
@@ -1818,13 +1909,14 @@ fn scout_way_round(
         } else {
             p
         };
-        if obstacles.run_clear(p, ahead, BODY_RADIUS) {
+        if obstacles.run_clear_at(p, ahead, BODY_RADIUS, span) {
             return walked + left;
         }
-        let r = obstacles.resolve(
+        let r = obstacles.resolve_at(
             p,
             P2::new(p.x + dir.0 * STRIDE, p.z + dir.1 * STRIDE),
             BODY_RADIUS,
+            span,
         );
         let got = P2::new(r.x, r.z);
         let moved = p.dist_to(got);
@@ -3580,5 +3672,195 @@ mod tests {
         );
         let walk = e.roam.expect("a wanderer");
         assert!(walk.solo_until.is_none() && walk.goal.is_none());
+    }
+
+    // --- Water (world/water.rs) --------------------------------------------------
+
+    /// The lake of the movement tests: dry ground at 10 m in the west, a bank,
+    /// a bed at 4 m under water whose level is 9 m (swimming depth from about
+    /// x = -3.7), a face at the east.
+    fn lake() -> crate::world::terrain::Terrain {
+        let profile = [10.0, 10.0, 9.5, 8.0, 6.0, 4.0, 4.0, 4.0, 4.0, 12.0, 12.0];
+        let mut heights = Vec::with_capacity(11 * 11);
+        for _ in 0..11 {
+            heights.extend_from_slice(&profile);
+        }
+        let waters = crate::world::water::Waters::new(vec![crate::world::water::Water {
+            name: "the test lake".into(),
+            center: [0.0, 0.0],
+            level: 9.0,
+            radius: 10.0,
+        }])
+        .unwrap();
+        crate::world::terrain::Terrain::from_heights(10, 2.0, [0.0; 3], 0.0, heights)
+            .unwrap()
+            .with_waters(std::sync::Arc::new(waters))
+    }
+
+    /// A land mob chasing a swimmer wades and stops where the water deepens:
+    /// it never stands in swimming depth, the stuck clock runs there as below
+    /// a cliff, so after a second it is evading (the swimmer cannot hurt it),
+    /// and after `MOB_STUCK_SECS` it gives the swimmer up. The water is an
+    /// escape and never a place to kill from.
+    #[test]
+    fn a_land_mob_stops_at_swimming_depth_and_evades_there() {
+        let t = lake();
+        let start = Instant::now();
+        let swimmer: EntityId = 1;
+        let afloat = Vec3f {
+            x: 2.0,
+            y: 7.7,
+            z: 0.0,
+        };
+        let shore = Vec3f {
+            x: -9.0,
+            y: 10.0,
+            z: 0.0,
+        };
+        let mut e = Entity::from_spawn(0, shore, template(), start);
+        e.threat.insert(swimmer, 10.0);
+        e.target = Some(swimmer);
+        e.transition(EnemyState::Chase, start);
+        let targets = vec![(swimmer, afloat)];
+        let at_shore = until_stuck(&mut e, &targets, &[], &t, start);
+        assert!(
+            t.float_height(e.pos.x, e.pos.z).is_none() && e.pos.x > -5.5 && e.pos.x < -3.5,
+            "it waded in and stopped where the water deepens: {:?}",
+            e.pos
+        );
+        // Ticks at 20 Hz for `secs`, the mob never in swimming depth.
+        let run = |e: &mut Entity, secs: f32, from: Instant| {
+            let mut now = from;
+            for _ in 0..(secs / 0.05).round() as u32 {
+                now += Duration::from_millis(50);
+                let _ = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+                assert!(
+                    t.float_height(e.pos.x, e.pos.z).is_none(),
+                    "a land mob in swimming depth: {:?}",
+                    e.pos
+                );
+            }
+            now
+        };
+        let now = run(&mut e, crate::world::EVADE_GRACE_SECS + 0.3, at_shore);
+        assert!(e.is_evading(now), "held at the shore, it takes no damage");
+        run(&mut e, crate::world::MOB_STUCK_SECS, now);
+        assert!(
+            !matches!(e.state, EnemyState::Chase),
+            "it gave the swimmer up: {:?}",
+            e.state
+        );
+    }
+
+    /// A land mob that finds itself in swimming depth (a charm that ended out
+    /// in the lake) is set down on the first ground out of swimming depth on
+    /// the line to its home, and walks on from there; it used to stand in the
+    /// water, held by its own rule, until the stuck clock warped it home. A
+    /// pet in the same water is left where it swims, and a mob whose home is
+    /// under water too has nowhere to go and is held as before.
+    #[test]
+    fn a_land_mob_found_in_swimming_depth_is_set_down_ashore() {
+        let t = lake();
+        let start = Instant::now();
+        let home = Vec3f {
+            x: -9.0,
+            y: 10.0,
+            z: 0.0,
+        };
+        let middle = Vec3f {
+            x: 2.0,
+            y: 7.7,
+            z: 0.0,
+        };
+        let swimmer = Vec3f {
+            x: 4.0,
+            y: 7.7,
+            z: 3.0,
+        };
+        let mut mob = Entity::from_spawn(0, home, template(), start);
+        mob.pos = middle;
+        assert!(t.float_height(mob.pos.x, mob.pos.z).is_some());
+        assert!(mob.step_on(&t, swimmer, 0.25), "set ashore, it got on");
+        assert!(
+            t.float_height(mob.pos.x, mob.pos.z).is_none(),
+            "out of swimming depth: {:?}",
+            mob.pos
+        );
+        assert!(
+            mob.pos.x < -3.6 && mob.pos.x > -5.1 && mob.pos.z.abs() < 1e-3,
+            "at the shore on the line to its home, no further: {:?}",
+            mob.pos
+        );
+        assert!(
+            (mob.pos.y - t.ground(mob.pos.x, mob.pos.z)).abs() < 1e-3,
+            "standing on the ground there: {:?}",
+            mob.pos
+        );
+        // From the shore it is an ordinary land mob again: a step back at
+        // the swimmer is refused where the water deepens.
+        let shore = mob.pos;
+        for _ in 0..40 {
+            mob.step_on(&t, swimmer, 0.25);
+            assert!(t.float_height(mob.pos.x, mob.pos.z).is_none());
+        }
+        assert!(
+            mob.pos.xz_distance_to(shore) < 2.0,
+            "held at the shore: {:?}",
+            mob.pos
+        );
+
+        // A pet in the same water swims on.
+        let mut pet = Entity::from_spawn(1, home, template(), start);
+        pet.owner = Some(7);
+        pet.pos = middle;
+        pet.step_on(&t, swimmer, 0.25);
+        assert!(
+            t.float_height(pet.pos.x, pet.pos.z).is_some() && pet.pos.x > 2.0,
+            "the pet swam on: {:?}",
+            pet.pos
+        );
+
+        // A mob whose home is in the water too is held where it is.
+        let mut lost = Entity::from_spawn(2, middle, template(), start);
+        assert!(!lost.step_on(&t, swimmer, 0.25));
+        assert_eq!(
+            (lost.pos.x, lost.pos.y, lost.pos.z),
+            (middle.x, middle.y, middle.z)
+        );
+    }
+
+    /// A pet is carried: stepping into swimming depth it rides at the floating
+    /// height, where a land mob's step is refused.
+    #[test]
+    fn a_pet_swims_where_a_land_mob_does_not() {
+        let t = lake();
+        let start = Instant::now();
+        let edge = Vec3f {
+            x: -4.0,
+            y: 8.0,
+            z: 0.0,
+        };
+        let middle = Vec3f {
+            x: 2.0,
+            y: 7.7,
+            z: 0.0,
+        };
+        let mut mob = Entity::from_spawn(0, edge, template(), start);
+        let mut pet = Entity::from_spawn(1, edge, template(), start);
+        pet.owner = Some(7);
+        for _ in 0..40 {
+            mob.step_on(&t, middle, 0.25);
+            pet.step_on(&t, middle, 0.25);
+        }
+        assert!(
+            t.float_height(mob.pos.x, mob.pos.z).is_none(),
+            "the mob stays out of swimming depth: {:?}",
+            mob.pos
+        );
+        assert!(
+            (pet.pos.x - 2.0).abs() < 0.3 && (pet.pos.y - 7.7).abs() < 1e-3,
+            "the pet swam to the middle at the floating height: {:?}",
+            pet.pos
+        );
     }
 }

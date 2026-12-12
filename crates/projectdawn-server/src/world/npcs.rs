@@ -204,11 +204,8 @@ mod tests {
 
     #[test]
     fn range_gate_accepts_near_and_refuses_far() {
-        let at_banker = Vec3f {
-            x: 11.0,
-            y: 0.0,
-            z: -5.0,
-        };
+        // Where the banker stands, wherever the town's layout puts her.
+        let at_banker = lookup("thalia").expect("thalia").position();
         assert!(any_within_range("banker", at_banker).is_some());
 
         let dungeon = Vec3f {
@@ -250,17 +247,14 @@ mod tests {
 
     #[test]
     fn a_priced_item_nobody_stocks_is_sold_nowhere() {
-        let at_brom = Vec3f {
-            x: 8.0,
-            y: 0.0,
-            z: -5.0,
-        };
+        // Where Brom stands, wherever the town's layout puts him.
+        let at_brom = lookup("brom").expect("brom").position();
         assert_eq!(
             vendor_stocking_within_range("Bread Loaf", at_brom, |_| true).map(|n| n.id.as_str()),
             Some("brom")
         );
-        // Hadrik (x = -5) is within service range of the spawn, Brom is not
-        // the one who sells swords.
+        // Hadrik is within service range of the spawn; Brom is not the one who
+        // sells swords.
         assert!(vendor_stocking_within_range("Iron Short Sword", Vec3f::ZERO, |_| true).is_some());
         // The only vendor who stocks it refuses the buyer (faction): not for sale.
         assert!(

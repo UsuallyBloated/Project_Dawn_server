@@ -358,10 +358,32 @@ impl NetClient {
     #[signal]
     fn hunger_update(hunger_secs: f64, thirst_secs: f64, cap_secs: f64, drain_per_sec: f64);
 
+    /// PD_W0033 — the air the local player has left, of what its Swimming
+    /// skill gives it, in seconds. Sent on entering the world, about twice a
+    /// second while the air is not full, and when it fills or runs out. The
+    /// server keeps the air and deals the drowning; this only draws the bar.
+    #[signal]
+    fn breath_update(air_secs: f64, full_secs: f64);
+
+    /// PD_W0033 — the utility skills' scores (Swimming), parallel arrays of
+    /// (key, score), emitted right after `skill_progress_snapshot` on
+    /// entering the world. A separate signal so that one keeps its six
+    /// arguments.
+    #[signal]
+    fn utility_skill_snapshot(keys: PackedStringArray, scores: PackedInt32Array);
+
     /// A player you can see began a jump (never your own). The client
     /// plays a hop on that body; the server moves nobody for it.
     #[signal]
     fn player_jumped(id: i64);
+
+    /// PD_W0033 — what a player you can see is doing (never your own), as
+    /// the server works it out: "standing", "crouching", "sitting", "lying"
+    /// (a feign death), "swimming" or "flying". On a change, and after the
+    /// `entity_spawn` that shows you a player who is not standing. The pose
+    /// relay, the client repo's docs/design/pose_relay.md; cosmetic.
+    #[signal]
+    fn player_pose(id: i64, pose: GString);
 
     /// The memorized spell bar as the server holds it (index = gem, "" =
     /// empty); `seeded` false means the server holds none yet and the client
@@ -722,8 +744,17 @@ impl NetClient {
     /// Send a Move intent on the unreliable position channel. Server clamps
     /// `direction` to unit length and applies the speed cap; we just relay it.
     /// `yaw` is the body's facing (PD_W0029), relayed to peers as sent.
+    /// `crouching` (PD_W0033) is read by the server into the pose other
+    /// players see and nothing else.
     #[func]
-    fn send_move(&mut self, sequence: i64, direction: Vector3, jumping: bool, yaw: f32) -> bool {
+    fn send_move(
+        &mut self,
+        sequence: i64,
+        direction: Vector3,
+        jumping: bool,
+        yaw: f32,
+        crouching: bool,
+    ) -> bool {
         let msg = ClientWorldMsg::Move {
             sequence: sequence.max(0) as u32,
             direction: WireVec3 {
@@ -733,6 +764,7 @@ impl NetClient {
             },
             jumping,
             yaw,
+            crouching,
         };
         self.send_app(CHANNEL_POSITION, &msg)
     }
@@ -2005,6 +2037,15 @@ enum Incoming {
         weapon: Vec<(String, u32)>,
         armor: Vec<(String, u32)>,
         casting: Vec<(String, u32)>,
+        utility: Vec<(String, u32)>,
+    },
+    BreathUpdate {
+        air_secs: f32,
+        full_secs: f32,
+    },
+    PlayerPose {
+        id: i64,
+        pose: &'static str,
     },
     ChatMessage {
         speaker: String,
@@ -2890,10 +2931,29 @@ impl NetClient {
                         ],
                     );
                 }
+                Incoming::BreathUpdate {
+                    air_secs,
+                    full_secs,
+                } => {
+                    self.base_mut().emit_signal(
+                        "breath_update",
+                        &[
+                            (air_secs as f64).to_variant(),
+                            (full_secs as f64).to_variant(),
+                        ],
+                    );
+                }
+                Incoming::PlayerPose { id, pose } => {
+                    self.base_mut().emit_signal(
+                        "player_pose",
+                        &[id.to_variant(), GString::from(pose).to_variant()],
+                    );
+                }
                 Incoming::SkillProgressSnapshot {
                     weapon,
                     armor,
                     casting,
+                    utility,
                 } => {
                     let split =
                         |entries: &[(String, u32)]| -> (PackedStringArray, PackedInt32Array) {
@@ -2910,6 +2970,7 @@ impl NetClient {
                     let (wk, ws) = split(&weapon);
                     let (ak, asc) = split(&armor);
                     let (ck, cs) = split(&casting);
+                    let (uk, us) = split(&utility);
                     self.base_mut().emit_signal(
                         "skill_progress_snapshot",
                         &[
@@ -2920,6 +2981,10 @@ impl NetClient {
                             ck.to_variant(),
                             cs.to_variant(),
                         ],
+                    );
+                    self.base_mut().emit_signal(
+                        "utility_skill_snapshot",
+                        &[uk.to_variant(), us.to_variant()],
                     );
                 }
                 Incoming::ChatMessage {
@@ -3389,10 +3454,23 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
             weapon,
             armor,
             casting,
+            utility,
         } => Incoming::SkillProgressSnapshot {
             weapon,
             armor,
             casting,
+            utility,
+        },
+        ServerWorldMsg::BreathUpdate {
+            air_secs,
+            full_secs,
+        } => Incoming::BreathUpdate {
+            air_secs,
+            full_secs,
+        },
+        ServerWorldMsg::PlayerPose { id, pose } => Incoming::PlayerPose {
+            id: id as i64,
+            pose: pose.as_str(),
         },
         ServerWorldMsg::ChatMessage {
             speaker,

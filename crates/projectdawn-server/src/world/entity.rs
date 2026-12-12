@@ -277,6 +277,12 @@ pub struct Entity {
     /// is getting somewhere.
     pub stuck: Option<StuckClock>,
 
+    /// Where the stuck clock was last cleared by progress: the goal, its
+    /// distance then, and when. A clock that starts again on the same goal
+    /// within `MOB_STUCK_SECS` measures its progress from there, not from
+    /// wherever it was held again (`stuck_too_long`).
+    pub progress_mark: Option<(Option<EntityId>, f32, Instant)>,
+
     /// The way this entity is walking along something that held its step
     /// (`step_on`): a unit direction on the ground plane, `None` while its
     /// steps go as aimed. It keeps on that way until its run at its goal is
@@ -426,6 +432,7 @@ impl Entity {
             base_stats: PrimaryStats::default(),
             active_buffs: Vec::new(),
             stuck: None,
+            progress_mark: None,
             detour: None,
             roam: None,
         };
@@ -492,6 +499,7 @@ impl Entity {
             base_stats: base,
             active_buffs: Vec::new(),
             stuck: None,
+            progress_mark: None,
             detour: None,
             roam: None,
         }
@@ -737,6 +745,7 @@ impl Entity {
         self.state = new_state;
         self.state_entered_at = now;
         self.stuck = None;
+        self.progress_mark = None;
         self.detour = None;
     }
 
@@ -1036,8 +1045,11 @@ impl Entity {
         now: Instant,
     ) -> bool {
         if let Some(c) = self.stuck {
-            if c.goal != goal || dist <= c.start_dist - crate::world::STUCK_PROGRESS_M {
+            if c.goal != goal {
                 self.stuck = None;
+            } else if dist <= c.start_dist - crate::world::STUCK_PROGRESS_M {
+                self.stuck = None;
+                self.progress_mark = Some((goal, dist, now));
             }
         }
         if stride == Stride::Held {
@@ -1047,10 +1059,27 @@ impl Entity {
                     c.clean_since = None;
                 }
                 None => {
+                    // Held again soon after the last clock was cleared by
+                    // progress toward the same goal: progress counts from
+                    // the nearer of here and there. A mob held along a wall
+                    // that worked a metre closer, drifted back out and was
+                    // held again, a lap of a few seconds, cleared its clock
+                    // on every lap and never gave up (the mob fuzz's third
+                    // find, 2026-12-12).
+                    let start_dist = match self.progress_mark {
+                        Some((g, d, at))
+                            if g == goal
+                                && now.duration_since(at).as_secs_f32()
+                                    < crate::world::MOB_STUCK_SECS =>
+                        {
+                            dist.min(d)
+                        }
+                        _ => dist,
+                    };
                     self.stuck = Some(StuckClock {
                         since: now,
                         goal,
-                        start_dist: dist,
+                        start_dist,
                         last_refused: now,
                         clean_since: None,
                     })

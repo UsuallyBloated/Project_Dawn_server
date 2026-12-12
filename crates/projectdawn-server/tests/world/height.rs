@@ -940,3 +940,43 @@ async fn a_mob_below_a_crate_gives_up_on_a_player_on_its_top() {
         "the dummy came to the crate's foot: x = {westmost:.2}"
     );
 }
+
+/// A bridge's deck is a top a mob can walk under (its underside is over a head), so a
+/// mob chasing a player on the deck walks under them and can get no closer: its step is
+/// aimed straight up. It is held as below a face: it gives up after `MOB_STUCK_SECS`,
+/// walks home and heals. A deck 4 m square, its underside 2.5 m up and 0.3 m thick, on
+/// the flat plate; the Cleric on it Smites a dummy a GM spawns 7 m east. On the server
+/// before 2026-12-12 the dummy stood under the Cleric for good, neither evading nor
+/// giving up, open to anyone beside it (the mob soak's first find).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mob_under_a_bridge_gives_up_on_a_player_on_its_deck() {
+    use projectdawn_server::world::obstacles::{
+        Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK,
+    };
+    const DECK_UNDER: f32 = 2.5;
+    const DECK_TOP: f32 = 2.8;
+    let mut deck = Prism::rect(-2.0, Z - 2.0, 2.0, Z + 2.0, DECK_UNDER, DECK_TOP);
+    deck.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+    let h =
+        start_with_obstacles(Obstacles::from_prisms(&[deck]).expect("valid test obstacles")).await;
+    let run = nuke_from_a_lip(
+        &h,
+        "bridge",
+        (7.0, Z + 3.0),
+        (0.0, Z),
+        DECK_TOP - 0.05,
+        Some(DECK_TOP),
+        None,
+    )
+    .await;
+    let highest = assert_gave_up_and_went_home(&run);
+    assert!(
+        highest < 0.05,
+        "the dummy never stood on the deck: up to y = {highest:.2}"
+    );
+    let under = run
+        .positions
+        .iter()
+        .any(|(_, p)| p.x.abs() < 1.5 && (p.z - Z).abs() < 1.5);
+    assert!(under, "the dummy walked in under the deck");
+}

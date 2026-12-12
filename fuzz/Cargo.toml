@@ -46,3 +46,9 @@ bench = false
 
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "mob_chase"
+path = "fuzz_targets/mob_chase.rs"
+test = false
+doc = false

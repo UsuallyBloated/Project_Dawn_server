@@ -758,6 +758,14 @@ impl Obstacles {
         p
     }
 
+    /// `p` pushed clear of the solids near it that meet `span`: the push a
+    /// step's pieces use (`settle`), as far as the overlap and no further. Not
+    /// a placement search (`clear_of_at`), which looks round in rings and can
+    /// carry a body metres.
+    pub fn pushed_clear_at(&self, p: P2, radius: f32, span: Span) -> P2 {
+        self.settle(p, radius, PASSES, span)
+    }
+
     /// One step of a body of `radius` from `from` towards `to`: where it
     /// ends, and whether anything turned it aside or stopped it. With nothing
     /// near the step, the step is taken whole and `to` comes back untouched.

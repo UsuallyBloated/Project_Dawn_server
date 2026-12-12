@@ -28,6 +28,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod mobs;
+pub use mobs::{mob_chase, ChaseReport};
+
 const CLIENT: renet::ClientId = 1;
 
 /// Decode `data` as one client message, as the wire would, and handle it.

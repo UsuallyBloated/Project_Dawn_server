@@ -10,7 +10,7 @@
 //! launcher-mode client will be a render-only consumer (sub-task 2).
 
 use super::buffs::{ActiveBuff, BuffEffect};
-use super::obstacles::{Span, BODY_RADIUS, P2};
+use super::obstacles::{Span, BODY_RADIUS, FREE_SLACK, P2};
 use super::roam::{self, Roam};
 use super::roam_map::RoamMap;
 use super::{connection::Vec3f, zones::MobTemplate};
@@ -791,6 +791,10 @@ impl Entity {
             self.detour = None;
             return Stride::Clear;
         }
+        // A step whose share over the ground is less than this is aimed
+        // (nearly) straight up or down at its goal (`step_toward` is three
+        // dimensional): a goal it cannot get any closer to.
+        const STRAIGHT_UP: f32 = 0.05;
         // Sine and cosine of the two turns tried.
         const TURNS: [(f32, f32); 2] = [
             (
@@ -850,7 +854,16 @@ impl Entity {
         }
         if !found {
             let (direct, deflected) = walk(aim);
-            if !deflected || want <= 0.0 {
+            if want < step * STRAIGHT_UP {
+                // Its goal is (nearly) straight over or under it: under a
+                // bridge or an arch its target stands on, it can get no
+                // closer by any step. Held, so the stuck clock and the evade
+                // rule hold it as they hold one below a face; before, such a
+                // step was clear, and a mob stood under a player on a bridge
+                // for good, open to anyone beside it (the mob soak's find,
+                // 2026-12-12).
+                end = direct;
+            } else if !deflected {
                 end = direct;
                 // A held mob's step counts as a clear run only when the whole
                 // way to its goal is open (asked only while its stuck clock
@@ -927,6 +940,38 @@ impl Entity {
         }
         if !terrain.foot_step_ok(self.pos, to) || terrain.head_meets_underside(self.pos, footed) {
             return Stride::Held;
+        }
+        // Off a top more than a step over the ground below it: the top it
+        // leaves is a wall from down there, and the body's edge can still
+        // overlap it (its middle has left the top, not all of it). It slides
+        // clear by that overlap, with the push a step's pieces use, or the
+        // step is held. Left overlapping, its next step began inside a solid
+        // and was spent getting out by the placement search, which can carry
+        // a body metres (the mob soak's find, 2026-12-12: 1.5 m in a tick,
+        // round the far side of the deck it had stepped off).
+        let mut footed = footed;
+        let down = Span::on_foot(footed.y);
+        if footed.y < self.pos.y && !obstacles.is_free_at(P2::of(footed), BODY_RADIUS, down) {
+            let out = obstacles.pushed_clear_at(P2::of(footed), BODY_RADIUS, down);
+            let slid = terrain.footing(
+                self.pos,
+                Vec3f {
+                    x: out.x,
+                    y: footed.y,
+                    z: out.z,
+                },
+            );
+            if out.dist_to(P2::of(footed)) > BODY_RADIUS + FREE_SLACK
+                || !obstacles.is_free_at(out, BODY_RADIUS, Span::on_foot(slid.y))
+                || !terrain.foot_step_ok(self.pos, slid)
+                || terrain.head_meets_underside(self.pos, slid)
+                || terrain
+                    .float_height(slid.x, slid.z)
+                    .is_some_and(|float| slid.y <= float + 0.05)
+            {
+                return Stride::Held;
+            }
+            footed = slid;
         }
         self.pos = footed;
         stride

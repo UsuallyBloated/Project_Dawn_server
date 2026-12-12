@@ -448,6 +448,23 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// Chases the coverage-guided fuzzer found breaking a rule, each played
+    /// again in every `cargo test` once its fault was fixed.
+    #[test]
+    fn the_chases_the_fuzzer_found_keep_the_rules() {
+        // A mob beside a crate whose top is a step over the spot, the ground
+        // falling away toward it: each step was pushed straight back where
+        // it began and judged clear, so the mob stood there for good,
+        // neither giving up nor evading (2026-12-12).
+        const FOUND: [&[u8]; 1] = [&[
+            0x00, 0x52, 0x09, 0x00, 0x00, 0x01, 0x29, 0x00, 0xc9, 0xfe, 0xff, 0xff, 0xff, 0x09,
+            0x7c, 0x50, 0x21,
+        ]];
+        for bytes in FOUND {
+            super::mob_chase(bytes);
+        }
+    }
+
     /// Random chases (above) through a mob's real AI step: in every tick of
     /// every one the mob is out of every solid and every water it cannot
     /// wade, on a floor it stepped onto, swinging only within reach, never

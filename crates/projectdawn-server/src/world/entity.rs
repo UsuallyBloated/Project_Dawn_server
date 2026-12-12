@@ -973,6 +973,16 @@ impl Entity {
             }
             footed = slid;
         }
+        // A step that ends where it began went nowhere, however it was
+        // judged on the way: held, so the stuck clock starts. A slide off a
+        // top can push a body straight back to where it stood (a crate
+        // whose top is a step over the spot, with the ground falling away
+        // toward it: the top is a floor from here and a wall a stride on),
+        // and a "clear" step that never moved left a mob there for good,
+        // neither giving up nor evading (the mob fuzz's find, 2026-12-12).
+        if stride != Stride::Held && from.dist_to(P2::of(footed)) < enough {
+            stride = Stride::Held;
+        }
         self.pos = footed;
         stride
     }

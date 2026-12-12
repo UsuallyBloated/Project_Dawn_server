@@ -151,6 +151,7 @@ fn move_body(
     {
         conn.vertical = fall::jump(before.y);
         conn.is_sitting = false;
+        conn.jump_taken = true;
     }
     if conn.hp <= 0.0 || conn.death_processed {
         // The dead lie on the ground where they are (the death lock holds
@@ -546,7 +547,7 @@ pub(in crate::world) fn run_body_step(
 
 pub(super) fn run_movement(
     world: &mut WorldState,
-    _q: &mut Intents,
+    q: &mut Intents,
     now: Instant,
     dt: f32,
     in_world_recipients_now: &[ClientId],
@@ -717,6 +718,32 @@ pub(super) fn run_movement(
                 handlers::send_entity_despawn(&mut *server, *mover_id, peer_entity);
             }
         }
+    }
+
+    // 5c. The jump relay: one PlayerJumped for each jump the step above
+    //     took (never one it turned down), at most one per jumper per
+    //     JUMP_RELAY_MIN_INTERVAL, to the in-world players who can see the
+    //     jumper (the AOI view, the same audience as the jumper's Position
+    //     fan; a jump is seen, not heard: the user's "jump check" on someone
+    //     far off, 2026-10-29), never to the jumper. The cue starts peers'
+    //     jump animation; the arc itself reaches them in the Positions. Run
+    //     after 5b, so the view is the jumper's cell as of this tick.
+    let jumpers: Vec<(ClientId, u64, (i32, i32))> = connections
+        .iter_mut()
+        .filter(|(id, c)| c.ready && !q.to_disconnect.contains(id))
+        .filter_map(|(id, c)| {
+            c.take_jump_relay(now)
+                .then_some((*id, c.char_id as u64, c.aoi_cell))
+        })
+        .collect();
+    for (jumper_id, jumper_entity, cell) in jumpers {
+        let visible = aoi.entities_visible_from(cell);
+        let recipients: Vec<ClientId> = connections
+            .iter()
+            .filter(|(id, c)| **id != jumper_id && c.in_world && visible.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        handlers::fan_out_player_jumped(&mut *server, &recipients, jumper_entity);
     }
 }
 
@@ -1608,6 +1635,10 @@ mod tests {
         conn.jump_wanted = true;
         tick(&mut server, &mut conn, &terrain, Instant::now());
         assert!(!conn.jump_wanted && conn.vertical.vy <= 0.0 && conn.pos.y < 5.0);
+        assert!(
+            !conn.jump_taken,
+            "a jump turned down is not marked for the relay"
+        );
         // From the ground: up at the jump's speed, the fall measured from
         // the top of the jump and not from the ground it left.
         let (mut server, mut conn) = walker(30.0);
@@ -1619,6 +1650,11 @@ mod tests {
             // at: the top of the jump once it is past it.
             let reached = top;
             tick(&mut server, &mut conn, &terrain, began + TICK_DT * n);
+            assert_eq!(
+                std::mem::take(&mut conn.jump_taken),
+                n == 0,
+                "tick {n}: the jump taken, and only it, is marked for the relay"
+            );
             if conn.vertical.airborne {
                 assert!(
                     conn.vertical.from_y >= reached - 1e-6,

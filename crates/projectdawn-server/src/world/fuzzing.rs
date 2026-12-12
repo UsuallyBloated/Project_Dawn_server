@@ -1389,6 +1389,14 @@ on {terrain:?}"
             "a position that is not a number, {}",
             what()
         );
+        // The relay cues peers for the jumps the step marks taken, so the
+        // mark is the jump this walk says the body takes, and no other.
+        assert_eq!(
+            std::mem::take(&mut self.conn.jump_taken),
+            jumps,
+            "the step's jump mark disagrees with the jump the body takes, {}",
+            what()
+        );
         if on_plate_before {
             assert!(
                 terrain.on_plate(after.x, after.z),

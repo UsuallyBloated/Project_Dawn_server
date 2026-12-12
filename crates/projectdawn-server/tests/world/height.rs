@@ -575,7 +575,8 @@ struct FaceRun {
 const SECOND_STRIKE: Duration = Duration::from_secs(7);
 
 /// A GM watcher at `watch` spawns a passive dummy (aggro 0.5, speed 3, 500 HP) beside
-/// itself; a level 5 Cleric seeded at `lip`, at least `lip_y` up, Smites it, and Smites
+/// itself; a level 5 Cleric seeded at `lip` (saved at `seed_y` up when given, so its
+/// login stands it on a top there), at least `lip_y` up, Smites it, and Smites
 /// it again `SECOND_STRIKE` later, while it is held; a Warrior seeded at `warrior_at`,
 /// if given, swings at it then too. Every client is serviced every tick for 26 s, with
 /// a heartbeat every 2 s (the run outlasts the server's 10 s heartbeat timeout).
@@ -585,6 +586,7 @@ async fn nuke_from_a_lip(
     watch: (f32, f32),
     lip: (f32, f32),
     lip_y: f32,
+    seed_y: Option<f32>,
     warrior_at: Option<(f32, f32)>,
 ) -> FaceRun {
     let (mut a, _) = gm_at_xz(h, &format!("{user}w"), "Warrior", 1, watch.0, watch.1).await;
@@ -598,6 +600,15 @@ async fn nuke_from_a_lip(
     .await;
     set_char_level(&h.db_url, b_char_id, 5).await;
     seed_position(&h.db_url, b_char_id, lip.0, lip.1).await;
+    if let Some(y) = seed_y {
+        let pool = db::open(&h.db_url).await.expect("open pool");
+        sqlx::query("UPDATE characters SET pos_y = ?1 WHERE id = ?2")
+            .bind(y)
+            .bind(b_char_id)
+            .execute(&pool)
+            .await
+            .expect("seed the height");
+    }
     let b_token = request_world_token(&h.auth_url, &b_session, b_char_id).await;
     let mut b = WorldClient::start(b_token, &b_session, b_char_id).await;
     b.pump_for(Duration::from_millis(300)).await;
@@ -791,6 +802,7 @@ async fn a_mob_at_a_face_gives_up_and_walks_home() {
         (-45.0, Z),
         (-60.5, Z),
         14.9,
+        None,
         Some((-53.8, Z + 0.8)),
     )
     .await;
@@ -836,7 +848,16 @@ async fn a_mob_below_the_plateau_ramp_gives_up_on_a_player_on_its_edge() {
     // z = -421, the dummy at -424. The perch is low enough on the ramp that the dummy
     // is inside Smite's 30 m (the rolling ground of 2026-11-16 lifted the wall to
     // about 23 m here, about 30 m at the perch's old z = -408, out of reach).
-    let run = nuke_from_a_lip(&h, "ramp", (1435.0, -421.0), (1450.1, -422.0), 30.0, None).await;
+    let run = nuke_from_a_lip(
+        &h,
+        "ramp",
+        (1435.0, -421.0),
+        (1450.1, -422.0),
+        30.0,
+        None,
+        None,
+    )
+    .await;
     let highest = assert_gave_up_and_went_home(&run);
     // The perch itself: the ramp's edge sees the wall's foot, so the second Smite
     // reaches the evade rule (on the plateau's own cliff the lip cannot see the
@@ -864,5 +885,58 @@ async fn a_mob_below_the_plateau_ramp_gives_up_on_a_player_on_its_edge() {
     assert!(
         eastmost > 1438.5,
         "the dummy reached the foot of the wall: x = {eastmost:.2}"
+    );
+}
+
+/// Every solid in a body's way is a floor (rule A11, 2026-12-11), so a crate is a perch:
+/// a player on one stands out of a mob's reach (a mob reaches 1.8 m, in three
+/// dimensions, and never jumps). The perch is a way out of a fight and never a free kill:
+/// the mob held at the crate's foot evades (a hit on it lands nothing) and gives up after
+/// `MOB_STUCK_SECS`, walks home and heals there, as below a face. A crate 2 m square and
+/// 2.6 m high (higher than a jump, so only a seeded login stands the Cleric on it) on the
+/// flat plate; the Cleric on its top Smites a dummy a GM spawns 7 m east of it. On the
+/// server before 2026-12-12 the dummy circled the crate for good: each lap it swung wide
+/// at a corner, ran back in clear for a second and its stuck clock started over, so it
+/// never gave up and never healed, and the Cleric could chip it down at no risk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mob_below_a_crate_gives_up_on_a_player_on_its_top() {
+    use projectdawn_server::world::obstacles::{
+        Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK,
+    };
+    const CRATE_TOP: f32 = 2.6;
+    let mut crate_box = Prism::rect(-1.0, Z - 1.0, 1.0, Z + 1.0, 0.0, CRATE_TOP);
+    crate_box.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+    let h =
+        start_with_obstacles(Obstacles::from_prisms(&[crate_box]).expect("valid test obstacles"))
+            .await;
+    // A dev spawn lands 3 m in front of the GM (yaw 0 faces -z): the dummy at (8, Z).
+    let run = nuke_from_a_lip(
+        &h,
+        "crate",
+        (8.0, Z + 3.0),
+        (0.0, Z),
+        CRATE_TOP - 0.05,
+        Some(CRATE_TOP),
+        None,
+    )
+    .await;
+    assert!(
+        run.home.x > 6.0 && run.home.y.abs() < 0.05,
+        "the dummy spawned east of the crate, on the ground: {:?}",
+        run.home
+    );
+    let highest = assert_gave_up_and_went_home(&run);
+    let westmost = run
+        .positions
+        .iter()
+        .map(|(_, p)| p.x)
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        highest < 0.05,
+        "the dummy never stood on the crate: up to y = {highest:.2}"
+    );
+    assert!(
+        westmost < 2.0,
+        "the dummy came to the crate's foot: x = {westmost:.2}"
     );
 }

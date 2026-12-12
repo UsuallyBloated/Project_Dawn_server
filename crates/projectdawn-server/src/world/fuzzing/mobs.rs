@@ -453,13 +453,21 @@ mod tests {
     #[test]
     fn the_chases_the_fuzzer_found_keep_the_rules() {
         // A mob beside a crate whose top is a step over the spot, the ground
-        // falling away toward it: each step was pushed straight back where
-        // it began and judged clear, so the mob stood there for good,
-        // neither giving up nor evading (2026-12-12).
-        const FOUND: [&[u8]; 1] = [&[
-            0x00, 0x52, 0x09, 0x00, 0x00, 0x01, 0x29, 0x00, 0xc9, 0xfe, 0xff, 0xff, 0xff, 0x09,
-            0x7c, 0x50, 0x21,
-        ]];
+        // falling away toward it: each step was slid straight back where it
+        // began and judged clear, so the mob stood there for good, neither
+        // giving up nor evading (2026-12-12).
+        // The same crate a step over the spot, three steps toward the target
+        // and a fourth slid back past the start: a loop of clear steps.
+        const FOUND: [&[u8]; 2] = [
+            &[
+                0x00, 0x52, 0x09, 0x00, 0x00, 0x01, 0x29, 0x00, 0xc9, 0xfe, 0xff, 0xff, 0xff, 0x09,
+                0x7c, 0x50, 0x21,
+            ],
+            &[
+                0x91, 0x4c, 0xf2, 0x00, 0x19, 0xff, 0x5a, 0x19, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xbc, 0x09, 0x7e, 0x49, 0x4d, 0x30, 0x3b,
+            ],
+        ];
         for bytes in FOUND {
             super::mob_chase(bytes);
         }

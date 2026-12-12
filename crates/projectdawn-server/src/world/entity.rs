@@ -961,7 +961,22 @@ impl Entity {
                     z: out.z,
                 },
             );
-            if out.dist_to(P2::of(footed)) > BODY_RADIUS + FREE_SLACK
+            // The slide must leave the body further along its aim than a
+            // real step goes, or the step is not taken: a slide can push a
+            // body back where it stood, or past it, beside a crate whose
+            // top is a step over the spot with the ground falling away
+            // toward it (a floor from here, a wall a stride on). Taken, the
+            // step was judged clear and went nowhere, or round a loop of a
+            // few ticks back to its start, so no stuck clock ever ran and
+            // the mob stood there for good, neither giving up nor evading
+            // (the mob fuzz's two finds, 2026-12-12).
+            let along = if want > 0.0 {
+                ((out.x - from.x) * (aim.x - from.x) + (out.z - from.z) * (aim.z - from.z)) / want
+            } else {
+                0.0
+            };
+            if along < enough
+                || out.dist_to(P2::of(footed)) > BODY_RADIUS + FREE_SLACK
                 || !obstacles.is_free_at(out, BODY_RADIUS, Span::on_foot(slid.y))
                 || !terrain.foot_step_ok(self.pos, slid)
                 || terrain.head_meets_underside(self.pos, slid)
@@ -972,16 +987,6 @@ impl Entity {
                 return Stride::Held;
             }
             footed = slid;
-        }
-        // A step that ends where it began went nowhere, however it was
-        // judged on the way: held, so the stuck clock starts. A slide off a
-        // top can push a body straight back to where it stood (a crate
-        // whose top is a step over the spot, with the ground falling away
-        // toward it: the top is a floor from here and a wall a stride on),
-        // and a "clear" step that never moved left a mob there for good,
-        // neither giving up nor evading (the mob fuzz's find, 2026-12-12).
-        if stride != Stride::Held && from.dist_to(P2::of(footed)) < enough {
-            stride = Stride::Held;
         }
         self.pos = footed;
         stride

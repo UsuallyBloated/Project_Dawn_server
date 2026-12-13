@@ -23,7 +23,7 @@
 use super::{roam_map::RoamMap, terrain::Terrain};
 use std::collections::VecDeque;
 
-/// How far past the last landable cell a rider may fly, in cells (80 m on
+/// How far past the last landable cell a rider may fly, in cells (120 m on
 /// the zone's 10 m cells): room to turn at a cliff's foot and to cross a
 /// ridge whose crest no foot reaches.
 pub const FLY_MARGIN_CELLS: usize = 12;

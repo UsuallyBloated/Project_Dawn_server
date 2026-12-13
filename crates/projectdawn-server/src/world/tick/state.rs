@@ -344,8 +344,6 @@ pub(super) struct BankMoveItemI {
     pub(super) to_cursor: bool,
 }
 
-/// One tick's queues, filled by the message drain (step 3) and emptied by the
-/// steps that apply them.
 /// A rider's request (player flight, `mounts.rs`): a flying mount item used
 /// (getting on, or off when it is the mount ridden), or a `Dismount`.
 pub(super) enum MountRequest {
@@ -358,6 +356,8 @@ pub(super) enum MountRequest {
     },
 }
 
+/// One tick's queues, filled by the message drain (step 3) and emptied by the
+/// steps that apply them.
 #[derive(Default)]
 pub(super) struct Intents {
     pub(super) to_disconnect: Vec<ClientId>,

@@ -139,12 +139,7 @@ pub(super) fn apply_pet_commands(world: &mut WorldState, q: &mut Intents, now: I
                             Some(t_owner) => {
                                 let t_cid = t_owner as ClientId;
                                 match (connections.get(&owner_cid), connections.get(&t_cid)) {
-                                    (Some(a), Some(b)) => combat::can_attack(
-                                        a,
-                                        b,
-                                        a.zone.as_deref(),
-                                        b.zone.as_deref(),
-                                    ),
+                                    (Some(a), Some(b)) => combat::can_attack_pet_of(a, b),
                                     _ => false,
                                 }
                             }

@@ -229,6 +229,13 @@ pub async fn run(
         roam_map_share = %format_args!("{:.1}%", roam_map.share() * 100.0),
         "wandering wildlife"
     );
+    // Player flight (world/flight_map.rs): built here, at boot, so the first
+    // rider of the day does not stall a tick for everyone while the flood
+    // runs (a review finding, 2026-12-12).
+    tracing::info!(
+        flyable_share = %format_args!("{:.1}%", terrain.flight_map().flyable_share() * 100.0),
+        "flight map"
+    );
 
     // Corpse / resurrection Slice 1 — server-owned player corpses (persisted
     // LootBags). Load every persisted corpse BEFORE the loop (so before any login

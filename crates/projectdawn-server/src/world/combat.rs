@@ -55,6 +55,15 @@ pub fn can_attack(
         && !target.is_flying()
 }
 
+/// Whether `attacker` may strike a pet `owner` owns: `can_attack` with the
+/// owner's flight left out, since the pet stands on the ground whether or not
+/// its owner rides (a review finding, 2026-12-12: with the owner's flight
+/// counted, a rider's pet could not be touched in PvP). The attacker must
+/// still be on the ground: nobody fights from the air.
+pub fn can_attack_pet_of(attacker: &PerConnection, owner: &PerConnection) -> bool {
+    attacker.pvp_override_on && owner.pvp_override_on && !attacker.is_flying()
+}
+
 // Mirrors of `autoloads/combat.gd` constants. Keep in lockstep.
 const CRIT_PER_DEX: f32 = 0.003;
 const CRIT_MAX: f32 = 0.30;

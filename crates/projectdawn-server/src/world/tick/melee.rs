@@ -216,16 +216,7 @@ pub(super) fn apply_active_skills(
                                         Err("You cannot attack your own pet.")
                                     }
                                     Some(owner) => match connections.get(&(owner as ClientId)) {
-                                        Some(o)
-                                            if combat::can_attack(
-                                                user,
-                                                o,
-                                                user_zone.as_deref(),
-                                                o.zone.as_deref(),
-                                            ) =>
-                                        {
-                                            Ok(())
-                                        }
+                                        Some(o) if combat::can_attack_pet_of(user, o) => Ok(()),
                                         _ => Err("Unable to attack that target."),
                                     },
                                 }
@@ -975,9 +966,7 @@ pub(super) fn apply_attacks(
                         false // attacking your own pet — defensive guard
                     } else {
                         match (connections.get(&attacker_cid), connections.get(&owner_cid)) {
-                            (Some(a), Some(o)) => {
-                                combat::can_attack(a, o, a.zone.as_deref(), o.zone.as_deref())
-                            }
+                            (Some(a), Some(o)) => combat::can_attack_pet_of(a, o),
                             _ => false,
                         }
                     };

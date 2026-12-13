@@ -1,7 +1,8 @@
 //! Player flight (the client repo's docs/design/player_flight.md): a plain account uses a
 //! flying mount's item and the server flies them, the rider and the players in view told
 //! the mount; a rider is let down only near the ground; a rider who drops the mount's item
-//! in the air falls; a quick second mount waits. Every test here fails on the server before
+//! in the air is set down at their landing spot and pays for the height; a quick second
+//! mount waits. Every test here fails on the server before
 //! player flight, where a mount item was eaten or refused.
 
 use crate::common::*;
@@ -151,17 +152,39 @@ async fn a_rider_takes_to_the_air_on_a_mount_and_lands_near_the_ground() {
         "on foot again"
     );
 
-    // On again; up 6 m; the feather dropped in the air: off, and a fall.
+    // On again; up some 6.5 m; the feather dropped in the air: off, set down on the
+    // last spot the rider could have been let down on (here, the ground under them),
+    // and charged the fall from their height (a few points). Never a fall from where
+    // they were, which a body could steer onto a perch.
     tokio::time::sleep(Duration::from_millis(2_100)).await;
     a.send_use_consumable_base(0);
     until_says(&mut a, "You climb onto").await;
     steer(&mut a, &mut seq, UP, 8).await;
     a.send_drop_item("base", 0, 1);
-    let msgs = until_says(&mut a, "Your mount is gone, and you fall!").await;
+    let msgs = until_says(&mut a, "You hit the ground hard").await;
+    assert!(says(&msgs, "Your mount is gone, and you fall!"), "{msgs:?}");
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            ServerWorldMsg::HealthUpdate { id, hp, max_hp } if *id == a_char_id as u64 && *hp < *max_hp
+        )),
+        "the height cost hit points: {msgs:?}"
+    );
     assert_eq!(mounts_of(&msgs, a_char_id), vec![(String::new(), 0.0)]);
-    a.pump_for(Duration::from_millis(1_500)).await;
+    let put_down = msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerWorldMsg::Teleport { pos } => Some(*pos),
+            _ => None,
+        })
+        .expect("set down at the landing spot");
+    assert!(
+        put_down.y.abs() < 0.05 && put_down.x.abs() < 0.5 && (put_down.z - 80.0).abs() < 0.5,
+        "set down on the ground under the rider: {put_down:?}"
+    );
+    a.pump_for(Duration::from_millis(500)).await;
     let landed = own_position_now(&mut a, a_char_id).await;
-    assert!(landed.y.abs() < 0.05, "fell to the ground: {landed:?}");
+    assert!(landed.y.abs() < 0.05, "on the ground: {landed:?}");
 }
 
 /// A newcomer who arrives while a rider is in the air is shown the mount with the spawn.

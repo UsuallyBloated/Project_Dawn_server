@@ -423,14 +423,14 @@ pub enum Outcome {
         requester: ClientId,
         height: f32,
     },
-    /// GM flight (`GmCommand` `fly <m/s>` / `fly off`), dev-gated and audited
-    /// in the handler: `Some(speed)` takes to the air or changes speed,
-    /// `None` lets go. The tick loop applies it, since the takeoff wipes the
-    /// flier from every mob's hate (docs/design/handoff_gm_flight.md).
     /// Player flight: get off the mount ridden (`tick/mounts.rs` decides).
     DismountIntent {
         requester: ClientId,
     },
+    /// GM flight (`GmCommand` `fly <m/s>` / `fly off`), dev-gated and audited
+    /// in the handler: `Some(speed)` takes to the air or changes speed,
+    /// `None` lets go. The tick loop applies it, since the takeoff wipes the
+    /// flier from every mob's hate (docs/design/handoff_gm_flight.md).
     FlyIntent {
         requester: ClientId,
         speed: Option<f32>,
@@ -2590,10 +2590,6 @@ pub fn handle_message(
             Outcome::Continue
         }
 
-        // The other ~30 ClientWorldMsg variants land in later tracks.
-        // Unknown-but-decoded messages: ignore, don't kick. Unknown-and-
-        // failed-to-decode messages don't reach here (decode error is
-        // logged in tick/intake.rs).
         // Player flight (docs/design/player_flight.md in the client repo):
         // getting off. The mount step checks the height and the ground.
         ClientWorldMsg::Dismount => {
@@ -2605,6 +2601,10 @@ pub fn handle_message(
             }
         }
 
+        // The other ~30 ClientWorldMsg variants land in later tracks.
+        // Unknown-but-decoded messages: ignore, don't kick. Unknown-and-
+        // failed-to-decode messages don't reach here (decode error is
+        // logged in tick/intake.rs).
         ClientWorldMsg::InspectPlayer { target_char_id } => {
             if !conn.in_world {
                 return Outcome::Continue;

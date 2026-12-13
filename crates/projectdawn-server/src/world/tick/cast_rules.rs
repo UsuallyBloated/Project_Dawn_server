@@ -279,8 +279,10 @@ fn resolve_cast_target(
             // and never the caster's own.
             if let Some(owner_id) = e.owner {
                 let owner_cid = owner_id as ClientId;
-                let allowed =
-                    owner_cid != caster_cid && connections.get(&owner_cid).is_some_and(attackable);
+                let allowed = owner_cid != caster_cid
+                    && connections
+                        .get(&owner_cid)
+                        .is_some_and(|o| combat::can_attack_pet_of(caster, o));
                 if !allowed {
                     return Err("You cannot attack that pet.".to_string());
                 }

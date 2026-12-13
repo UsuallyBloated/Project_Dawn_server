@@ -91,8 +91,9 @@ pub(super) fn apply_mounts(
 }
 
 /// Why this player may not get on a mount now, if they may not: dead, in a
-/// fight (a blow dealt or taken inside `MOUNT_COMBAT_LOCKOUT`, or a mob that
-/// hunts them, `hunted`), falling, unable to move, or inside the
+/// fight (a blow dealt or taken, or a hostile spell cast, inside
+/// `MOUNT_COMBAT_LOCKOUT`, or a mob that hunts them, `hunted`), falling,
+/// swimming, unable to move, or inside the
 /// `MOUNT_CHANGE_COOLDOWN` of their last getting on or off.
 pub(crate) fn mount_refusal(
     conn: &PerConnection,
@@ -107,10 +108,13 @@ pub(crate) fn mount_refusal(
     } else if hunted
         || recent(conn.last_damaged_at, MOUNT_COMBAT_LOCKOUT)
         || recent(conn.last_attack_at, MOUNT_COMBAT_LOCKOUT)
+        || recent(conn.last_hostile_cast_at, MOUNT_COMBAT_LOCKOUT)
     {
         Some(IN_COMBAT)
     } else if conn.vertical.airborne {
         Some("You cannot take to the air while falling.")
+    } else if conn.swimming {
+        Some("You cannot take to the air from the water.")
     } else if buffs::is_rooted(&conn.active_buffs)
         || buffs::is_stunned(&conn.active_buffs)
         || buffs::is_mezzed(&conn.active_buffs)
@@ -165,9 +169,10 @@ fn climb_on(
     );
 }
 
-/// Get off: let only near the floor (`MOUNT_LAND_HEIGHT`) and over ground a
-/// foot could reach from the town. The rider drops the last of the way for
-/// nothing, as a GM's `/fly off` does.
+/// Get off: let only near the floor (`MOUNT_LAND_HEIGHT`) and over a landing
+/// spot (`movement::landing_spot`: bare, dry ground a foot could reach from
+/// the town, with room for a body). The rider is set on the ground there, the
+/// last of the way for nothing: no drop a body could steer onto a top.
 fn dismount(
     server: &mut RenetServer,
     cid: ClientId,
@@ -181,10 +186,10 @@ fn dismount(
         send_line(server, cid, "You are too high to get off. Fly lower first.");
         return;
     }
-    if !terrain.flight_map().landable(p.x, p.z) {
+    let Some(spot) = movement::landing_spot(terrain, p.x, p.z) else {
         send_line(server, cid, "You cannot land here.");
         return;
-    }
+    };
     if conn
         .mount_changed_at
         .is_some_and(|t| now.saturating_duration_since(t) < MOUNT_CHANGE_COOLDOWN)
@@ -193,7 +198,8 @@ fn dismount(
         return;
     }
     conn.end_flight();
-    conn.vertical = fall::harmless_drop(p.y);
+    conn.vertical = fall::Vertical::default();
+    conn.pos = spot;
     conn.mount_changed_at = Some(now);
     tracing::info!(
         char_id = conn.char_id,
@@ -209,15 +215,20 @@ fn send_line(server: &mut RenetServer, cid: ClientId, line: &str) {
     handlers::send_system_line(server, cid, line);
 }
 
-/// Step 5m: a rider who no longer holds their mount's item falls from where
-/// they are (a real fall: it costs what the height costs); then whoever's
-/// mount changed since they were last told is told, the rider and the
-/// players who can see them.
+/// Step 5m: a rider who no longer holds their mount's item comes down at the
+/// last spot they could have been let down on (`Mount::landing`), and pays
+/// what a fall from their height over the floor under them costs (nothing
+/// over water deep enough to catch a fall). Not a fall from where they are:
+/// a falling body steers, and could come down on a perch no foot reaches or
+/// on the mountains past the zone's edge (a review finding, 2026-12-12).
+/// Then whoever's mount changed since they were last told is told, the rider
+/// and the players who can see them.
 pub(super) fn fan_out_mounts(world: &mut WorldState, now: Instant, in_world_ids: &[ClientId]) {
     let WorldState {
         server,
         connections,
         aoi,
+        terrain,
         ..
     } = world;
     for player_id in in_world_ids {
@@ -226,19 +237,37 @@ pub(super) fn fan_out_mounts(world: &mut WorldState, now: Instant, in_world_ids:
         };
         if let Some(m) = conn.mount() {
             if !conn.inventory.holds(m.item_path) {
-                conn.end_flight();
-                conn.vertical = fall::Vertical {
-                    airborne: true,
-                    vy: 0.0,
-                    from_y: conn.pos.y,
-                    harmless: false,
-                };
+                let p = conn.pos;
+                let ground = terrain.ground(p.x, p.z);
+                let cushioned = terrain
+                    .water_level(p.x, p.z)
+                    .is_some_and(|level| level - ground >= crate::world::water::CUSHION_DEPTH);
+                let drop = p.y - movement::mount_floor(terrain, p.x, p.z, p.y);
+                conn.teleport_to(m.landing);
                 conn.mount_changed_at = Some(now);
-                tracing::info!(char_id = conn.char_id, "mount lost in the air");
+                tracing::info!(
+                    char_id = conn.char_id,
+                    drop_m = drop,
+                    x = m.landing.x,
+                    z = m.landing.z,
+                    "mount lost in the air"
+                );
+                handlers::send_teleport(&mut *server, *player_id, m.landing);
                 handlers::send_system_line(
                     &mut *server,
                     *player_id,
                     "Your mount is gone, and you fall!",
+                );
+                movement::land(
+                    &mut *server,
+                    *player_id,
+                    conn,
+                    fall::Landing {
+                        impact_speed: 0.0,
+                        drop: drop.max(0.0),
+                        harmless: cushioned,
+                    },
+                    now,
                 );
             }
         }
@@ -289,6 +318,19 @@ mod tests {
             "a swing dealt counts"
         );
         conn.last_attack_at = None;
+        conn.last_hostile_cast_at = Some(later);
+        assert_eq!(
+            mount_refusal(&conn, false, later),
+            Some(IN_COMBAT),
+            "a hostile spell cast counts, on a player struck from range too"
+        );
+        conn.last_hostile_cast_at = None;
+        conn.swimming = true;
+        assert!(
+            mount_refusal(&conn, false, later).is_some(),
+            "no takeoff from the water"
+        );
+        conn.swimming = false;
         conn.vertical = fall::harmless_drop(10.0);
         assert!(
             mount_refusal(&conn, false, later).is_some(),
@@ -309,6 +351,7 @@ mod tests {
 
     use crate::world::connection::Vec3f;
     use crate::world::obstacles::{Obstacles, Prism};
+    use crate::world::obstacles::{BODY_HEIGHT, BODY_RADIUS};
     use crate::world::terrain::Terrain;
     use crate::world::MOUNT_MAX_HEIGHT;
 
@@ -404,6 +447,111 @@ mod tests {
         );
     }
 
+    /// Ground rising under a deck is no way into it: a rider skimming the
+    /// slope stops where its head would meet the underside, and nothing it
+    /// presses lifts it into the solid. (Let into it, the body was thrown out
+    /// sideways by the obstacle rule, 2.4 m under the rest of the deck in one
+    /// tick; the review's case had it climb up through instead.)
+    #[test]
+    fn a_rider_never_puts_its_head_into_an_underside() {
+        // A 40 m plate of 1 m cells, its ground rising 1 m in 10 along +x
+        // from x = 0; a deck from x = 4 to 8, its underside 2.6 m up, its
+        // top 3 m.
+        let n = 41;
+        let mut h = vec![0.0; n * n];
+        for iz in 0..n {
+            for ix in 0..n {
+                h[iz * n + ix] = (ix as f32 - 20.0).max(0.0) * 0.1;
+            }
+        }
+        let mut deck = Prism::rect(4.0, -10.0, 8.0, 10.0, 2.6, 3.0);
+        deck.flags |= crate::world::obstacles::FLAG_STAND;
+        let obstacles = Obstacles::from_prisms(&[deck]).expect("one prism");
+        let t = Terrain::from_heights(40, 1.0, [0.0; 3], 0.0, h)
+            .expect("a valid ground")
+            .with_obstacles(std::sync::Arc::new(obstacles));
+        let mut p = V(0.0, 0.0, 0.0);
+        // Skimming the slope under the deck, then pressing up.
+        for k in 0..400 {
+            let dir = if k < 200 {
+                V(1.0, 0.0, 0.0)
+            } else {
+                V(1.0, 1.0, 0.0)
+            };
+            let next = movement::mount_step(&t, p, dir.clamp_length(1.0), 0.25).0;
+            assert!(
+                ((next.x - p.x).powi(2) + (next.z - p.z).powi(2)).sqrt() <= 0.25 + 1e-3,
+                "thrown from {p:?} to {next:?} (step {k})"
+            );
+            p = next;
+            let over_deck = p.x > 4.0 - BODY_RADIUS && p.x < 8.0 + BODY_RADIUS;
+            assert!(
+                !over_deck || p.y + BODY_HEIGHT <= 2.6 + 1e-3 || p.y >= 3.0 - 1e-3,
+                "head inside the deck at {p:?} (step {k})"
+            );
+        }
+    }
+
+    /// A rider is let down only on bare ground: never on a top (a crag, a
+    /// roof) whatever the cell under it, never under one, and never beside a
+    /// solid it would stand inside.
+    #[test]
+    fn a_rider_is_let_down_on_bare_ground_only() {
+        let mut crag = Prism::rect(10.0, -2.0, 14.0, 2.0, 0.0, 17.0);
+        crag.flags |= crate::world::obstacles::FLAG_STAND;
+        // And a bridge's deck, over open ground: no letting down under it
+        // either (its top is over the spot).
+        let mut bridge = Prism::rect(-20.0, -2.0, -10.0, 2.0, 2.5, 3.0);
+        bridge.flags |= crate::world::obstacles::FLAG_STAND;
+        let obstacles = Obstacles::from_prisms(&[crag, bridge]).expect("two prisms");
+        let t = Terrain::flat(40, 10.0, 0.0).with_obstacles(std::sync::Arc::new(obstacles));
+        assert!(
+            movement::landing_spot(&t, -15.0, 0.0).is_none(),
+            "let down under the bridge"
+        );
+        let on_top = movement::landing_spot(&t, 12.0, 0.0);
+        assert!(on_top.is_none(), "let down on the crag's top: {on_top:?}");
+        let (_, over_top) = movement::mount_step(&t, V(12.0, 18.0, 0.0), Vec3f::ZERO, 1.0);
+        assert!(over_top.is_none(), "saved on the crag's top: {over_top:?}");
+        assert!(
+            movement::landing_spot(&t, 10.0 - BODY_RADIUS * 0.5, 0.0).is_none(),
+            "let down half inside the crag"
+        );
+        let beside = movement::landing_spot(&t, 0.0, 0.0).expect("bare ground");
+        assert!(beside.y.abs() < 1e-3);
+    }
+
+    /// Flown off a plateau's edge (x = 0, the plateau west of it) high over
+    /// it, a rider comes down at most a
+    /// tick's reach a tick toward its new ceiling, not all at once.
+    #[test]
+    fn a_rider_off_a_plateau_comes_down_a_reach_a_tick() {
+        let n = 41;
+        let mut h = vec![0.0; n * n];
+        for iz in 0..n {
+            for ix in 0..20 {
+                h[iz * n + ix] = 100.0;
+            }
+        }
+        let t = Terrain::from_heights(40, 10.0, [0.0; 3], 0.0, h).expect("a valid ground");
+        let mut p = V(-20.0, 100.0 + MOUNT_MAX_HEIGHT, 0.0);
+        for _ in 0..200 {
+            let next = movement::mount_step(&t, p, V(1.0, 0.0, 0.0), 1.0).0;
+            assert!(
+                next.y >= p.y - 1.0 - 1e-3,
+                "dropped {} m in a tick",
+                p.y - next.y
+            );
+            p = next;
+        }
+        assert!(p.x > 50.0, "never flew off the edge: {p:?}");
+        let floor = movement::mount_floor(&t, p.x, p.z, p.y);
+        assert!(
+            p.y <= floor + MOUNT_MAX_HEIGHT + 1e-3,
+            "never came down: {p:?}"
+        );
+    }
+
     /// Nobody fights a rider, and a rider fights nobody, whatever their PvP flags.
     #[test]
     fn nobody_fights_to_or_from_the_air() {
@@ -424,6 +572,10 @@ mod tests {
         });
         assert!(!crate::world::combat::can_attack(&a, &b, None, None));
         assert!(!crate::world::combat::can_attack(&b, &a, None, None));
+        // The rider's pet is on the ground, and fair game; the rider's own
+        // pet fights nobody's.
+        assert!(crate::world::combat::can_attack_pet_of(&b, &a));
+        assert!(!crate::world::combat::can_attack_pet_of(&a, &b));
     }
 
     /// Where a rider may be let down is ground a foot reaches; the spot a save

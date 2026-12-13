@@ -305,6 +305,13 @@ pub struct PerConnection {
     /// Hand-agnostic on purpose — it is a combat marker, not a rate limit.
     pub last_attack_at: Option<Instant>,
 
+    /// When this player last had a hostile spell accepted (a nuke, a DoT, an
+    /// AoE, a charm), on a mob or a player. A flying mount's combat lockout
+    /// reads it beside `last_attack_at` and `last_damaged_at`: a caster who
+    /// struck a player from range, took no blow and swung nothing was
+    /// otherwise free to fly off at once (a review finding, 2026-12-12).
+    pub last_hostile_cast_at: Option<Instant>,
+
     /// Server-authoritative bind point: where `Respawn` teleports this player.
     /// `None` = never bound, which respawns them at the starter spawn instead.
     /// Loaded from `characters.bind_*`, set by `BindAtCurrentLocation`.
@@ -815,6 +822,7 @@ impl PerConnection {
             air_sent: None,
             swim_train_secs: 0.0,
             last_attack_at: None,
+            last_hostile_cast_at: None,
             bind: spawn.bind,
             last_swing_at: [None, None],
             last_swing_haste: [[0.0; 2]; 2],

@@ -114,18 +114,57 @@ pub(crate) fn mount_step(
     } else {
         (x, z) = (from.x, from.z);
     }
-    let floor = mount_floor(terrain, x, z, from.y);
-    let mut top = (floor + crate::world::MOUNT_MAX_HEIGHT).min(crate::world::FLY_CEILING);
-    if let Some(under) = obstacles.ceiling(P2::new(x, z), BODY_RADIUS, from.y + BODY_HEIGHT) {
-        top = top.min(under - BODY_HEIGHT);
+    // The room at (x, z): the floor, and the highest the feet may be, under
+    // the mount's ceiling over that floor (come down to at most a reach a
+    // tick when the ground falls away under a rider high over it, so leaving
+    // a plateau is a descent, not a drop of tens of metres in one tick), the
+    // zone's, and the underside of anything overhead.
+    let room = |x: f32, z: f32| {
+        let floor = mount_floor(terrain, x, z, from.y);
+        let over_floor = (floor + crate::world::MOUNT_MAX_HEIGHT).max(from.y - reach);
+        let mut top = over_floor.min(crate::world::FLY_CEILING);
+        if let Some(under) = obstacles.ceiling(P2::new(x, z), BODY_RADIUS, from.y + BODY_HEIGHT) {
+            top = top.min(under - BODY_HEIGHT);
+        }
+        (floor, top)
+    };
+    let (mut floor, mut top) = room(x, z);
+    // Ground or a top that would lift the head into an underside (a deck, a
+    // lintel, an arch) is no step: the rider holds its place, as a body on
+    // foot does (`head_meets_underside`). Let through, the head would be
+    // inside the solid, and from there nothing overhead would stop a climb
+    // through it (a review finding, 2026-12-12).
+    if floor > top {
+        (x, z) = (from.x, from.z);
+        (floor, top) = room(x, z);
     }
     let y = (from.y + dir.y * reach).min(top).max(floor);
-    let landing = (map.landable(x, z) && terrain.water_level(x, z).is_none()).then(|| Vec3f {
-        x,
-        y: terrain.support(x, z, y, 0.0),
-        z,
-    });
-    (Vec3f { x, y, z }, landing)
+    (Vec3f { x, y, z }, landing_spot(terrain, x, z))
+}
+
+/// Where a rider over `(x, z)` may be let down, when it may: landable ground
+/// (`FlightMap::landable`, ground a foot reaches from the town), dry, bare (no
+/// top of a standable solid under the rider: a crag, a roof or a tor's tier
+/// may be one no foot reaches, and the proof that nobody climbs out of the
+/// zone covers only tops reached from the ground; a review finding,
+/// 2026-12-12), and room for a body there. The spot is on the ground.
+pub(crate) fn landing_spot(
+    terrain: &crate::world::terrain::Terrain,
+    x: f32,
+    z: f32,
+) -> Option<Vec3f> {
+    let ground = terrain.ground(x, z);
+    let bare = terrain
+        .obstacles()
+        .stand_top(P2::new(x, z), f32::MAX)
+        .is_none_or(|top| top <= ground);
+    (terrain.flight_map().landable(x, z)
+        && terrain.water_level(x, z).is_none()
+        && bare
+        && terrain
+            .obstacles()
+            .is_free_at(P2::new(x, z), BODY_RADIUS, Span::on_foot(ground)))
+    .then_some(Vec3f { x, y: ground, z })
 }
 
 /// A rider's step may rise onto ground this much higher than a tick's reach

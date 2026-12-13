@@ -156,6 +156,7 @@ pub(super) fn run_buff_tick(
                     // below in the expire branch.
                 }
                 buffs::BuffEffect::Speed { .. }
+                | buffs::BuffEffect::WaterBreathing
                 | buffs::BuffEffect::Haste { .. }
                 | buffs::BuffEffect::DamageShield { .. }
                 | buffs::BuffEffect::AccuracyCrit { .. }

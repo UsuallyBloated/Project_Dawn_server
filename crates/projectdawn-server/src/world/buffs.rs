@@ -57,6 +57,9 @@ pub enum BuffEffect {
     /// Move integration applies the highest active multiplier to
     /// RUN_SPEED. Spirit of Wolf = 1.4, Selos' Melody = 1.35.
     Speed { mult: f32 },
+    /// Water breathing (Enduring Breath): the bearer needs no air while it
+    /// holds (`tick/breath.rs::breathe`). Duration only.
+    WaterBreathing,
     /// Track 6 sub-task 4c — attack speed buff. Tracked for
     /// snapshot completeness but no server-side behavioral effect:
     /// auto-attack pacing is still client-driven (the client's
@@ -191,6 +194,16 @@ impl ActiveBuff {
         Self {
             name,
             effect: BuffEffect::Speed { mult },
+            remaining: duration,
+            tick_acc: 0.0,
+            applied_at: now,
+        }
+    }
+
+    pub fn new_water_breathing(name: String, duration: f32, now: Instant) -> Self {
+        Self {
+            name,
+            effect: BuffEffect::WaterBreathing,
             remaining: duration,
             tick_acc: 0.0,
             applied_at: now,

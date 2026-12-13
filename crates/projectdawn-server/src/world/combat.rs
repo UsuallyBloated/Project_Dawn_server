@@ -46,8 +46,13 @@ pub fn can_attack(
     _target_zone: Option<&str>,
 ) -> bool {
     // Dev override: both sides must have flipped /pvp on. Future
-    // /duel handshakes layer over the same flag.
-    attacker.pvp_override_on && target.pvp_override_on
+    // /duel handshakes layer over the same flag. Nobody fights to or from
+    // the air (a GM in flight, a rider on a mount): a flier can answer no
+    // blow, and no mob can reach one either.
+    attacker.pvp_override_on
+        && target.pvp_override_on
+        && !attacker.is_flying()
+        && !target.is_flying()
 }
 
 // Mirrors of `autoloads/combat.gd` constants. Keep in lockstep.

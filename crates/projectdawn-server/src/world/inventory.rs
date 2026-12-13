@@ -2476,6 +2476,17 @@ impl PlayerInventory {
         Ok(())
     }
 
+    /// Whether the player holds at least one `item_path` anywhere: the base
+    /// slots, the bags (a bag held on the cursor included), the cursor or
+    /// worn. A rider's mount stays only while they still hold its item.
+    pub fn holds(&self, item_path: &str) -> bool {
+        let is = |e: &InventoryEntry| e.item_path == item_path && e.count > 0;
+        self.base.iter().flatten().any(is)
+            || self.bags.values().flatten().flatten().any(is)
+            || self.cursor.as_ref().is_some_and(is)
+            || self.equipment.values().any(is)
+    }
+
     /// Track 13.2 will consume this when validating drop / split
     /// intents (server has to confirm the player actually has the
     /// claimed quantity before authorizing the move).

@@ -55,6 +55,7 @@ mod intake;
 mod inventory_ops;
 mod looting;
 mod melee;
+mod mounts;
 mod movement;
 mod pet_commands;
 mod pose_relay;
@@ -416,6 +417,8 @@ pub async fn run(
 
         inventory_ops::apply_consumables(&mut world, &mut q, now, &in_world_recipients_now);
 
+        mounts::apply_mounts(&mut world, &mut q, now, &in_world_recipients_now);
+
         inventory_ops::apply_gm_gives(&mut world, &mut q, now);
 
         vendors::apply_buys(&mut world, &mut q, now);
@@ -457,6 +460,8 @@ pub async fn run(
         regen_tick::run_regen(&mut world, &mut q, now, dt);
 
         pose_relay::fan_out_poses(&mut world, now, &in_world_recipients_now);
+
+        mounts::fan_out_mounts(&mut world, now, &in_world_recipients_now);
 
         position_fan::fan_out_positions(&mut world, &mut q, now, &in_world_recipients_now);
 

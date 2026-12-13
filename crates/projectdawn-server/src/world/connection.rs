@@ -50,14 +50,30 @@ pub enum DevCmdAuth {
 /// (an item name, a mob name), so it is cut here rather than trusted.
 pub const GM_AUDIT_ARGS_MAX: usize = 200;
 
-/// A GM in flight (docs/design/handoff_gm_flight.md): the speed `fly <m/s>`
-/// set, and the ground under the body as of the last movement step, which is
-/// where a flier is saved (a body saved in the air would read as a walk-off at
-/// the next login and fall). Never persisted: every login starts on foot.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A body in flight: a GM (docs/design/handoff_gm_flight.md), or a rider on
+/// a flying mount (player flight, the client repo's
+/// docs/design/player_flight.md). The speed it flies at, and the ground under
+/// the body as of the last movement step, which is where a GM in flight is
+/// saved (a body saved in the air would read as a walk-off at the next login
+/// and fall). Never persisted: every login starts on foot.
+#[derive(Debug, Clone, Copy)]
 pub struct Flight {
     pub speed: f32,
     pub ground_y: f32,
+    /// `Some` for a rider: what they ride. A GM's flight has none.
+    pub mount: Option<Mount>,
+}
+
+/// What a rider rides, and the last place under them a rider could be let
+/// down (`FlightMap::landable`), which is where a rider is saved: never on a
+/// perch no foot reaches, wherever they were flying when the save came.
+#[derive(Debug, Clone, Copy)]
+pub struct Mount {
+    /// The model ("ornithopter", "griffon"): the item's `mount_kind`.
+    pub kind: &'static str,
+    /// The item ridden, so using it again in the air gets off.
+    pub item_path: &'static str,
+    pub landing: Vec3f,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -403,6 +419,11 @@ pub struct PerConnection {
     /// and the pose relay tells everyone when the real pose has moved off it.
     pub pose_told: protocol::world::Pose,
     pub pose_told_at: Option<Instant>,
+    /// Player flight: the mount the rider and the players in view were last
+    /// told (`PlayerMount`; the kind and the speed), and when the rider last
+    /// got on or off (a new change waits `MOUNT_CHANGE_COOLDOWN`).
+    pub mount_told: Option<(&'static str, f32)>,
+    pub mount_changed_at: Option<Instant>,
 
     /// Track 6: authoritative resources. Seeded from DB at spawn, mutated
     /// by the regen tick + future combat / heal / damage paths, fanned out
@@ -824,6 +845,8 @@ impl PerConnection {
             crouching: false,
             pose_told: protocol::world::Pose::Standing,
             pose_told_at: None,
+            mount_told: None,
+            mount_changed_at: None,
             hp: spawn.hp,
             max_hp: spawn.max_hp,
             mp: spawn.mp,
@@ -1176,16 +1199,24 @@ impl PerConnection {
         self.last_persisted_yaw = self.yaw;
     }
 
-    /// True while this GM flies.
+    /// True while this body flies (a GM, or a rider on a flying mount).
     pub fn is_flying(&self) -> bool {
         self.flight.is_some()
     }
 
+    /// What this player rides, if they ride a flying mount.
+    pub fn mount(&self) -> Option<Mount> {
+        self.flight.and_then(|f| f.mount)
+    }
+
     /// The position a save writes: where the body is, except that a flier is
-    /// saved on the ground under them. Every login starts on foot, and a body
-    /// saved in the air would read to the movement step as a walk-off.
+    /// saved on the ground: a GM on the ground under them, a rider where they
+    /// last flew over ground they could have been let down on. Every login
+    /// starts on foot, and a body saved in the air would read to the movement
+    /// step as a walk-off.
     pub fn saved_pos(&self) -> Vec3f {
         match self.flight {
+            Some(Flight { mount: Some(m), .. }) => m.landing,
             Some(f) => Vec3f {
                 x: self.pos.x,
                 y: f.ground_y,
@@ -1328,7 +1359,7 @@ impl PerConnection {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // The seated-combat rule's stand half: any damage stands a seated player.
@@ -1373,7 +1404,7 @@ mod tests {
 
     /// Minimal spawn for connection-state tests. Field values are arbitrary;
     /// only the lifecycle flags under test matter.
-    fn test_spawn() -> crate::db::CharacterSpawn {
+    pub(crate) fn test_spawn() -> crate::db::CharacterSpawn {
         crate::db::CharacterSpawn {
             hunger: crate::world::hunger::FULLNESS_CAP_SECS,
             thirst: crate::world::hunger::FULLNESS_CAP_SECS,
@@ -1680,6 +1711,7 @@ mod tests {
         conn.flight = Some(Flight {
             speed: 20.0,
             ground_y: 0.0,
+            mount: None,
         });
         assert_eq!(conn.pose(), Pose::Flying, "flying over everything");
         conn.hp = 0.0;

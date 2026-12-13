@@ -47,6 +47,91 @@ pub(super) fn land(
     );
 }
 
+/// The floor under a rider on a flying mount at `(x, z)` whose feet are at
+/// `y`: the ground, the top of a standable solid under its feet, or the
+/// surface of the water there (a mount skims a lake; it does not dive).
+pub(crate) fn mount_floor(terrain: &crate::world::terrain::Terrain, x: f32, z: f32, y: f32) -> f32 {
+    let floor = terrain.support(x, z, y, 0.0);
+    terrain
+        .water_level(x, z)
+        .map_or(floor, |level| floor.max(level))
+}
+
+/// One tick of a rider on a flying mount (player flight, the client repo's
+/// docs/design/player_flight.md): from `from`, along `dir` (its length at most
+/// 1, the vertical the rider's own), `reach` metres at most. Returns where the
+/// rider ends, and the spot under them they could be let down on, when there
+/// is one (`Mount::landing`).
+///
+/// - Across the ground the rider is held to the flight map's flyable cells,
+///   an axis at a time, so it slides along the zone's edge rather than
+///   stopping dead; and ground that rises more than a tick's reach under the
+///   step is a wall (a cliff is climbed by climbing, not by flying into it).
+/// - What stands on the ground stops a rider as it stops a body in the air
+///   (`Span::in_air`): a trunk, a wall, a roof above its feet. A rider flies
+///   over a house, never through it.
+/// - Up and down it stays between its floor (`mount_floor`) and
+///   `MOUNT_MAX_HEIGHT` over that floor (`FLY_CEILING` at most), and under
+///   anything hanging over it.
+pub(crate) fn mount_step(
+    terrain: &crate::world::terrain::Terrain,
+    from: Vec3f,
+    dir: Vec3f,
+    reach: f32,
+) -> (Vec3f, Option<Vec3f>) {
+    let map = terrain.flight_map();
+    let obstacles = terrain.obstacles();
+    let dir = if dir.x.is_finite() && dir.y.is_finite() && dir.z.is_finite() {
+        dir.clamp_length(1.0)
+    } else {
+        Vec3f::ZERO
+    };
+    let reach = if reach.is_finite() {
+        reach.max(0.0)
+    } else {
+        0.0
+    };
+    let rise_ok = |x: f32, z: f32| terrain.ground(x, z) <= from.y + reach + MOUNT_RISE_SLACK;
+    let ok = |x: f32, z: f32| map.flyable(x, z) && rise_ok(x, z);
+    let (wx, wz) = (from.x + dir.x * reach, from.z + dir.z * reach);
+    let (mut x, mut z) = if ok(wx, wz) {
+        (wx, wz)
+    } else if ok(wx, from.z) {
+        (wx, from.z)
+    } else if ok(from.x, wz) {
+        (from.x, wz)
+    } else {
+        (from.x, from.z)
+    };
+    let walked = obstacles.resolve_at(
+        P2::of(from),
+        P2::new(x, z),
+        BODY_RADIUS,
+        Span::in_air(from.y),
+    );
+    if ok(walked.x, walked.z) {
+        (x, z) = (walked.x, walked.z);
+    } else {
+        (x, z) = (from.x, from.z);
+    }
+    let floor = mount_floor(terrain, x, z, from.y);
+    let mut top = (floor + crate::world::MOUNT_MAX_HEIGHT).min(crate::world::FLY_CEILING);
+    if let Some(under) = obstacles.ceiling(P2::new(x, z), BODY_RADIUS, from.y + BODY_HEIGHT) {
+        top = top.min(under - BODY_HEIGHT);
+    }
+    let y = (from.y + dir.y * reach).min(top).max(floor);
+    let landing = (map.landable(x, z) && terrain.water_level(x, z).is_none()).then(|| Vec3f {
+        x,
+        y: terrain.support(x, z, y, 0.0),
+        z,
+    });
+    (Vec3f { x, y, z }, landing)
+}
+
+/// A rider's step may rise onto ground this much higher than a tick's reach
+/// (rounding on a slope), metres.
+const MOUNT_RISE_SLACK: f32 = 0.05;
+
 /// How far over the floating height a body may stand and still be taken for
 /// one in the water (rounding, and the last step down a bank), metres.
 const SWIM_ENTER_SLACK: f32 = 0.05;
@@ -161,6 +246,21 @@ fn move_body(
         conn.vertical = fall::Vertical::default();
         conn.end_flight();
         conn.pos = terrain.support_vec(before, 0.0);
+    } else if let Some(crate::world::connection::Flight {
+        speed,
+        ground_y,
+        mount: Some(mount),
+    }) = conn.flight.as_mut()
+    {
+        // A rider on a flying mount (player flight, the client repo's
+        // docs/design/player_flight.md): `mount_step` decides where it goes.
+        let (to, landing) = mount_step(terrain, before, dir, *speed * dt);
+        *ground_y = terrain.ground(to.x, to.z);
+        if let Some(spot) = landing {
+            mount.landing = spot;
+        }
+        conn.vertical = fall::Vertical::default();
+        conn.pos = to;
     } else if let Some(flight) = conn.flight.as_mut() {
         // GM flight (docs/design/handoff_gm_flight.md): three dimensions
         // at the flier's own speed (the boost is the direction's length),

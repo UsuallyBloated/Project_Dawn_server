@@ -385,6 +385,13 @@ impl NetClient {
     #[signal]
     fn player_pose(id: i64, pose: GString);
 
+    /// PD_W0034 — the flying mount a player rides (player flight, the client
+    /// repo's docs/design/player_flight.md): `kind` ("ornithopter",
+    /// "griffon"), "" when they are on foot, and `speed` the m/s it flies at.
+    /// For your own character too: your body flies itself by it.
+    #[signal]
+    fn player_mount(id: i64, kind: GString, speed: f64);
+
     /// The memorized spell bar as the server holds it (index = gem, "" =
     /// empty); `seeded` false means the server holds none yet and the client
     /// may offer its own once. Client-authority audit fix 5.
@@ -1019,6 +1026,13 @@ impl NetClient {
     #[func]
     fn send_stop_song(&mut self) -> bool {
         self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::StopSong)
+    }
+
+    /// PD_W0034 — get off the flying mount ridden (player flight). The server
+    /// answers with `player_mount` ("" kind) or a refusal line.
+    #[func]
+    fn send_dismount(&mut self) -> bool {
+        self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::Dismount)
     }
 
     /// Consider an NPC (by its npcs.toml id; "" for none) or a mob (by
@@ -2047,6 +2061,11 @@ enum Incoming {
         id: i64,
         pose: &'static str,
     },
+    PlayerMount {
+        id: i64,
+        kind: String,
+        speed: f32,
+    },
     ChatMessage {
         speaker: String,
         channel: i64,
@@ -2949,6 +2968,16 @@ impl NetClient {
                         &[id.to_variant(), GString::from(pose).to_variant()],
                     );
                 }
+                Incoming::PlayerMount { id, kind, speed } => {
+                    self.base_mut().emit_signal(
+                        "player_mount",
+                        &[
+                            id.to_variant(),
+                            GString::from(kind.as_str()).to_variant(),
+                            (speed as f64).to_variant(),
+                        ],
+                    );
+                }
                 Incoming::SkillProgressSnapshot {
                     weapon,
                     armor,
@@ -3471,6 +3500,11 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
         ServerWorldMsg::PlayerPose { id, pose } => Incoming::PlayerPose {
             id: id as i64,
             pose: pose.as_str(),
+        },
+        ServerWorldMsg::PlayerMount { id, kind, speed } => Incoming::PlayerMount {
+            id: id as i64,
+            kind,
+            speed,
         },
         ServerWorldMsg::ChatMessage {
             speaker,

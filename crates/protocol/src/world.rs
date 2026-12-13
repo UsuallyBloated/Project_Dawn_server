@@ -212,7 +212,13 @@ use serde::{Deserialize, Serialize};
 /// it stands, crouches, sits, lies, swims or flies, and `Move` gains a
 /// trailing `crouching` flag, the one stance only the client knows.
 /// Both sides move together.
-pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3333; // "PD_W0033"
+///
+/// PD_W0034: player flight (the client repo's docs/design/player_flight.md,
+/// user 2026-12-12). `Dismount` is appended at the end of `ClientWorldMsg`
+/// (getting off a flying mount; getting on is a `UseConsumable` of the mount
+/// item), and `PlayerMount` at the end of `ServerWorldMsg`: which mount a
+/// player rides, told to the rider and to the players who can see them.
+pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3334; // "PD_W0034"
 
 pub type EntityId = u64;
 
@@ -1222,6 +1228,12 @@ pub enum ClientWorldMsg {
         inner_slot: Option<u32>,
         to_cursor: bool,
     },
+    /// PD_W0034 — get off the flying mount this player rides. The server
+    /// lands them only near the ground over ground they could walk to from
+    /// the town, and answers with `PlayerMount` (an empty `kind`) or a
+    /// refusal line. Getting on is a `UseConsumable` of the mount item, which
+    /// also gets off when used in the air. Appended last.
+    Dismount,
 }
 
 // ─── Server → Client ─────────────────────────────────────────────────────
@@ -1878,6 +1890,16 @@ pub enum ServerWorldMsg {
     PlayerPose {
         id: EntityId,
         pose: Pose,
+    },
+    /// PD_W0034 — the flying mount a player rides (player flight): `kind` is
+    /// the mount's model ("ornithopter", "griffon"), empty when they are on
+    /// foot, and `speed` the m/s it flies at. To the rider (whose client flies
+    /// itself by it) and to the players who can see them, when it changes,
+    /// and after the `EntitySpawn` that shows a rider to a newcomer.
+    PlayerMount {
+        id: EntityId,
+        kind: String,
+        speed: f32,
     },
 }
 

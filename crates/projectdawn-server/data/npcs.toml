@@ -105,6 +105,7 @@ stock = [
     "Sewing Needle",
     "Pickaxe",
     "Arrow Bundle",
+    "Griffon Feather",
 ]
 
 [[npc]]
@@ -136,4 +137,5 @@ stock = [
     "Iron Chain Boots",
     "Iron Chain Gloves",
     "Iron Chain Leggings",
+    "Clockwork Ornithopter Key",
 ]

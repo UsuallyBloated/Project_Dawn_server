@@ -346,6 +346,18 @@ pub(super) struct BankMoveItemI {
 
 /// One tick's queues, filled by the message drain (step 3) and emptied by the
 /// steps that apply them.
+/// A rider's request (player flight, `mounts.rs`): a flying mount item used
+/// (getting on, or off when it is the mount ridden), or a `Dismount`.
+pub(super) enum MountRequest {
+    Use {
+        cid: ClientId,
+        item: &'static crate::world::items::Item,
+    },
+    Dismount {
+        cid: ClientId,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct Intents {
     pub(super) to_disconnect: Vec<ClientId>,
@@ -421,6 +433,9 @@ pub(super) struct Intents {
     // GM flight: the GMs who took to the air this tick (the flight itself is
     // set in the drain). Every mob forgets them where the enemies map is.
     pub(super) fly_takeoffs: Vec<ClientId>,
+    // Player flight: a mount item used, or a `Dismount`, applied after the
+    // consumables where the enemies map is (`mounts.rs`).
+    pub(super) mount_requests: Vec<MountRequest>,
     // Spell bar writes (a memorize, a forget, the one-time seed), applied
     // after dispatch where the pool is.
     pub(super) spell_gem_saves: Vec<(i64, Vec<(i32, String)>, bool)>,

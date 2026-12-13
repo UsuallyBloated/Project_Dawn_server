@@ -191,6 +191,17 @@ vendor_price = 160
 weight = 0.1
 
 [[item]]
+path = "res://data/loot/items/clockwork_ornithopter_key.tres"
+name = "Clockwork Ornithopter Key"
+item_type = "misc"
+rarity = 2
+stack_size = 1
+vendor_price = 1500
+weight = 0.2
+mount_kind = "ornithopter"
+flight_speed = 20.0
+
+[[item]]
 path = "res://data/loot/items/cloth_cap.tres"
 name = "Cloth Cap"
 item_type = "head"
@@ -623,6 +634,17 @@ rarity = 1
 stack_size = 20
 vendor_price = 20
 weight = 0.1
+
+[[item]]
+path = "res://data/loot/items/griffon_feather.tres"
+name = "Griffon Feather"
+item_type = "misc"
+rarity = 2
+stack_size = 1
+vendor_price = 1200
+weight = 0.1
+mount_kind = "griffon"
+flight_speed = 16.0
 
 [[item]]
 path = "res://data/loot/items/ground_bone.tres"

@@ -169,6 +169,27 @@ pub struct Item {
     // starting kit (world/starter_kit.rs).
     #[serde(default)]
     pub no_drop: bool,
+
+    // A flying mount (player flight, the client repo's
+    // docs/design/player_flight.md): the model the rider sits on
+    // ("ornithopter", "griffon"), empty for every other item, and the speed
+    // it flies at in m/s. Using the item takes to the air; it is not consumed.
+    #[serde(default)]
+    pub mount_kind: String,
+    #[serde(default)]
+    pub flight_speed: f32,
+}
+
+impl Item {
+    /// Whether this item is a flying mount: a model to ride and a speed that
+    /// is a finite number inside [`crate::world::MIN_MOUNT_SPEED`,
+    /// `crate::world::MAX_MOUNT_SPEED`] (a load check holds every one there).
+    pub fn is_flying_mount(&self) -> bool {
+        !self.mount_kind.is_empty()
+            && self.flight_speed.is_finite()
+            && (crate::world::MIN_MOUNT_SPEED..=crate::world::MAX_MOUNT_SPEED)
+                .contains(&self.flight_speed)
+    }
 }
 
 /// Whether the item at `path` is NO DROP. An unknown path is not.
@@ -282,6 +303,36 @@ pub fn bag_num_slots(path: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every item that names a mount model is a flying mount: its speed a
+    /// number inside the bounds (player flight). The two the zone sells are
+    /// among them.
+    #[test]
+    fn every_mount_item_flies_inside_the_bounds() {
+        let mounts: Vec<&Item> = all_paths()
+            .into_iter()
+            .filter_map(lookup)
+            .filter(|i| !i.mount_kind.is_empty())
+            .collect();
+        for item in &mounts {
+            assert!(
+                item.is_flying_mount(),
+                "{} flies at {}",
+                item.name,
+                item.flight_speed
+            );
+        }
+        for name in ["Clockwork Ornithopter Key", "Griffon Feather"] {
+            assert!(
+                lookup_by_name(name).is_some_and(Item::is_flying_mount),
+                "{name}"
+            );
+        }
+        assert!(
+            !lookup_by_name("Brown Steed Whistle").is_some_and(Item::is_flying_mount),
+            "a horse does not fly"
+        );
+    }
 
     // The two-handed flag follows the skill (2026-10-29): every 2h_ or archery
     // weapon carries it, and nothing else does. Both staves lacked it, so a

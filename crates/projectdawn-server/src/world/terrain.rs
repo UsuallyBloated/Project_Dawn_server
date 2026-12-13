@@ -14,6 +14,7 @@
 //! other can forget the trees and the walls.
 
 use super::connection::Vec3f;
+use super::flight_map::FlightMap;
 use super::obstacles::{Obstacles, BODY_HEIGHT, BODY_RADIUS, P2, STEP_UP};
 use super::water::Waters;
 use serde::Deserialize;
@@ -76,6 +77,9 @@ pub struct Terrain {
     /// The still water lying on this ground (`with_waters`); none, for a
     /// terrain built on its own.
     waters: Arc<Waters>,
+    /// Where a rider may fly and land (`flight_map.rs`), read from this
+    /// ground and its waters the first time a rider asks.
+    flight: std::sync::OnceLock<Arc<FlightMap>>,
 }
 
 /// Where one tick of a player's movement ends (`Terrain::player_step`), and
@@ -146,6 +150,7 @@ impl Terrain {
             heights,
             obstacles: Arc::new(Obstacles::empty()),
             waters: Arc::new(Waters::empty()),
+            flight: std::sync::OnceLock::new(),
         })
     }
 
@@ -153,7 +158,17 @@ impl Terrain {
     /// the compiled waters; a ground a test builds has none unless it asks.
     pub fn with_waters(mut self, waters: Arc<Waters>) -> Self {
         self.waters = waters;
+        // The flight map reads the waters; one read before them is stale.
+        self.flight = std::sync::OnceLock::new();
         self
+    }
+
+    /// Where a rider on a flying mount may fly and land (`flight_map.rs`),
+    /// read from the town (the world's origin, where the roam map is read
+    /// from too) the first time it is asked for.
+    pub fn flight_map(&self) -> &FlightMap {
+        self.flight
+            .get_or_init(|| Arc::new(FlightMap::build(self, (0.0, 0.0))))
     }
 
     /// The still water on this ground.

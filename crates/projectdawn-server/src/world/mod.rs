@@ -26,6 +26,7 @@ pub mod encumbrance;
 mod entity;
 pub mod factions;
 pub mod fall;
+pub mod flight_map;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 mod groups;
@@ -167,6 +168,23 @@ pub const FLY_BOOST: f32 = 2.0;
 /// The highest a flier may go, as a world height (the zone's highest
 /// mountains stand about 440 m).
 pub const FLY_CEILING: f32 = 1000.0;
+/// Player flight (the client repo's docs/design/player_flight.md): the
+/// slowest and fastest a flying mount's `flight_speed` may be. A load check
+/// holds every mount item inside them.
+pub const MIN_MOUNT_SPEED: f32 = 5.0;
+pub const MAX_MOUNT_SPEED: f32 = 40.0;
+/// How high over the floor under it a mount may climb, m. Lockstep with
+/// `player.gd` (`tools/check_constant_lockstep.gd`).
+pub const MOUNT_MAX_HEIGHT: f32 = 120.0;
+/// How close to the floor a rider must be to get off, m: a mount lands, it
+/// does not drop its rider. Lockstep with `player.gd`.
+pub const MOUNT_LAND_HEIGHT: f32 = 3.0;
+/// How long after the last blow dealt or taken a player may not take to the
+/// air: a mount is no way out of a fight.
+pub const MOUNT_COMBAT_LOCKOUT: Duration = Duration::from_secs(10);
+/// The least time between getting on and getting off a mount (either way):
+/// what a stream of forged toggles can make peers' screens draw.
+pub const MOUNT_CHANGE_COOLDOWN: Duration = Duration::from_secs(2);
 /// The least time between two relayed jumps from one player. An honest
 /// client cannot jump again until it lands (0.7 s at its 7 m/s and 20 m/s²),
 /// so this never clips a real jump, and it caps what a forged stream of

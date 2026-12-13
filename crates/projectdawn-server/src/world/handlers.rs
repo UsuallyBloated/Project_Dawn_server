@@ -427,6 +427,10 @@ pub enum Outcome {
     /// in the handler: `Some(speed)` takes to the air or changes speed,
     /// `None` lets go. The tick loop applies it, since the takeoff wipes the
     /// flier from every mob's hate (docs/design/handoff_gm_flight.md).
+    /// Player flight: get off the mount ridden (`tick/mounts.rs` decides).
+    DismountIntent {
+        requester: ClientId,
+    },
     FlyIntent {
         requester: ClientId,
         speed: Option<f32>,
@@ -838,12 +842,18 @@ pub fn handle_message(
                 // GM flight: the vertical is the flier's too (climb and
                 // descend), and the boost is a direction up to FLY_BOOST long.
                 // The movement step clamps where it goes.
+                // A rider has no boost: a mount flies at its own speed.
+                let longest = if conn.mount().is_some() {
+                    1.0
+                } else {
+                    super::FLY_BOOST
+                };
                 Vec3f {
                     x: direction.x,
                     y: direction.y,
                     z: direction.z,
                 }
-                .clamp_length(super::FLY_BOOST)
+                .clamp_length(longest)
             } else if conn.swimming {
                 // A swimmer dives and rises (world/water.rs): the vertical is
                 // its own while the movement step has it in swimming-depth
@@ -1853,6 +1863,10 @@ pub fn handle_message(
             }
             // Nobody sits in swimming-depth water (so nobody meditates or
             // camps there either): swim to a bank first.
+            if conn.mount().is_some() {
+                send_refusal(server, client_id, "You cannot sit while flying.");
+                return Outcome::Continue;
+            }
             if conn.swimming {
                 send_refusal(server, client_id, "You cannot sit while swimming.");
                 return Outcome::Continue;
@@ -2580,6 +2594,17 @@ pub fn handle_message(
         // Unknown-but-decoded messages: ignore, don't kick. Unknown-and-
         // failed-to-decode messages don't reach here (decode error is
         // logged in tick/intake.rs).
+        // Player flight (docs/design/player_flight.md in the client repo):
+        // getting off. The mount step checks the height and the ground.
+        ClientWorldMsg::Dismount => {
+            if !conn.in_world {
+                return Outcome::Continue;
+            }
+            Outcome::DismountIntent {
+                requester: client_id,
+            }
+        }
+
         ClientWorldMsg::InspectPlayer { target_char_id } => {
             if !conn.in_world {
                 return Outcome::Continue;
@@ -2669,6 +2694,33 @@ pub fn send_entity_spawn(server: &mut RenetServer, recipient_id: ClientId, conn:
     // player seated. Here, so no site that shows a player can forget it.
     if conn.pose_told != protocol::world::Pose::Standing {
         send_player_pose(server, &[recipient_id], conn.char_id as u64, conn.pose_told);
+    }
+    // And a rider is shown on their mount (player flight).
+    if let Some((kind, speed)) = conn.mount_told {
+        send_player_mount(server, &[recipient_id], conn.char_id as u64, kind, speed);
+    }
+}
+
+/// The mount a player rides (`kind` empty: none) to `recipients`: the rider
+/// and the players who can see them (player flight).
+pub fn send_player_mount(
+    server: &mut RenetServer,
+    recipients: &[ClientId],
+    id: u64,
+    kind: &str,
+    speed: f32,
+) {
+    if recipients.is_empty() {
+        return;
+    }
+    let msg = ServerWorldMsg::PlayerMount {
+        id,
+        kind: kind.to_string(),
+        speed,
+    };
+    let Some(bytes) = encode(&msg) else { return };
+    for recipient in recipients {
+        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
     }
 }
 

@@ -195,35 +195,16 @@ pub(super) fn run_spawning(
         );
     }
 
-    // GM flight takeoffs (the flight was set in the drain): every mob forgets
-    // the flier, as for a port, and what they left ticking ends with their
-    // hate. Mobs never see a flier again until it lands (`enemy_ai`), and a
-    // flier cannot fight, so nothing is paid from where no mob can answer.
+    // GM flight takeoffs (the flight was set in the drain).
     if !fly_takeoffs.is_empty() {
         let flier_cids: Vec<ClientId> = std::mem::take(fly_takeoffs);
-        let fliers: Vec<EntityId> = flier_cids.iter().map(|c| *c as EntityId).collect();
-        for mob_id in wipe_hate(&mut *enemies, &fliers) {
-            handlers::fan_out_entity_target(&mut *server, in_world_recipients_now, mob_id, None);
-        }
-        for bearer in clear_player_dots_from(&mut *connections, &fliers) {
-            if let Some(conn) = connections.get(&bearer) {
-                handlers::fan_out_buff_snapshot(&mut *server, in_world_recipients_now, conn);
-            }
-        }
-        // A flier fights through nothing: their pets drop their targets (and
-        // the pet command arm refuses a `/pet attack` from the air), and a
-        // Bard's song stops, or Aria of Dismay would keep slowing a mob from a
-        // body it cannot answer. Review findings, 2026-11-15.
-        for pet in enemies
-            .values_mut()
-            .filter(|e| e.owner.is_some_and(|o| fliers.contains(&o)) && e.target.is_some())
-        {
-            pet.target = None;
-            handlers::fan_out_entity_target(&mut *server, in_world_recipients_now, pet.id, None);
-        }
-        for cid in flier_cids {
-            stop_song(&mut *server, &mut *connections, cid);
-        }
+        settle_takeoffs(
+            &mut *server,
+            &mut *connections,
+            &mut *enemies,
+            in_world_recipients_now,
+            flier_cids,
+        );
     }
 
     // 4g2. Track 12 Piece B — auto-summon a warder for each
@@ -376,5 +357,42 @@ pub(super) fn run_spawning(
             now,
         );
         tracing::info!(pet_id, mob_id, charmer = ?charmer, "charm expired — mob returned hostile");
+    }
+}
+
+/// What a takeoff does to the world round the flier (a GM's `fly`, a rider
+/// getting on a mount): every mob forgets the flier, as for a port, and what
+/// they left ticking ends with their hate. Mobs never see a flier again until
+/// it lands (`enemy_ai`), and a flier cannot fight, so nothing is paid from
+/// where no mob can answer.
+pub(super) fn settle_takeoffs(
+    server: &mut RenetServer,
+    connections: &mut HashMap<ClientId, PerConnection>,
+    enemies: &mut HashMap<EntityId, Entity>,
+    in_world_recipients_now: &[ClientId],
+    flier_cids: Vec<ClientId>,
+) {
+    let fliers: Vec<EntityId> = flier_cids.iter().map(|c| *c as EntityId).collect();
+    for mob_id in wipe_hate(&mut *enemies, &fliers) {
+        handlers::fan_out_entity_target(&mut *server, in_world_recipients_now, mob_id, None);
+    }
+    for bearer in clear_player_dots_from(&mut *connections, &fliers) {
+        if let Some(conn) = connections.get(&bearer) {
+            handlers::fan_out_buff_snapshot(&mut *server, in_world_recipients_now, conn);
+        }
+    }
+    // A flier fights through nothing: their pets drop their targets (and
+    // the pet command arm refuses a `/pet attack` from the air), and a
+    // Bard's song stops, or Aria of Dismay would keep slowing a mob from a
+    // body it cannot answer. Review findings, 2026-11-15.
+    for pet in enemies
+        .values_mut()
+        .filter(|e| e.owner.is_some_and(|o| fliers.contains(&o)) && e.target.is_some())
+    {
+        pet.target = None;
+        handlers::fan_out_entity_target(&mut *server, in_world_recipients_now, pet.id, None);
+    }
+    for cid in flier_cids {
+        stop_song(&mut *server, &mut *connections, cid);
     }
 }

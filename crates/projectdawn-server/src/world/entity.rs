@@ -2368,7 +2368,7 @@ mod tests {
     #[test]
     fn enemy_aggros_on_pet_when_no_player_nearby() {
         let now = Instant::now();
-        let mut e = Entity::from_spawn(0, Vec3f::ZERO, template(), now);
+        let mut e = Entity::from_spawn(0, crate::world::STARTER_SPAWN, template(), now);
         // Pet id sits in the dedicated partition; the value doesn't
         // matter for aggro logic (tick_idle picks by distance, not id).
         let pet_id = PET_ID_BASE + 17;
@@ -2376,7 +2376,7 @@ mod tests {
             pet_id,
             Vec3f {
                 x: 2.0,
-                y: 0.0,
+                y: crate::world::TOWN_LEVEL,
                 z: 0.0,
             },
         )];
@@ -2482,13 +2482,13 @@ mod tests {
     #[test]
     fn a_stunned_mob_neither_moves_nor_swings_and_a_hit_does_not_wake_it() {
         let now = Instant::now();
-        let mut e = Entity::from_spawn(0, Vec3f::ZERO, template(), now);
+        let mut e = Entity::from_spawn(0, crate::world::STARTER_SPAWN, template(), now);
         let player: EntityId = 1;
         let targets = vec![(
             player,
             Vec3f {
                 x: 1.0,
-                y: 0.0,
+                y: crate::world::TOWN_LEVEL,
                 z: 0.0,
             },
         )];
@@ -2522,7 +2522,10 @@ mod tests {
             swung |= ev.hit.is_some();
         }
         assert!(!swung, "2.75 s of ticks inside the 3 s stun: no swing");
-        assert!(e.pos.distance_to(Vec3f::ZERO) < 1e-3, "and it did not move");
+        assert!(
+            e.pos.distance_to(crate::world::STARTER_SPAWN) < 1e-3,
+            "and it did not move"
+        );
         let mut swung_after = false;
         for _ in 0..30 {
             let ev = e.tick_ai(

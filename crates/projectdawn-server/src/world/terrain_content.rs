@@ -1,6 +1,6 @@
 //! The zone's compiled ground held to the content that stands on it (the first
 //! hills, `first_hills_plan.md` in the client repo): every camp spawn and NPC
-//! on a floor, the town flat, and the zone closed: the mountains outside the
+//! on a floor, the town flat on its level, and the zone closed: the mountains outside the
 //! walkable edge are a face at their foot, so nobody walks out.
 //! The client's `tools/author_terrain.gd` reports the same before it writes the
 //! heights; these hold it on the server side, so a hand edit of `terrain.toml`
@@ -62,8 +62,8 @@ fn every_npc_stands_on_flat_ground() {
         );
         assert_eq!(
             t.ground(x, z),
-            t.floor_y(),
-            "{} is not on the floor",
+            t.floor_y() + super::TOWN_LEVEL,
+            "{} is not on the town's level",
             n.name
         );
     }
@@ -83,8 +83,8 @@ fn the_town_square_is_flat() {
                 }
                 assert_eq!(
                     t.ground(x, z),
-                    t.floor_y(),
-                    "{} is not flat at ({x}, {z})",
+                    t.floor_y() + super::TOWN_LEVEL,
+                    "{} is not flat on the town's level at ({x}, {z})",
                     area.name
                 );
                 assert_eq!(

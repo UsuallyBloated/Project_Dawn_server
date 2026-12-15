@@ -10,7 +10,7 @@
 //! launcher-mode client will be a render-only consumer (sub-task 2).
 
 use super::buffs::{ActiveBuff, BuffEffect};
-use super::obstacles::{Span, BODY_RADIUS, P2};
+use super::obstacles::{Span, BODY_RADIUS, FREE_SLACK, P2};
 use super::roam::{self, Roam};
 use super::roam_map::RoamMap;
 use super::{connection::Vec3f, zones::MobTemplate};
@@ -277,6 +277,12 @@ pub struct Entity {
     /// is getting somewhere.
     pub stuck: Option<StuckClock>,
 
+    /// Where the stuck clock was last cleared by progress: the goal, its
+    /// distance then, and when. A clock that starts again on the same goal
+    /// within `MOB_STUCK_SECS` measures its progress from there, not from
+    /// wherever it was held again (`stuck_too_long`).
+    pub progress_mark: Option<(Option<EntityId>, f32, Instant)>,
+
     /// The way this entity is walking along something that held its step
     /// (`step_on`): a unit direction on the ground plane, `None` while its
     /// steps go as aimed. It keeps on that way until its run at its goal is
@@ -290,15 +296,37 @@ pub struct Entity {
     pub roam: Option<Roam>,
 }
 
+/// How a mob's or pet's step went (`Entity::step_on`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stride {
+    /// Taken as aimed, nothing in the way (and, for a held mob, nothing
+    /// between it and its goal).
+    Clear,
+    /// Turned aside by something but still most of the way (a glance off a
+    /// trunk, a slide along a face at a shallow angle): getting on with it,
+    /// and not a clear run either.
+    Glance,
+    /// Refused by the slope rule, held by something on the ground, or along
+    /// a wall: not getting on with it.
+    Held,
+}
+
 /// The stuck clock (the first hills): started by a step that did not get on
 /// with it (the slope rule refused it at a face, or something on the ground
 /// held it and it is walking round), and kept until the entity comes
 /// `STUCK_PROGRESS_M` closer to the same goal than it was then, the goal
-/// changes, or it has had `STUCK_CLEAN_SECS` of steps all taken as aimed. Read
-/// against `MOB_STUCK_SECS`. One step taken does not stop it: a mob sliding
-/// along a face's foot after a player walking the lip above moves, and gets no
-/// closer. A whole second of them does: a mob that bumped one tree in a chase
-/// and has run freely since is not held, however fast its target runs.
+/// changes, or it has had `STUCK_CLEAN_SECS` of steps all taken as aimed
+/// (`Stride::Clear`). Read against `MOB_STUCK_SECS`. One step taken does not
+/// stop it: a mob sliding along a face's foot after a player walking the lip
+/// above moves, and gets no closer. A whole second of clear steps does: a mob
+/// that bumped one tree in a chase and has run freely since is not held,
+/// however fast its target runs. A step counts toward that second only when
+/// the whole way to the goal is open, and glances never do: a mob circling a
+/// crate or a roof whose top holds its target glances off its sides, swings
+/// wide at its corners and runs back in, and never has the way open (the
+/// integration test of 2026-12-12, where the clock was cleared every lap and
+/// the mob never gave up, so a player on the crate could chip it down at no
+/// risk).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StuckClock {
     pub since: Instant,
@@ -404,6 +432,7 @@ impl Entity {
             base_stats: PrimaryStats::default(),
             active_buffs: Vec::new(),
             stuck: None,
+            progress_mark: None,
             detour: None,
             roam: None,
         };
@@ -470,6 +499,7 @@ impl Entity {
             base_stats: base,
             active_buffs: Vec::new(),
             stuck: None,
+            progress_mark: None,
             detour: None,
             roam: None,
         }
@@ -715,6 +745,7 @@ impl Entity {
         self.state = new_state;
         self.state_entered_at = now;
         self.stuck = None;
+        self.progress_mark = None;
         self.detour = None;
     }
 
@@ -736,11 +767,11 @@ impl Entity {
     /// its target: the slide always leads back to the point nearest the
     /// target. A wall that ends in a corner sends it the other way.
     ///
-    /// Returns whether the step got on with it: taken as aimed, or turned
-    /// aside but still most of the way (a glance off a trunk). A step the
-    /// slope rule refused, a held one, and every step along a wall return
-    /// false: the stuck clock starts on those, and the evade rule reads them
-    /// as "not on a clear run at its target".
+    /// Returns how the step went (`Stride`): taken as aimed, turned aside but
+    /// still most of the way (a glance off a trunk), or held. A step the slope
+    /// rule refused, a held one, and every step along a wall are held: the
+    /// stuck clock starts on those, and the evade rule reads them as "not on
+    /// a clear run at its target".
     ///
     /// A land creature never stands in swimming depth (world/water.rs). One
     /// that finds itself there (a charm that ended out in a lake, where the
@@ -752,7 +783,7 @@ impl Entity {
         terrain: &crate::world::terrain::Terrain,
         goal: Vec3f,
         step: f32,
-    ) -> bool {
+    ) -> Stride {
         // (A creature on a bridge over the water is not in it.)
         if !self.is_pet()
             && terrain
@@ -763,12 +794,16 @@ impl Entity {
             if terrain.float_height(shore.x, shore.z).is_some() {
                 // Nowhere to go (its home is under water too): held, as any
                 // land creature at swimming depth is.
-                return false;
+                return Stride::Held;
             }
             self.pos = shore;
             self.detour = None;
-            return true;
+            return Stride::Clear;
         }
+        // A step whose share over the ground is less than this is aimed
+        // (nearly) straight up or down at its goal (`step_toward` is three
+        // dimensional): a goal it cannot get any closer to.
+        const STRAIGHT_UP: f32 = 0.05;
         // Sine and cosine of the two turns tried.
         const TURNS: [(f32, f32); 2] = [
             (
@@ -811,7 +846,7 @@ impl Entity {
         }
 
         let mut end = from;
-        let mut on_its_way = false;
+        let mut stride = Stride::Held;
         let mut found = false;
         if let Some((ax, az)) = self.detour {
             // On along the wall, bending with it.
@@ -828,10 +863,34 @@ impl Entity {
         }
         if !found {
             let (direct, deflected) = walk(aim);
-            if !deflected || want <= 0.0 || from.dist_to(direct) >= enough {
-                // As aimed, or a glance.
+            if want < step * STRAIGHT_UP {
+                // Its goal is (nearly) straight over or under it: under a
+                // bridge or an arch its target stands on, it can get no
+                // closer by any step. Held, so the stuck clock and the evade
+                // rule hold it as they hold one below a face; before, such a
+                // step was clear, and a mob stood under a player on a bridge
+                // for good, open to anyone beside it (the mob soak's find,
+                // 2026-12-12).
                 end = direct;
-                on_its_way = true;
+            } else if !deflected {
+                end = direct;
+                // A held mob's step counts as a clear run only when the whole
+                // way to its goal is open (asked only while its stuck clock
+                // runs): one circling a crate whose top holds its target swings
+                // wide at each corner, finds the next few metres open, runs
+                // back in straight and is held again, a lap after lap of
+                // "clear" seconds that would never let it give up.
+                stride = if self.stuck.is_none()
+                    || obstacles.run_clear_at(from, P2::of(goal), BODY_RADIUS, span)
+                {
+                    Stride::Clear
+                } else {
+                    Stride::Glance
+                };
+            } else if from.dist_to(direct) >= enough {
+                // A glance.
+                end = direct;
+                stride = Stride::Glance;
             } else {
                 // Held. To one side or the other, whichever moves; when both
                 // do, the side whose way round is shorter (`scout_way_round`).
@@ -879,20 +938,67 @@ impl Entity {
             .filter(|float| !(on_a_top && footed.y > *float))
         {
             if !self.is_pet() {
-                return false;
+                return Stride::Held;
             }
             self.pos = Vec3f {
                 x: to.x,
                 y: float,
                 z: to.z,
             };
-            return on_its_way;
+            return stride;
         }
         if !terrain.foot_step_ok(self.pos, to) || terrain.head_meets_underside(self.pos, footed) {
-            return false;
+            return Stride::Held;
+        }
+        // Off a top more than a step over the ground below it: the top it
+        // leaves is a wall from down there, and the body's edge can still
+        // overlap it (its middle has left the top, not all of it). It slides
+        // clear by that overlap, with the push a step's pieces use, or the
+        // step is held. Left overlapping, its next step began inside a solid
+        // and was spent getting out by the placement search, which can carry
+        // a body metres (the mob soak's find, 2026-12-12: 1.5 m in a tick,
+        // round the far side of the deck it had stepped off).
+        let mut footed = footed;
+        let down = Span::on_foot(footed.y);
+        if footed.y < self.pos.y && !obstacles.is_free_at(P2::of(footed), BODY_RADIUS, down) {
+            let out = obstacles.pushed_clear_at(P2::of(footed), BODY_RADIUS, down);
+            let slid = terrain.footing(
+                self.pos,
+                Vec3f {
+                    x: out.x,
+                    y: footed.y,
+                    z: out.z,
+                },
+            );
+            // The slide must leave the body further along its aim than a
+            // real step goes, or the step is not taken: a slide can push a
+            // body back where it stood, or past it, beside a crate whose
+            // top is a step over the spot with the ground falling away
+            // toward it (a floor from here, a wall a stride on). Taken, the
+            // step was judged clear and went nowhere, or round a loop of a
+            // few ticks back to its start, so no stuck clock ever ran and
+            // the mob stood there for good, neither giving up nor evading
+            // (the mob fuzz's two finds, 2026-12-12).
+            let along = if want > 0.0 {
+                ((out.x - from.x) * (aim.x - from.x) + (out.z - from.z) * (aim.z - from.z)) / want
+            } else {
+                0.0
+            };
+            if along < enough
+                || out.dist_to(P2::of(footed)) > BODY_RADIUS + FREE_SLACK
+                || !obstacles.is_free_at(out, BODY_RADIUS, Span::on_foot(slid.y))
+                || !terrain.foot_step_ok(self.pos, slid)
+                || terrain.head_meets_underside(self.pos, slid)
+                || terrain
+                    .float_height(slid.x, slid.z)
+                    .is_some_and(|float| slid.y <= float + 0.05)
+            {
+                return Stride::Held;
+            }
+            footed = slid;
         }
         self.pos = footed;
-        on_its_way
+        stride
     }
 
     /// Where a land creature found in swimming depth at `from` is set down:
@@ -927,41 +1033,66 @@ impl Entity {
     }
 
     /// The stuck clock after a step toward `goal`, now `dist` away, was tried
-    /// (`StuckClock`): cleared by a new goal or by coming `STUCK_PROGRESS_M`
-    /// closer, started by a refused step. True once it has run
-    /// `MOB_STUCK_SECS`.
+    /// (`StuckClock`): cleared by a new goal, by coming `STUCK_PROGRESS_M`
+    /// closer or by a second of clear steps, started by a held one; a glance
+    /// neither starts it nor counts toward the clear second. True once it has
+    /// run `MOB_STUCK_SECS`.
     fn stuck_too_long(
         &mut self,
-        moved: bool,
+        stride: Stride,
         goal: Option<EntityId>,
         dist: f32,
         now: Instant,
     ) -> bool {
         if let Some(c) = self.stuck {
-            if c.goal != goal || dist <= c.start_dist - crate::world::STUCK_PROGRESS_M {
+            if c.goal != goal {
                 self.stuck = None;
+            } else if dist <= c.start_dist - crate::world::STUCK_PROGRESS_M {
+                self.stuck = None;
+                self.progress_mark = Some((goal, dist, now));
             }
         }
-        if !moved {
+        if stride == Stride::Held {
             match self.stuck.as_mut() {
                 Some(c) => {
                     c.last_refused = now;
                     c.clean_since = None;
                 }
                 None => {
+                    // Held again soon after the last clock was cleared by
+                    // progress toward the same goal: progress counts from
+                    // the nearer of here and there. A mob held along a wall
+                    // that worked a metre closer, drifted back out and was
+                    // held again, a lap of a few seconds, cleared its clock
+                    // on every lap and never gave up (the mob fuzz's third
+                    // find, 2026-12-12).
+                    let start_dist = match self.progress_mark {
+                        Some((g, d, at))
+                            if g == goal
+                                && now.duration_since(at).as_secs_f32()
+                                    < crate::world::MOB_STUCK_SECS =>
+                        {
+                            dist.min(d)
+                        }
+                        _ => dist,
+                    };
                     self.stuck = Some(StuckClock {
                         since: now,
                         goal,
-                        start_dist: dist,
+                        start_dist,
                         last_refused: now,
                         clean_since: None,
                     })
                 }
             }
         } else if let Some(c) = self.stuck.as_mut() {
-            let since = *c.clean_since.get_or_insert(now);
-            if now.duration_since(since).as_secs_f32() >= crate::world::STUCK_CLEAN_SECS {
-                self.stuck = None;
+            if stride == Stride::Glance {
+                c.clean_since = None;
+            } else {
+                let since = *c.clean_since.get_or_insert(now);
+                if now.duration_since(since).as_secs_f32() >= crate::world::STUCK_CLEAN_SECS {
+                    self.stuck = None;
+                }
             }
         }
         self.stuck.is_some_and(|c| {
@@ -1420,9 +1551,9 @@ impl Entity {
                     let snare = self.snare_factor();
                     let step = self.move_speed() * (1.0 - snare) * dt;
                     self.face_toward(target_pos);
-                    let moved = self.step_on(terrain, target_pos, step);
+                    let stride = self.step_on(terrain, target_pos, step);
                     let dist = self.pos.distance_to(target_pos);
-                    if self.stuck_too_long(moved, Some(target_id), dist, now) {
+                    if self.stuck_too_long(stride, Some(target_id), dist, now) {
                         // A target it cannot reach (above a face): drop it.
                         // The follow branch takes over, and the inheritance
                         // pre-pass may hand it back to try again.
@@ -1459,9 +1590,9 @@ impl Entity {
                     let snare = self.snare_factor();
                     let step = self.move_speed() * (1.0 - snare) * dt;
                     self.face_toward(owner_pos);
-                    let moved = self.step_on(terrain, owner_pos, step);
+                    let stride = self.step_on(terrain, owner_pos, step);
                     let dist = self.pos.xz_distance_to(owner_pos);
-                    if self.stuck_too_long(moved, Some(owner_id), dist, now) {
+                    if self.stuck_too_long(stride, Some(owner_id), dist, now) {
                         // An owner it cannot reach (on a ledge): EQ's pets warp
                         // to their owner. Only to where the owner already is.
                         self.pos = terrain.support_vec(owner_pos, 0.0);
@@ -1542,9 +1673,9 @@ impl Entity {
         let snare = self.snare_factor();
         let step = self.enraged_speed() * (1.0 - snare) * dt;
         self.face_toward(target_pos);
-        let moved = self.step_on(terrain, target_pos, step);
+        let stride = self.step_on(terrain, target_pos, step);
         let dist = self.pos.distance_to(target_pos);
-        if self.stuck_too_long(moved, Some(target_id), dist, now) {
+        if self.stuck_too_long(stride, Some(target_id), dist, now) {
             // EQ's rule: a mob that cannot reach its target (above a face)
             // gives up on it. It forgets that one only and turns on the next
             // attacker it has hate for; with none left it walks home, where
@@ -1633,9 +1764,9 @@ impl Entity {
         }
         let step = self.enraged_speed() * dt;
         self.face_toward(self.spawn_pos);
-        let moved = self.step_on(terrain, self.spawn_pos, step);
+        let stride = self.step_on(terrain, self.spawn_pos, step);
         let dist = self.pos.distance_to(self.spawn_pos);
-        if self.stuck_too_long(moved, None, dist, now) {
+        if self.stuck_too_long(stride, None, dist, now) {
             // Home is up a face it came down: EQ's mobs warp home. The home
             // check next tick heals it and resets the fight.
             self.pos = terrain.support_vec(self.spawn_pos, 0.0);
@@ -2237,7 +2368,7 @@ mod tests {
     #[test]
     fn enemy_aggros_on_pet_when_no_player_nearby() {
         let now = Instant::now();
-        let mut e = Entity::from_spawn(0, Vec3f::ZERO, template(), now);
+        let mut e = Entity::from_spawn(0, crate::world::STARTER_SPAWN, template(), now);
         // Pet id sits in the dedicated partition; the value doesn't
         // matter for aggro logic (tick_idle picks by distance, not id).
         let pet_id = PET_ID_BASE + 17;
@@ -2245,7 +2376,7 @@ mod tests {
             pet_id,
             Vec3f {
                 x: 2.0,
-                y: 0.0,
+                y: crate::world::TOWN_LEVEL,
                 z: 0.0,
             },
         )];
@@ -2351,13 +2482,13 @@ mod tests {
     #[test]
     fn a_stunned_mob_neither_moves_nor_swings_and_a_hit_does_not_wake_it() {
         let now = Instant::now();
-        let mut e = Entity::from_spawn(0, Vec3f::ZERO, template(), now);
+        let mut e = Entity::from_spawn(0, crate::world::STARTER_SPAWN, template(), now);
         let player: EntityId = 1;
         let targets = vec![(
             player,
             Vec3f {
                 x: 1.0,
-                y: 0.0,
+                y: crate::world::TOWN_LEVEL,
                 z: 0.0,
             },
         )];
@@ -2391,7 +2522,10 @@ mod tests {
             swung |= ev.hit.is_some();
         }
         assert!(!swung, "2.75 s of ticks inside the 3 s stun: no swing");
-        assert!(e.pos.distance_to(Vec3f::ZERO) < 1e-3, "and it did not move");
+        assert!(
+            e.pos.distance_to(crate::world::STARTER_SPAWN) < 1e-3,
+            "and it did not move"
+        );
         let mut swung_after = false;
         for _ in 0..30 {
             let ev = e.tick_ai(
@@ -2839,24 +2973,41 @@ mod tests {
         let goal = Some(7);
         let mut e = idle_entity();
         assert!(
-            !e.stuck_too_long(false, goal, 10.0, t0),
+            !e.stuck_too_long(Stride::Held, goal, 10.0, t0),
             "held: the clock starts"
         );
         assert!(e.stuck.is_some());
         // Half a second clean, one held step, most of a second clean: still held.
         for i in 1..=10 {
-            let _ = e.stuck_too_long(true, goal, 10.5, at(i as f32 * 0.05));
+            let _ = e.stuck_too_long(Stride::Clear, goal, 10.5, at(i as f32 * 0.05));
         }
-        let _ = e.stuck_too_long(false, goal, 10.5, at(0.55));
+        let _ = e.stuck_too_long(Stride::Held, goal, 10.5, at(0.55));
         for i in 12..=30 {
-            let _ = e.stuck_too_long(true, goal, 11.0, at(i as f32 * 0.05));
+            let _ = e.stuck_too_long(Stride::Clear, goal, 11.0, at(i as f32 * 0.05));
         }
         assert!(e.stuck.is_some(), "0.95 s clean is not yet a second");
         // The second completes, the target further off than ever: free.
         for i in 31..=33 {
-            let _ = e.stuck_too_long(true, goal, 12.0, at(i as f32 * 0.05));
+            let _ = e.stuck_too_long(Stride::Clear, goal, 12.0, at(i as f32 * 0.05));
         }
         assert!(e.stuck.is_none(), "a clean second ends it");
+
+        // Glances are not clear steps: a mob circling a crate that holds its
+        // target glances off its sides (well over a second at a time) and
+        // turns at its corners, and the clock keeps running to MOB_STUCK_SECS
+        // however long it does.
+        let mut e = idle_entity();
+        let _ = e.stuck_too_long(Stride::Held, goal, 3.0, t0);
+        let mut gave_up = false;
+        for i in 1..=170 {
+            let stride = if i % 25 == 0 {
+                Stride::Held
+            } else {
+                Stride::Glance
+            };
+            gave_up |= e.stuck_too_long(stride, goal, 3.0, at(i as f32 * 0.05));
+        }
+        assert!(gave_up, "a mob glancing round its target's top gives up");
     }
 
     /// A trunk on the way costs a mob a step aside and nothing else: it
@@ -3231,17 +3382,26 @@ mod tests {
         let goal = Some(7);
         let mut e = idle_entity();
         assert!(
-            !e.stuck_too_long(true, goal, 10.0, t0),
+            !e.stuck_too_long(Stride::Clear, goal, 10.0, t0),
             "a step taken starts nothing"
         );
         assert!(e.stuck.is_none());
         assert!(
-            !e.stuck_too_long(false, goal, 10.0, t0),
+            !e.stuck_too_long(Stride::Held, goal, 10.0, t0),
             "a refused step starts the clock"
         );
         // Steps taken, none closer, past the window: it has been held.
         for i in 1..170 {
-            let held = e.stuck_too_long(i % 3 != 0, goal, 10.2, at(i as f32 * 0.05));
+            let held = e.stuck_too_long(
+                if i % 3 != 0 {
+                    Stride::Clear
+                } else {
+                    Stride::Held
+                },
+                goal,
+                10.2,
+                at(i as f32 * 0.05),
+            );
             assert_eq!(
                 held,
                 i as f32 * 0.05 >= crate::world::MOB_STUCK_SECS,
@@ -3249,13 +3409,13 @@ mod tests {
             );
         }
         // A metre closer than it began: no longer stuck.
-        assert!(!e.stuck_too_long(true, goal, 8.9, at(8.5)));
+        assert!(!e.stuck_too_long(Stride::Clear, goal, 8.9, at(8.5)));
         assert!(e.stuck.is_none());
         // A new goal starts afresh (the review: a target switch inherited the
         // old target's time).
-        assert!(!e.stuck_too_long(false, goal, 10.0, at(9.0)));
+        assert!(!e.stuck_too_long(Stride::Held, goal, 10.0, at(9.0)));
         assert!(
-            !e.stuck_too_long(false, Some(8), 4.0, at(17.5)),
+            !e.stuck_too_long(Stride::Held, Some(8), 4.0, at(17.5)),
             "a new goal is not held yet"
         );
         assert_eq!(e.stuck.map(|c| c.goal), Some(Some(8)));
@@ -3780,7 +3940,10 @@ mod tests {
         let mut mob = Entity::from_spawn(0, home, template(), start);
         mob.pos = middle;
         assert!(t.float_height(mob.pos.x, mob.pos.z).is_some());
-        assert!(mob.step_on(&t, swimmer, 0.25), "set ashore, it got on");
+        assert!(
+            mob.step_on(&t, swimmer, 0.25) != Stride::Held,
+            "set ashore, it got on"
+        );
         assert!(
             t.float_height(mob.pos.x, mob.pos.z).is_none(),
             "out of swimming depth: {:?}",
@@ -3822,7 +3985,7 @@ mod tests {
 
         // A mob whose home is in the water too is held where it is.
         let mut lost = Entity::from_spawn(2, middle, template(), start);
-        assert!(!lost.step_on(&t, swimmer, 0.25));
+        assert_eq!(lost.step_on(&t, swimmer, 0.25), Stride::Held);
         assert_eq!(
             (lost.pos.x, lost.pos.y, lost.pos.z),
             (middle.x, middle.y, middle.z)

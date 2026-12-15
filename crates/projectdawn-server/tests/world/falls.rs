@@ -243,7 +243,7 @@ async fn a_fall_to_zero_leaves_the_corpse_where_the_body_landed() {
 /// record nothing. On the server before the tool, nobody was ever flung.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flung_gm_lands_for_the_formulas_damage() {
-    let h = start_both().await;
+    let h = start_on_the_floor().await;
     let pool = db::open(&h.db_url).await.expect("open pool");
     let fling_rows = |pool: sqlx::SqlitePool| async move {
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM gm_actions WHERE command = 'dev_fling'")

@@ -384,7 +384,6 @@ pub(super) fn fan_out_events(
     let Intents {
         to_disconnect,
         cast_fanouts,
-        jump_fanouts,
         combat_fanouts,
         death_fanouts,
         player_target_fanouts,
@@ -399,30 +398,6 @@ pub(super) fn fan_out_events(
     //     in_world clients including the owner. Step 4a still uses
     //     `fan_out_resources` to seed new joiners with the current
     //     value.)
-    // 4b-jump. The jump relay: one PlayerJumped per jump begun this tick,
-    //     to the in-world players who can see the jumper (the AOI view,
-    //     the same audience as the jumper's Position fan in step 6; a
-    //     jump is seen, not heard: the user's "jump check" on someone
-    //     far off, 2026-10-29), never to the jumper. The relay is the
-    //     peers' animation cue and nothing else: since the server took
-    //     over the jump (docs/design/standing_on_scenery.md) the arc
-    //     itself reaches them in the jumper's Positions.
-    for jumper_id in jump_fanouts.drain(..) {
-        if to_disconnect.contains(&jumper_id) {
-            continue;
-        }
-        let Some(jumper) = connections.get(&jumper_id) else {
-            continue;
-        };
-        let visible = aoi.entities_visible_from(jumper.aoi_cell);
-        let recipients: Vec<ClientId> = connections
-            .iter()
-            .filter(|(id, c)| **id != jumper_id && c.in_world && visible.contains(id))
-            .map(|(id, _)| *id)
-            .collect();
-        handlers::fan_out_player_jumped(&mut *server, &recipients, jumper.char_id as u64);
-    }
-
     // 4c. Cast lifecycle fan-out — owning client → every other in_world
     //     peer. Events processed in arrival order so CastStart precedes
     //     CastComplete from the same sender. Sender receives nothing

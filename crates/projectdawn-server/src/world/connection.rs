@@ -413,6 +413,10 @@ pub struct PerConnection {
     /// step has not yet taken or turned down. The step takes it only for a
     /// body on the ground, on foot, able to move (docs/design/standing_on_scenery.md).
     pub jump_wanted: bool,
+    /// A jump the movement step took this tick. The relay reads it
+    /// (`take_jump_relay`), so peers are cued only for a jump the server
+    /// made, never for one it turned down.
+    pub jump_taken: bool,
     /// When this player's last jump was relayed (`JUMP_RELAY_MIN_INTERVAL`).
     pub last_jump_relayed_at: Option<Instant>,
     /// The `crouching` flag of the last accepted Move (PD_W0033). Read into
@@ -850,6 +854,7 @@ impl PerConnection {
             last_move_received: None,
             last_move_jumping: false,
             jump_wanted: false,
+            jump_taken: false,
             last_jump_relayed_at: None,
             crouching: false,
             pose_told: protocol::world::Pose::Standing,
@@ -1175,29 +1180,34 @@ impl PerConnection {
         Some(pose)
     }
 
-    /// Record a Move's `jumping` flag and say whether a jump should be
-    /// relayed now: only on the flag's rising edge (a held flag is one jump),
-    /// and at most once per [`super::JUMP_RELAY_MIN_INTERVAL`]. A relayed
-    /// jump stands the player, as a step does. The rising edge also asks the
-    /// movement step for a jump (`jump_wanted`), which the step takes only
-    /// for a body that can jump: the flag does what the space bar does, and
-    /// nothing else.
-    pub fn note_move_jump(&mut self, jumping: bool, now: Instant) -> bool {
-        let rising = jumping && !self.last_move_jumping;
+    /// Record a Move's `jumping` flag. Its rising edge (a held flag is one
+    /// jump) asks the movement step for a jump (`jump_wanted`), which the
+    /// step takes only for a body that can jump: the flag does what the
+    /// space bar does, and nothing else.
+    pub fn note_move_jump(&mut self, jumping: bool) {
+        if jumping && !self.last_move_jumping {
+            self.jump_wanted = true;
+        }
         self.last_move_jumping = jumping;
-        if !rising {
+    }
+
+    /// Whether to cue the players who can see this one with a jump now:
+    /// only for a jump the movement step took this tick (`jump_taken`, read
+    /// and cleared here), and at most once per
+    /// [`super::JUMP_RELAY_MIN_INTERVAL`]. A jump the server turned down (in
+    /// the air, afloat, flying, rooted, stunned, mezzed, dead) is never
+    /// shown to anyone.
+    pub fn take_jump_relay(&mut self, now: Instant) -> bool {
+        if !std::mem::take(&mut self.jump_taken) {
             return false;
         }
-        self.jump_wanted = true;
         let due = self
             .last_jump_relayed_at
             .is_none_or(|t| now.duration_since(t) >= super::JUMP_RELAY_MIN_INTERVAL);
-        if !due {
-            return false;
+        if due {
+            self.last_jump_relayed_at = Some(now);
         }
-        self.last_jump_relayed_at = Some(now);
-        self.is_sitting = false;
-        true
+        due
     }
 
     pub fn touch(&mut self, now: Instant) {
@@ -1849,38 +1859,42 @@ mod tests {
         );
     }
 
-    /// The jump relay's rule: a jump is relayed on the flag's rising edge
-    /// only (a held flag is one jump, a cleared flag relays nothing), and
-    /// not again inside JUMP_RELAY_MIN_INTERVAL however many edges a forged
-    /// stream sends; a relayed jump stands the player.
+    /// The jump's two halves. A Move's `jumping` flag asks for a jump on its
+    /// rising edge only (a held flag is one jump, a cleared flag asks for
+    /// nothing). The relay cues peers only for a jump the movement step took,
+    /// and not again inside JUMP_RELAY_MIN_INTERVAL; an asked-for jump the
+    /// step never took cues nobody.
     #[test]
-    fn a_jump_relays_on_the_rising_edge_and_not_again_inside_the_interval() {
+    fn a_jump_is_asked_on_the_rising_edge_and_relayed_only_when_taken() {
         let t0 = Instant::now();
         let mut conn = PerConnection::from_spawn(test_spawn(), t0);
-        conn.is_sitting = true;
-        assert!(!conn.note_move_jump(false, t0), "no flag, no jump");
-        assert!(conn.note_move_jump(true, t0), "the rising edge relays");
-        assert!(!conn.is_sitting, "a jump stands the player");
+        conn.note_move_jump(false);
+        assert!(!conn.jump_wanted, "no flag, no jump");
+        conn.note_move_jump(true);
+        assert!(conn.jump_wanted, "the rising edge asks for a jump");
+        conn.jump_wanted = false;
+        conn.note_move_jump(true);
+        assert!(!conn.jump_wanted, "a held flag is the same jump");
+        conn.note_move_jump(false);
+        assert!(!conn.jump_wanted, "clearing it asks for nothing");
+
         assert!(
-            !conn.note_move_jump(true, t0 + Duration::from_millis(50)),
-            "a held flag is the same jump"
+            !conn.take_jump_relay(t0),
+            "a jump the step never took cues nobody"
         );
+        conn.jump_taken = true;
+        assert!(conn.take_jump_relay(t0), "a taken jump is relayed");
+        assert!(!conn.jump_taken, "the relay reads the mark once");
+        conn.jump_taken = true;
         assert!(
-            !conn.note_move_jump(false, t0 + Duration::from_millis(100)),
-            "clearing it relays nothing"
+            !conn.take_jump_relay(t0 + Duration::from_millis(150)),
+            "a second taken jump inside the interval is not relayed"
         );
-        assert!(
-            !conn.note_move_jump(true, t0 + Duration::from_millis(150)),
-            "a second edge inside the interval is dropped"
-        );
+        conn.jump_taken = true;
         let later = t0 + super::super::JUMP_RELAY_MIN_INTERVAL + Duration::from_millis(1);
         assert!(
-            !conn.note_move_jump(false, later),
-            "the flag clears between jumps"
-        );
-        assert!(
-            conn.note_move_jump(true, later),
-            "past the interval the next edge relays again"
+            conn.take_jump_relay(later),
+            "past the interval the next taken jump relays again"
         );
     }
 }

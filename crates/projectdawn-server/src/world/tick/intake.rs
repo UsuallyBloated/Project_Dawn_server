@@ -134,7 +134,6 @@ fn route_outcome(
         to_disconnect,
         newly_in_world,
         cast_fanouts,
-        jump_fanouts,
         combat_fanouts,
         death_fanouts,
         player_target_fanouts,
@@ -197,7 +196,6 @@ fn route_outcome(
                 },
             ));
         }
-        Outcome::JumpFanOut => jump_fanouts.push(client_id),
         Outcome::CastCompleteFanOut { spell_name } => {
             cast_fanouts.push((client_id, CastEvent::Complete { spell_name }));
         }

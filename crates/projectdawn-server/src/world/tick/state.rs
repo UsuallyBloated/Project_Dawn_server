@@ -358,9 +358,6 @@ pub(super) struct Intents {
     // out in order — coalescing CastStart + CastComplete from the same
     // sender would silently drop a fast-cast complete.
     pub(super) cast_fanouts: Vec<(ClientId, CastEvent)>,
-    // Jumps begun this tick (the rising edge of a Move's `jumping`),
-    // relayed below to the players who can see each jumper.
-    pub(super) jump_fanouts: Vec<ClientId>,
     // Track 4 sub-task 4 combat events. Verbatim queue (Hit/Miss/Evade
     // are one-shot visuals, ordered).
     pub(super) combat_fanouts: Vec<(ClientId, CombatEvent)>,

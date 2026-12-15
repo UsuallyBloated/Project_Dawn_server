@@ -115,7 +115,7 @@ async fn gm_line_says(c: &mut WorldClient, line: &str, prefix: &str) -> Vec<Serv
 /// A plain account's `fly` does nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gm_flies_where_it_steers_and_lands_unhurt() {
-    let h = start_both().await;
+    let h = start_on_the_floor().await;
     let (mut c, char_id, max_hp) = gm(&h, "flyer").await;
     let mut seq: u32 = 1;
 
@@ -275,7 +275,7 @@ async fn a_flier_is_held_above_the_ground_on_the_plate_and_under_the_ceiling() {
 /// standing there, unhurt and on foot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flier_is_saved_on_the_ground_and_logs_in_on_foot() {
-    let h = start_both().await;
+    let h = start_on_the_floor().await;
     let (session, char_id, _stale) =
         provision_client(&h.auth_url, "flysave", "Flysavea", "Human", "Warrior").await;
     let pool = db::open(&h.db_url).await.expect("open pool");
@@ -399,7 +399,7 @@ async fn mobs_forget_a_flier_and_a_flier_cannot_fight() {
 /// too, and the dead cannot take off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fling_or_a_death_ends_flight() {
-    let h = start_both().await;
+    let h = start_on_the_floor().await;
     let (mut c, char_id, max_hp) = gm(&h, "flyend").await;
     let mut seq: u32 = 1;
 

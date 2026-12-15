@@ -115,9 +115,19 @@ pub(super) fn apply_absorb_exclusive(conn: &mut PerConnection, buff: ActiveBuff)
 pub(super) fn apply_player_spell_buffs(
     conn: &mut PerConnection,
     spell: &spells::Spell,
+    caster_level: i32,
     now: Instant,
 ) -> bool {
     let mut changed = false;
+    // Water breathing lasts by the caster's level, not the bearer's.
+    let breathing = spell.water_breathing_secs(caster_level);
+    if breathing > 0.0 {
+        apply_buff(
+            conn,
+            ActiveBuff::new_water_breathing(spell.name.clone(), breathing, now),
+        );
+        changed = true;
+    }
     if spell.hot_hps > 0.0 && spell.hot_duration > 0.0 {
         apply_buff(
             conn,

@@ -28,6 +28,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod mobs;
+pub use mobs::{mob_chase, ChaseReport};
+
 const CLIENT: renet::ClientId = 1;
 
 /// Decode `data` as one client message, as the wire would, and handle it.
@@ -1389,6 +1392,14 @@ on {terrain:?}"
             "a position that is not a number, {}",
             what()
         );
+        // The relay cues peers for the jumps the step marks taken, so the
+        // mark is the jump this walk says the body takes, and no other.
+        assert_eq!(
+            std::mem::take(&mut self.conn.jump_taken),
+            jumps,
+            "the step's jump mark disagrees with the jump the body takes, {}",
+            what()
+        );
         if on_plate_before {
             assert!(
                 terrain.on_plate(after.x, after.z),
@@ -2112,7 +2123,7 @@ pub(crate) fn spawn() -> crate::db::CharacterSpawn {
             copper: 1,
         },
         zone: None,
-        pos: (0.0, 0.0, 0.0),
+        pos: (0.0, super::TOWN_LEVEL, 0.0),
         yaw: 0.0,
         bind: None,
         hunger: 14400.0,

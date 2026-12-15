@@ -45,10 +45,6 @@ pub enum Outcome {
     CastFailFanOut {
         reason: String,
     },
-    /// The owning client's Move carried a jump's rising edge
-    /// (`PerConnection::note_move_jump`). The tick loop fans one
-    /// `PlayerJumped` to the players who can see the jumper.
-    JumpFanOut,
     /// Track 4 sub-task 4 — combat outcome from the attacker's POV. Pure
     /// visual fan-out; payload travels verbatim in the matching server
     /// variant.
@@ -1033,13 +1029,10 @@ pub fn handle_message(
             // The jump (docs/design/standing_on_scenery.md): the flag's
             // rising edge asks the movement step for one, which takes it only
             // from a body that could jump (`jump_wanted`); nothing here moves
-            // the body. The edge is also relayed as a one-shot cue for peers'
-            // animation: the arc itself reaches them in the Positions.
-            if conn.note_move_jump(jumping, now) {
-                Outcome::JumpFanOut
-            } else {
-                Outcome::Continue
-            }
+            // the body, and nothing here cues peers: the movement step relays
+            // a jump it took (`PerConnection::take_jump_relay`).
+            conn.note_move_jump(jumping);
+            Outcome::Continue
         }
 
         ClientWorldMsg::CastStartBroadcast {

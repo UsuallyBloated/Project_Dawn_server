@@ -979,14 +979,15 @@ mod tests {
         assert_eq!(t.grid_size(), 400);
         assert_eq!(t.cell_size(), 10.0);
         // The 4 km plate (the client's data/terrain_features.toml): the town
-        // flat at the floor, the Wraith Gate plateau's cliff, the Greywood
+        // flat on its rise, TOWN_LEVEL over the floor, the Wraith Gate plateau's cliff, the Greywood
         // ridge's wall, the pass through it (its floor at the level of the
         // ground at its mouths), and the mountains at the plate's edge, well
         // over 160 m everywhere. The rolling ground rides over the plateau
         // and the pass (2026-11-16), so they are held by their shapes, not
         // by fixed heights.
-        assert_eq!(t.ground(0.0, 0.0), t.floor_y());
-        assert_eq!(t.mesh_height(12.5, 5.0), Some(0.0));
+        let town = t.floor_y() + crate::world::TOWN_LEVEL;
+        assert_eq!(t.ground(0.0, 0.0), town);
+        assert_eq!(t.mesh_height(12.5, 5.0), Some(town));
         // The cliff: the plateau's west lip stands 50 m or more over the
         // ground one cell past its foot (42 m of fall takes all of max HP).
         let lip = t.ground(1455.0, 0.0);
@@ -1225,15 +1226,18 @@ mod tests {
         // one this far, and the counter is for the slope rule alone.
         let p = t.player_step(at(3.0, 4.0), f32::NAN, 0.0);
         assert!(!p.refused, "{p:?}");
-        assert_eq!((p.pos.x, p.pos.y, p.pos.z), (3.0, 0.0, 4.0));
+        assert_eq!(
+            (p.pos.x, p.pos.y, p.pos.z),
+            (3.0, crate::world::TOWN_LEVEL, 4.0)
+        );
         let floating = Vec3f {
             x: 3.0,
-            y: 9.0,
+            y: crate::world::TOWN_LEVEL + 9.0,
             z: 4.0,
         };
         let pinned = t.player_step(floating, 0.0, 0.0);
         assert!(!pinned.refused);
-        assert_eq!(pinned.pos.y, 0.0);
+        assert_eq!(pinned.pos.y, crate::world::TOWN_LEVEL);
     }
 
     /// A plate 10 m square at the origin, 5 m over the floor: what the zone's

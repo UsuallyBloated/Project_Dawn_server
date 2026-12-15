@@ -98,14 +98,24 @@ pub(in crate::world) fn head_under(conn: &PerConnection, terrain: &Terrain) -> b
             .is_some_and(|float| conn.pos.y < float - water::HEAD_UNDER)
 }
 
+/// Whether a body bears water breathing (Enduring Breath): it needs no air
+/// while the buff holds.
+pub(in crate::world) fn breathes_water(conn: &PerConnection) -> bool {
+    conn.active_buffs
+        .iter()
+        .any(|b| matches!(b.effect, buffs::BuffEffect::WaterBreathing))
+}
+
 /// One body's breath for one tick. With its head under, its air runs down a
 /// second a second; with none left it is hurt every `DROWN_INTERVAL_SECS`,
 /// `DROWN_FIRST_DAMAGE` the first time and double each time after (the first
 /// hit comes one interval after the air runs out). With its head out the air
 /// comes back `AIR_REFILL_RATE` times as fast and the doubling starts over.
 /// The dead hold no breath (`head_under` is never true of them), so a body
-/// that drowned has its air back before it can respawn. The hit points are
-/// taken here; the caller tells the player and marks the damage.
+/// that drowned has its air back before it can respawn. A body bearing water
+/// breathing (`breathes_water`) breathes under water as above it: its air
+/// comes back and it never drowns. The hit points are taken here; the caller
+/// tells the player and marks the damage.
 pub(in crate::world) fn breathe(
     conn: &mut PerConnection,
     terrain: &Terrain,
@@ -114,7 +124,7 @@ pub(in crate::world) fn breathe(
     let full = air_capacity_of(conn);
     let mut air = conn.air.unwrap_or(full).clamp(0.0, full);
     let mut event = None;
-    if head_under(conn, terrain) {
+    if head_under(conn, terrain) && !breathes_water(conn) {
         air = (air - dt).max(0.0);
         if air <= 0.0 {
             conn.drown_clock += dt;
@@ -290,6 +300,30 @@ mod tests {
         // A second of air was won back; it runs out and the next hit is 10.
         let hurts = breathe_for(&mut conn, &terrain, 1.0 + 2.5);
         assert_eq!(hurts, vec![10.0]);
+    }
+
+    #[test]
+    fn water_breathing_needs_no_air_and_its_end_brings_the_need_back() {
+        let terrain = pool();
+        let mut conn = swimmer(BED);
+        // Half the air gone and the drowning yet to come.
+        breathe_for(&mut conn, &terrain, 15.0);
+        let spent = conn.air.unwrap();
+        assert!((spent - 15.0).abs() < 0.01, "fifteen seconds used: {spent}");
+        conn.active_buffs.push(ActiveBuff::new_water_breathing(
+            "Enduring Breath".into(),
+            1_080.0,
+            Instant::now(),
+        ));
+        // Ten minutes on the bed: no hurt, and the air comes back.
+        assert!(breathe_for(&mut conn, &terrain, 600.0).is_empty());
+        assert_eq!(conn.air, Some(water::AIR_SECS_UNSKILLED));
+        assert_eq!(conn.drown_step, 0);
+        // The buff gone, the air runs down again from full.
+        conn.active_buffs.clear();
+        breathe_for(&mut conn, &terrain, 5.0);
+        let air = conn.air.unwrap();
+        assert!((air - 25.0).abs() < 0.01, "running down again: {air}");
     }
 
     #[test]

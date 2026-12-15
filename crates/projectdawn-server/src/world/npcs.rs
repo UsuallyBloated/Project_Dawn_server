@@ -185,7 +185,7 @@ mod tests {
     /// them. This is the constraint that sized NPC_SERVICE_RANGE.
     #[test]
     fn starter_spawn_reaches_every_town_npc() {
-        let spawn = Vec3f::ZERO;
+        let spawn = crate::world::STARTER_SPAWN;
         for id in [
             "brom",
             "aldric",
@@ -255,12 +255,19 @@ mod tests {
         );
         // Hadrik is within service range of the spawn; Brom is not the one who
         // sells swords.
-        assert!(vendor_stocking_within_range("Iron Short Sword", Vec3f::ZERO, |_| true).is_some());
+        assert!(vendor_stocking_within_range(
+            "Iron Short Sword",
+            crate::world::STARTER_SPAWN,
+            |_| true
+        )
+        .is_some());
         // The only vendor who stocks it refuses the buyer (faction): not for sale.
-        assert!(
-            vendor_stocking_within_range("Iron Short Sword", Vec3f::ZERO, |n| n.id != "hadrik")
-                .is_none()
-        );
+        assert!(vendor_stocking_within_range(
+            "Iron Short Sword",
+            crate::world::STARTER_SPAWN,
+            |n| n.id != "hadrik"
+        )
+        .is_none());
         // A named drop with a sell-back price.
         assert!(crate::world::items::lookup_by_name("Predator's Collar")
             .is_some_and(|i| i.vendor_price > 0));

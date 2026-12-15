@@ -38,11 +38,16 @@ use std::env;
 /// takes a barrel, a crate or a wall for a column a jump cannot land on, where
 /// this server stands the body on its top: the two would part at every one.
 ///
+/// 0.6.0: the Coldrun across the zone, the town on its rise, the Great Tor
+/// (2026-12-14). A 0.5.1 client draws the town 10 m under where this server
+/// stands everyone in it, no river, gorge or pools, and no Great Tor: it would
+/// walk through water and rock it cannot see.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.5.1";
+pub const MIN_CLIENT_VERSION: &str = "0.6.0";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -315,5 +320,15 @@ mod tests {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.5.1")), "{compiled}");
         assert!(!v("0.5.0").at_least(&compiled), "0.5.0 would still log in");
+    }
+
+    /// The last build without the Coldrun, the raised town and the Great Tor
+    /// says 0.5.1; the compiled minimum has to be above it, or that build logs
+    /// in and draws the town 10 m under where this server stands it.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_the_coldrun() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.6.0")), "{compiled}");
+        assert!(!v("0.5.1").at_least(&compiled), "0.5.1 would still log in");
     }
 }

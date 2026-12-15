@@ -43,11 +43,17 @@ use std::env;
 /// stands everyone in it, no river, gorge or pools, and no Great Tor: it would
 /// walk through water and rock it cannot see.
 ///
+/// 0.7.0: the public host (the hosting branch): the auth socket behind TLS
+/// (`wss://` for any server that is not local) and registration by invite
+/// code. A 0.6.0 client speaks plain `ws://` to a host name and sends no
+/// invite, so it can neither reach the auth service through the TLS proxy nor
+/// make an account; turned away at login with the out-of-date line instead.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.6.0";
+pub const MIN_CLIENT_VERSION: &str = "0.7.0";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -330,5 +336,15 @@ mod tests {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.6.0")), "{compiled}");
         assert!(!v("0.5.1").at_least(&compiled), "0.5.1 would still log in");
+    }
+
+    /// The last build without TLS and invite codes says 0.6.0; the compiled
+    /// minimum has to be above it, or that build logs in over a socket the
+    /// public host no longer serves in the clear, with no invite field.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_tls_and_invites() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.7.0")), "{compiled}");
+        assert!(!v("0.6.0").at_least(&compiled), "0.6.0 would still log in");
     }
 }

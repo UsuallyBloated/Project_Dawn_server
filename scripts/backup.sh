@@ -3,6 +3,11 @@
 # and wire to cron / systemd timer:
 #   0 4 * * * projectdawn /opt/projectdawn/scripts/backup.sh
 set -euo pipefail
+# Backups hold what the live database does (password hashes, every account),
+# so nothing this script writes may be read by anyone but this account: the
+# copies are made 600 and a directory created here 700. An existing backup
+# directory keeps its own mode (the runbook's one-time chmod 750 covers it).
+umask 077
 
 DB="${PROJECTDAWN_DB:-/var/lib/projectdawn/world.db}"
 DEST="${PROJECTDAWN_BACKUP_DIR:-/var/lib/projectdawn/backups}"

@@ -569,6 +569,7 @@ fn build_discipline_map() -> HashMap<&'static str, &'static str> {
         ("Haste", "alteration"),
         // Druid / Shaman (new)
         ("Spirit of Wolf", "alteration"),
+        ("Enduring Breath", "alteration"),
         // Bard (new)
         ("Selos' Melody", "alteration"),
         ("Anthem of the Hunt", "alteration"),

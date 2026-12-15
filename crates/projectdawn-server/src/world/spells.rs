@@ -119,6 +119,15 @@ pub struct Spell {
     pub move_speed_mult: f32,
     #[serde(default)]
     pub move_speed_duration: f32,
+    /// Water breathing (Enduring Breath): while it holds, the bearer needs no
+    /// air (tick/breath.rs). It lasts `water_breathing_per_level` seconds a
+    /// level of the caster, at most `water_breathing_duration` (EverQuest's
+    /// 18 minutes at level 6 to 27 at level 9: 180 s a level, 1,620 s at
+    /// most); with no per-level figure, `water_breathing_duration` flat.
+    #[serde(default)]
+    pub water_breathing_duration: f32,
+    #[serde(default)]
+    pub water_breathing_per_level: f32,
     #[serde(default)]
     pub haste_amount: f32,
     #[serde(default)]
@@ -277,6 +286,25 @@ pub fn parse_damage_type(s: &str) -> protocol::world::DamageType {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn enduring_breath_lasts_by_the_casters_level() {
+        let eb = lookup("Enduring Breath").expect("Enduring Breath is a server spell");
+        // EverQuest's: 18 minutes at level 6, 27 from level 9 on.
+        assert_eq!(eb.water_breathing_secs(6), 1_080.0);
+        assert_eq!(eb.water_breathing_secs(8), 1_440.0);
+        assert_eq!(eb.water_breathing_secs(9), 1_620.0);
+        assert_eq!(eb.water_breathing_secs(60), 1_620.0);
+        assert_eq!(eb.required_level("Druid"), 6);
+        assert_eq!(eb.required_level("Shaman"), 12);
+        assert_eq!(eb.required_level("Enchanter"), 12);
+        assert_eq!(eb.required_level("Ranger"), 20);
+        assert_eq!(eb.required_level("Beast Master"), 25);
+        // A spell without it lasts nothing of it.
+        let sow = lookup("Spirit of Wolf").unwrap();
+        assert_eq!(sow.water_breathing_secs(30), 0.0);
+    }
+
     use super::*;
 
     #[test]
@@ -549,6 +577,18 @@ impl Spell {
             .get(class)
             .copied()
             .unwrap_or(self.min_level)
+    }
+
+    /// How long this spell's water breathing lasts cast by a caster of
+    /// `level`, seconds; 0 for a spell without it.
+    pub fn water_breathing_secs(&self, level: i32) -> f32 {
+        if self.water_breathing_duration <= 0.0 {
+            return 0.0;
+        }
+        if self.water_breathing_per_level <= 0.0 {
+            return self.water_breathing_duration;
+        }
+        (self.water_breathing_per_level * level.max(1) as f32).min(self.water_breathing_duration)
     }
 }
 

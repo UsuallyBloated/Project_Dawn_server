@@ -58,12 +58,33 @@ pub async fn start_with_terrain(terrain: projectdawn_server::world::terrain::Ter
     start_with(false, None, Some(Arc::new(terrain)), None, None).await
 }
 
-/// A server whose flat world has `obstacles` standing on it (the obstacle
-/// model, `world::obstacles`). Fizzles off, as `start_both`.
+/// A server on a flat plate at the floor, height 0, the ground the tests
+/// written before the town stood on its rise compare heights with. Nothing in
+/// such a test goes near the town's people, who stand at the town's level.
+/// Fizzles off, as `start_both`.
+pub async fn start_on_the_floor() -> Harness {
+    start_with_terrain(floor_plate()).await
+}
+
+/// The default plate's size at the floor, height 0.
+fn floor_plate() -> projectdawn_server::world::terrain::Terrain {
+    projectdawn_server::world::terrain::Terrain::flat(200, 20.0, 0.0)
+}
+
+/// A server whose flat world, at the floor (height 0, where the tests' solids
+/// have their bases), has `obstacles` standing on it (the obstacle model,
+/// `world::obstacles`). Fizzles off, as `start_both`.
 pub async fn start_with_obstacles(
     obstacles: projectdawn_server::world::obstacles::Obstacles,
 ) -> Harness {
-    start_with(false, None, None, None, Some(Arc::new(obstacles))).await
+    start_with(
+        false,
+        None,
+        Some(Arc::new(floor_plate())),
+        None,
+        Some(Arc::new(obstacles)),
+    )
+    .await
 }
 
 /// A server with wandering wildlife ON, running `roam_table` (a
@@ -134,10 +155,13 @@ async fn start_with(
             // on (`Terrain::hold_to_plate`). It was 400 m until that rule, when
             // the walk from x = -200 to the Bonepile's spawn at -216 crossed its
             // edge. The NPC and safe-area tables still stand on the compiled
-            // ground, whose town is flat.
+            // ground, whose town is flat on its rise, so the plate stands at
+            // the town's level (TOWN_LEVEL) and the town's people stand on it.
             terrain: Some(terrain.unwrap_or_else(|| {
                 Arc::new(projectdawn_server::world::terrain::Terrain::flat(
-                    200, 20.0, 0.0,
+                    200,
+                    20.0,
+                    projectdawn_server::world::TOWN_LEVEL,
                 ))
             })),
             // And with nothing standing on it: the zone's trees and walls have

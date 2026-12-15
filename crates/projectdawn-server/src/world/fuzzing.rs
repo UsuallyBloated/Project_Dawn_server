@@ -2125,7 +2125,7 @@ pub(crate) fn spawn() -> crate::db::CharacterSpawn {
             copper: 1,
         },
         zone: None,
-        pos: (0.0, 0.0, 0.0),
+        pos: (0.0, super::TOWN_LEVEL, 0.0),
         yaw: 0.0,
         bind: None,
         hunger: 14400.0,

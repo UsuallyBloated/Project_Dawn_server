@@ -1458,6 +1458,8 @@ fn cast_ally(ctx: CastContext<'_>, w: CastWorld<'_>) {
     // (combat math reads them); the fanned BuffSnapshot
     // lets the target's client reconstruct the buff
     // locally (BuffManager.reconcile_with_server_snapshot).
+    // Some buffs last by the caster's level (water breathing).
+    let caster_level = connections.get(&caster_cid).map_or(1, |c| c.level);
     let Some(tc) = connections.get_mut(&target_cid) else {
         cast_resolution_lost(
             &mut *server,
@@ -1472,7 +1474,7 @@ fn cast_ally(ctx: CastContext<'_>, w: CastWorld<'_>) {
         );
         return;
     };
-    let ally_buff_changed = apply_player_spell_buffs(tc, spell, now);
+    let ally_buff_changed = apply_player_spell_buffs(tc, spell, caster_level, now);
     if ally_buff_changed {
         if let Some(tc) = connections.get(&target_cid) {
             handlers::fan_out_buff_snapshot(&mut *server, in_world_recipients_now, tc);
@@ -1778,7 +1780,8 @@ fn cast_self(ctx: CastContext<'_>, w: CastWorld<'_>) {
         tracing::error!(char_id = intent.caster, spell = %spell.name, "caster missing mid-cast; intent dropped");
         return;
     };
-    if apply_player_spell_buffs(cc, spell, now) {
+    let caster_level = cc.level;
+    if apply_player_spell_buffs(cc, spell, caster_level, now) {
         buff_changed = true;
     }
     if buff_changed {

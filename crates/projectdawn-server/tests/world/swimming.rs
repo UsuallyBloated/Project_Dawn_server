@@ -519,3 +519,72 @@ async fn a_swimmer_is_carried_down_a_river_and_can_swim_up_it() {
         "no headway up the river: {drifted:?} to {swum:?}"
     );
 }
+
+/// Enduring Breath: a level 6 Druid on the bed casts it on itself, is told the buff for
+/// EverQuest's 18 minutes at level 6, and stays under past its thirty seconds of air with
+/// no drowning, told its air coming back to full. It fails on the server before water
+/// breathing, which refused the spell as unknown and drowned the Druid at thirty-two
+/// seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enduring_breath_lets_a_diver_stay_under() {
+    let h = start_with_terrain(lake()).await;
+    let (session, char_id, stale) =
+        provision_client(&h.auth_url, "uBreathy", "Breathy", "Human", "Druid").await;
+    seed_position(&h.db_url, char_id, MID_X, Z).await;
+    set_char_level(&h.db_url, char_id, 6).await;
+    drop(stale);
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    for _ in 0..6 {
+        tick_one(&mut c.client, &mut c.transport);
+        tokio::time::sleep(TICK_DT).await;
+    }
+
+    // The bar, then the cast on itself.
+    c.send_cast_start("Enduring Breath", 4.0);
+    for _ in 0..3 {
+        tick_one(&mut c.client, &mut c.transport);
+        tokio::time::sleep(TICK_DT).await;
+    }
+    c.pump_for(Duration::from_millis(4100)).await;
+    c.send_cast_spell("Enduring Breath", Some(char_id as u64));
+    let snapshot = wait_alive(&mut c, Duration::from_secs(4), |m| {
+        matches!(m, ServerWorldMsg::BuffSnapshot { target, buffs }
+            if *target == char_id as u64 && buffs.iter().any(|(n, _)| n == "Enduring Breath"))
+    })
+    .await
+    .expect("the buff lands and is told");
+    if let ServerWorldMsg::BuffSnapshot { buffs, .. } = snapshot {
+        let left = buffs
+            .iter()
+            .find(|(n, _)| n == "Enduring Breath")
+            .map(|(_, r)| *r)
+            .unwrap_or_default();
+        assert!(
+            left > 1_070.0 && left <= 1_080.0,
+            "eighteen minutes from a level 6 caster: {left}"
+        );
+    }
+    let cast_at = Instant::now();
+
+    // Past thirty seconds of air and the two seconds to the first hit: no drowning,
+    // and the last air it is told is full.
+    let last_air = std::cell::Cell::new(None);
+    let drowned = wait_alive(&mut c, Duration::from_secs(36), |m| {
+        if let Some(air) = air_of(m) {
+            last_air.set(Some(air));
+        }
+        drowning_line(m, DROWN_FIRST_DAMAGE)
+    })
+    .await;
+    assert!(drowned.is_none(), "no drowning under water breathing");
+    assert!(
+        cast_at.elapsed().as_secs_f32() >= 35.0,
+        "the wait ran its length"
+    );
+    let (air, full) = last_air.get().expect("the air is told while it changes");
+    assert!(
+        air >= full - 0.01,
+        "the air is full under water breathing: {air} of {full}"
+    );
+}

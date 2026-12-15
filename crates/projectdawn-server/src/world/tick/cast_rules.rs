@@ -785,7 +785,11 @@ mod tests {
 
         #[test]
         fn resolves_each_target_kind_to_the_variant_its_arm_consumes() {
-            let at = |x: f32| Vec3f { x, y: 0.0, z: 0.0 };
+            let at = |x: f32| Vec3f {
+                x,
+                y: crate::world::TOWN_LEVEL,
+                z: 0.0,
+            };
             let caster: ClientId = 1;
             let friend: ClientId = 2;
             let rival: ClientId = 3;

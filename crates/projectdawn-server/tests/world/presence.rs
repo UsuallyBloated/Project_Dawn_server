@@ -1423,7 +1423,7 @@ async fn the_server_decides_run_speed() {
 /// throughout: the flag animates peers and moves nobody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_jump_reaches_the_players_nearby_once_and_moves_nobody() {
-    let h = start_both().await;
+    let h = start_on_the_floor().await;
     let (j_session, j_char_id, _) =
         provision_client(&h.auth_url, "jumper", "Hoppy", "Human", "Warrior").await;
     let (w_session, w_char_id, _) =

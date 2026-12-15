@@ -143,8 +143,16 @@ pub const ENEMY_FAN_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// created character starts at (`create_character` leaves `pos_*` NULL, which
 /// loads as 0,0,0). Keeping the fallback identical to the new-character spawn
 /// means an unbound player always wakes up somewhere known-safe rather than
-/// beside whatever just killed them.
-pub const STARTER_SPAWN: connection::Vec3f = connection::Vec3f::ZERO;
+/// beside whatever just killed them. It stands on the town's level.
+pub const STARTER_SPAWN: connection::Vec3f = connection::Vec3f {
+    x: 0.0,
+    y: TOWN_LEVEL,
+    z: 0.0,
+};
+/// How far the town stands over the floor, metres: it is built on a low rise
+/// (the client's data/terrain_features.toml `town_level`) so the Coldrun can
+/// run past it lower down. `terrain_content` holds the compiled ground to it.
+pub const TOWN_LEVEL: f32 = 10.0;
 
 /// A player's unbuffed running speed (m/s), the client's `player.gd` SPEED.
 /// The server decides how fast a player moves: this, times the speed buffs

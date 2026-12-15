@@ -367,6 +367,28 @@ move_speed_duration = 60.0
 min_level = 12
 classes = ["Druid", "Shaman"]
 
+# Enduring Breath: the bearer needs no air for its duration (tick/breath.rs).
+# EverQuest's own (Allakhazam's raw data for spell 86, the EQ Legends wiki):
+# Druid 6, Shaman and Enchanter 12, Ranger 20, Beastlord 25 (our Beast
+# Master); 35 mana, a 4 s cast, 1.5 s recast, cast on a friend or yourself;
+# 18 minutes at level 6 to 27 at level 9 (180 s a level of the caster, 1,620 s
+# at most). EverQuest's Fish Scales reagent is left out: there are no
+# reagents yet.
+[[spell]]
+name = "Enduring Breath"
+target_type = "ALLY"
+damage_type = "SPIRIT"
+base_damage = 0.0
+heal_amount = 0.0
+mana_cost = 35.0
+cast_time = 4.0
+cooldown = 1.5
+water_breathing_duration = 1620.0
+water_breathing_per_level = 180.0
+min_level = 6
+classes = ["Druid", "Shaman", "Enchanter", "Ranger", "Beast Master"]
+class_min_levels = { Druid = 6, Shaman = 12, Enchanter = 12, Ranger = 20, "Beast Master" = 25 }
+
 # Haste — 50% attack-speed boost for 30s. Tracked server-side but the
 # auto-attack timer is client-paced, so no behavioral effect yet.
 [[spell]]

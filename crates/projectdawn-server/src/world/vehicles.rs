@@ -675,7 +675,8 @@ pub fn mint_vehicle_id() -> EntityId {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::world::obstacles::{Obstacles, Prism, FLAG_STAND};
+    use crate::world::obstacles::{Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+    use rand::{Rng, SeedableRng};
 
     const V: fn(f32, f32, f32) -> Vec3f = |x, y, z| Vec3f { x, y, z };
     const DT: f32 = 0.05;
@@ -1292,5 +1293,852 @@ seats = [[0.0, 0.0, 0.0]]
             p = step_air(&t, &k, p, V(0.0, -1.0, 0.0), yaw, DT);
         }
         assert!((p.pos.y - 3.0).abs() < 1e-3, "sank past the shelf: {p:?}");
+    }
+
+    // ── The step's fixtures: what holds the client's copy of the step ───
+
+    /// The fixtures' ground: a plate of 32 cells of 5 m (x and z from -80 to
+    /// 80) whose height depends on x alone, so both triangles of every cell
+    /// lie in one plane and the client's check reads the same ground as a
+    /// line through these heights. West to east: a bank 6.5 m high whose
+    /// sides rise faster than a hull resting on them can fly up, a trench
+    /// 6 m deep (a lake lies in part of it), a flat, a ramp up to a shelf
+    /// 8 m high, a cliff 30 m high to a plateau no foot reaches, and a cliff
+    /// back down.
+    const FIXTURE_CELLS: usize = 32;
+    const FIXTURE_CELL: f32 = 5.0;
+    const FIXTURE_FLOOR: f32 = -10.0;
+    #[rustfmt::skip]
+    const FIXTURE_PROFILE: [f32; FIXTURE_CELLS + 1] = [
+        // x = -80 to -60
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        // -55: the bank's crest
+        6.5,
+        // -50 to -30: the trench
+        0.0, -3.0, -6.0, -3.0, 0.0,
+        // -25 to 10: the flat
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        // 15 and 20: the ramp; 25 and 30: the shelf
+        4.0, 8.0, 8.0, 8.0,
+        // 35 to 50: the plateau
+        38.0, 38.0, 38.0, 38.0,
+        // 55 to 80
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    /// The lake in the trench: its level, its centre and its radius.
+    const FIXTURE_WATER: (f32, [f32; 2], f32) = (-1.0, [-40.0, 0.0], 20.0);
+    /// How many cases of each kind the file holds.
+    const FIXTURE_STEPS: usize = 800;
+    const FIXTURE_FLOORS: usize = 150;
+    /// How far a replayed answer may be from the held one, metres and
+    /// radians: the sums are the same on every build, their last bit (a
+    /// sine's, a cosine's) is not.
+    const FIXTURE_NEAR: f32 = 5e-4;
+    /// Where the cases start: well inside the plate, so no hull leaves the
+    /// flyable cells (the client holds no flight map; `step_fixtures` checks
+    /// the whole of this is flyable).
+    const FIXTURE_HALF_X: f32 = 60.0;
+    const FIXTURE_HALF_Z: f32 = 40.0;
+
+    const FIXTURE_HEADER: &str = "\
+# Written by `cargo test` (world/vehicles.rs, step_fixtures); do not edit.
+# Regenerate with PD_WRITE_FIXTURES=1 after a deliberate change to the step.
+# What one tick (0.05 s) of an air vehicle's step answers over a small scenery,
+# for the client's tools/check_vehicle_step.gd to replay through its copy.
+# ground cells cell_size floor h0 .. hn  (a plate centred on the origin; the
+#   height depends on x alone: a line through these heights, the first at
+#   x = -cells * cell_size / 2; never under the floor)
+# water level centre_x centre_z reach  (over ground lower than the level,
+#   within reach of the centre)
+# prism flags base top sight_scale n x z ...
+# kind id speed turn_rate top n x z r ...
+# step kind x y z yaw dir_x dir_y dir_z want_yaw -> x y z yaw
+# floor kind x y z yaw -> the floor under the hull
+";
+
+    /// A wide test hull: two circles abreast and one behind them, so the
+    /// fixtures hold a hull circle off the centre line (no shipped kind has
+    /// one).
+    fn raft() -> VehicleKind {
+        let kind = VehicleKind {
+            id: "raft".into(),
+            name: "Test Raft".into(),
+            medium: Medium::Air,
+            speed: 12.0,
+            turn_rate: 4.0,
+            top: 2.5,
+            boarding_reach: 4.0,
+            park_secs: 300,
+            hull: vec![
+                HullCircle {
+                    x: -1.2,
+                    z: 0.0,
+                    r: 1.0,
+                },
+                HullCircle {
+                    x: 1.2,
+                    z: 0.0,
+                    r: 1.0,
+                },
+                HullCircle {
+                    x: 0.0,
+                    z: 1.5,
+                    r: 1.0,
+                },
+            ],
+            seats: vec![
+                Seat {
+                    x: -1.2,
+                    y: 0.4,
+                    z: 0.0,
+                },
+                Seat {
+                    x: 1.2,
+                    y: 0.4,
+                    z: 0.0,
+                },
+                Seat {
+                    x: 0.0,
+                    y: 0.4,
+                    z: 1.5,
+                },
+            ],
+        };
+        kind.check().expect("the test raft is a valid kind");
+        kind
+    }
+
+    /// A height to three places, as the fixtures' prisms are written.
+    fn snap3(v: f32) -> f32 {
+        (v * 1000.0).round() / 1000.0
+    }
+
+    /// The fixtures' scenery on `ground`: houses and blocks to land on and be
+    /// stopped by, decks and beams to pass under or not, columns, crowns
+    /// (sight only: nothing a vehicle meets), thin walls and low decks over
+    /// the slopes; and which of them are the thin walls. Corners are written
+    /// out, so no cosine's last bit can differ between builds.
+    fn fixture_prisms(ground: &Terrain, rng: &mut rand::rngs::StdRng) -> (Vec<Prism>, Vec<usize>) {
+        const HEX: [(f32, f32); 6] = [
+            (1.0, 0.0),
+            (0.5, 0.866),
+            (-0.5, 0.866),
+            (-1.0, 0.0),
+            (-0.5, -0.866),
+            (0.5, -0.866),
+        ];
+        let mut prisms = Vec::new();
+        for i in 0..72 {
+            let x = snap3(rng.gen_range(-58.0..58.0));
+            let z = snap3(rng.gen_range(-38.0..38.0));
+            let g = snap3(ground.ground(x, z));
+            let mut prism = if i % 4 == 3 {
+                let r: f32 = rng.gen_range(0.3..1.4);
+                Prism {
+                    corners: HEX
+                        .iter()
+                        .map(|(cx, cz)| P2::new(snap3(x + cx * r), snap3(z + cz * r)))
+                        .collect(),
+                    ..Prism::rect(0.0, 0.0, 1.0, 1.0, 0.0, 1.0)
+                }
+            } else {
+                Prism::rect(
+                    x,
+                    z,
+                    snap3(x + rng.gen_range(0.5..9.0)),
+                    snap3(z + rng.gen_range(0.5..9.0)),
+                    0.0,
+                    1.0,
+                )
+            };
+            match i % 6 {
+                // A house or a block: a floor.
+                0 | 3 => {
+                    prism.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+                    prism.base = g;
+                    prism.top = snap3(g + rng.gen_range(1.0..9.0));
+                }
+                // A deck: a floor with its underside off the ground.
+                1 => {
+                    prism.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+                    prism.base = snap3(g + rng.gen_range(2.2..7.0));
+                    prism.top = snap3(prism.base + rng.gen_range(0.3..0.6));
+                }
+                // A column that is no floor.
+                2 => {
+                    prism.base = g;
+                    prism.top = snap3(g + rng.gen_range(3.0..14.0));
+                }
+                // A beam that is no floor, off the ground.
+                4 => {
+                    prism.base = snap3(g + rng.gen_range(2.5..6.0));
+                    prism.top = snap3(prism.base + 0.4);
+                }
+                // A crown: sight only.
+                _ => {
+                    prism.flags = FLAG_SIGHT;
+                    prism.base = snap3(g + 1.5);
+                    prism.top = snap3(prism.base + rng.gen_range(2.0..6.0));
+                    prism.sight_scale = 0.5;
+                }
+            }
+            prisms.push(prism);
+        }
+        // Thin walls, a tenth of a metre through: what a fast hull's step
+        // must not carry it across between two tests.
+        let mut walls = Vec::new();
+        for i in 0..6 {
+            let x = snap3(rng.gen_range(-28.0..8.0));
+            let z = snap3(rng.gen_range(-38.0..28.0));
+            let long = snap3(rng.gen_range(6.0..10.0));
+            let g = snap3(ground.ground(x, z));
+            let mut wall = if i % 2 == 0 {
+                Prism::rect(x, z, snap3(x + 0.1), snap3(z + long), 0.0, 1.0)
+            } else {
+                Prism::rect(x, z, snap3(x + long), snap3(z + 0.1), 0.0, 1.0)
+            };
+            wall.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+            wall.base = g;
+            wall.top = snap3(g + rng.gen_range(4.0..8.0));
+            walls.push(prisms.len());
+            prisms.push(wall);
+        }
+        // Low decks over sloping ground (the ramp, the trench's sides, the
+        // bank): a hull that fits under the downhill end does not fit under
+        // the uphill one.
+        for i in 0..9 {
+            let x = snap3(match i % 3 {
+                0 => rng.gen_range(9.0..16.0),
+                1 => rng.gen_range(-49.0..-34.0),
+                _ => rng.gen_range(-61.0..-53.0),
+            });
+            let z = snap3(rng.gen_range(-38.0..32.0));
+            let wide = snap3(rng.gen_range(3.0..5.0));
+            let lowest = ground.ground(x, z).min(ground.ground(x + wide, z));
+            let mut deck = Prism::rect(
+                x,
+                z,
+                snap3(x + wide),
+                snap3(z + rng.gen_range(3.0..6.0)),
+                0.0,
+                1.0,
+            );
+            deck.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+            deck.base = snap3(lowest + rng.gen_range(2.9..4.5));
+            deck.top = snap3(deck.base + 0.4);
+            prisms.push(deck);
+        }
+        (prisms, walls)
+    }
+
+    /// The scenery the fixtures' answers are made on, and the kinds they are
+    /// made for: the shipped three, the barge (long and tall) and the raft
+    /// (wide).
+    struct FixtureWorld {
+        terrain: Terrain,
+        prisms: Vec<Prism>,
+        /// Which prisms are the thin walls.
+        walls: Vec<usize>,
+        kinds: Vec<VehicleKind>,
+    }
+
+    impl FixtureWorld {
+        fn build() -> Self {
+            let n = FIXTURE_CELLS + 1;
+            let mut heights = Vec::with_capacity(n * n);
+            for _ in 0..n {
+                heights.extend_from_slice(&FIXTURE_PROFILE);
+            }
+            let (level, center, radius) = FIXTURE_WATER;
+            let waters = crate::world::water::Waters::new(vec![crate::world::water::Water {
+                name: "Fixture Mere".into(),
+                center,
+                level,
+                radius,
+            }])
+            .expect("a valid water");
+            let ground = Terrain::from_heights(
+                FIXTURE_CELLS,
+                FIXTURE_CELL,
+                [0.0; 3],
+                FIXTURE_FLOOR,
+                heights,
+            )
+            .expect("a valid ground")
+            .with_waters(std::sync::Arc::new(waters));
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EA7_5AFE);
+            let (prisms, walls) = fixture_prisms(&ground, &mut rng);
+            let obstacles = Obstacles::from_prisms(&prisms).expect("valid prisms");
+            let terrain = ground.with_obstacles(std::sync::Arc::new(obstacles));
+            let mut kinds = kinds().to_vec();
+            kinds.push(barge());
+            kinds.push(raft());
+            Self {
+                terrain,
+                prisms,
+                walls,
+                kinds,
+            }
+        }
+
+        /// The scenery and the kinds as the file's first lines.
+        fn describe(&self) -> String {
+            use std::fmt::Write;
+            let mut out = String::from(FIXTURE_HEADER);
+            write!(
+                out,
+                "ground {FIXTURE_CELLS} {FIXTURE_CELL:?} {FIXTURE_FLOOR:?}"
+            )
+            .unwrap();
+            for h in FIXTURE_PROFILE {
+                write!(out, " {h:?}").unwrap();
+            }
+            out.push('\n');
+            let (level, center, radius) = FIXTURE_WATER;
+            writeln!(
+                out,
+                "water {:?} {:?} {:?} {:?}",
+                level,
+                center[0],
+                center[1],
+                radius * crate::world::water::WATER_REACH
+            )
+            .unwrap();
+            for q in &self.prisms {
+                write!(
+                    out,
+                    "prism {} {:?} {:?} {:?} {}",
+                    q.flags,
+                    q.base,
+                    q.top,
+                    q.sight_scale,
+                    q.corners.len()
+                )
+                .unwrap();
+                for c in &q.corners {
+                    write!(out, " {:?} {:?}", c.x, c.z).unwrap();
+                }
+                out.push('\n');
+            }
+            for k in &self.kinds {
+                write!(
+                    out,
+                    "kind {} {:?} {:?} {:?} {}",
+                    k.id,
+                    k.speed,
+                    k.turn_rate,
+                    k.top,
+                    k.hull.len()
+                )
+                .unwrap();
+                for c in &k.hull {
+                    write!(out, " {:?} {:?} {:?}", c.x, c.z, c.r).unwrap();
+                }
+                out.push('\n');
+            }
+            out
+        }
+
+        fn kind(&self, id: &str) -> &VehicleKind {
+            self.kinds
+                .iter()
+                .find(|k| k.id == id)
+                .unwrap_or_else(|| panic!("the fixtures name a kind they do not hold: {id}"))
+        }
+    }
+
+    /// Whether two poses are the same answer.
+    fn same_pose(a: Pose, b: Pose) -> bool {
+        a.pos.distance_to(b.pos) <= FIXTURE_NEAR
+            && wrap_angle(a.yaw - b.yaw).abs() <= 2.0 * FIXTURE_NEAR
+    }
+
+    /// The step's answers on a fixed set of cases, as the text the client's
+    /// `tools/check_vehicle_step.gd` replays through `scripts/vehicle_step.gd`.
+    /// Only cases whose answer does not hang on the last bit are kept: each
+    /// is asked again from a start nudged a little each way, and dropped
+    /// unless every answer agrees. Half of them at least are steps the world
+    /// had a say in (stopped, slid, held to a floor or a ceiling, turned
+    /// short).
+    fn step_fixtures(w: &FixtureWorld) -> String {
+        use std::f32::consts::PI;
+        use std::fmt::Write;
+        let t = &w.terrain;
+        let map = t.flight_map();
+        // Every hull stays over flyable cells wherever a case can take it:
+        // the client has no flight map to hold one at.
+        let mut x = -FIXTURE_HALF_X - 6.0;
+        while x <= FIXTURE_HALF_X + 6.0 {
+            let mut z = -FIXTURE_HALF_Z - 6.0;
+            while z <= FIXTURE_HALF_Z + 6.0 {
+                assert!(
+                    map.flyable(x, z),
+                    "the fixtures' ground is not flyable at {x}, {z}"
+                );
+                z += 2.5;
+            }
+            x += 2.5;
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x0A1B_5EA7);
+        let mut out = w.describe();
+        const NUDGE: f32 = 0.000_05;
+        const TURN_NUDGE: f32 = 0.000_1;
+        let off_ground = |q: &Prism| q.base > t.ground(q.corners[0].x, q.corners[0].z) + 1.0;
+        // What hangs over the ground (decks, beams), the boxes among them,
+        // and the boxes a hull can come down onto.
+        let decks: Vec<&Prism> = w
+            .prisms
+            .iter()
+            .filter(|q| q.flags & FLAG_WALK != 0 && off_ground(q))
+            .collect();
+        let box_decks: Vec<&Prism> = decks
+            .iter()
+            .copied()
+            .filter(|q| q.corners.len() == 4)
+            .collect();
+        let floors: Vec<&Prism> = w
+            .prisms
+            .iter()
+            .filter(|q| q.flags & FLAG_STAND != 0 && q.corners.len() == 4)
+            .collect();
+        let middle = |q: &Prism| {
+            let n = q.corners.len() as f32;
+            (
+                q.corners.iter().map(|c| c.x).sum::<f32>() / n,
+                q.corners.iter().map(|c| c.z).sum::<f32>() / n,
+            )
+        };
+        // A box's least and greatest corner.
+        let span_of = |q: &Prism| {
+            (
+                q.corners[0].x,
+                q.corners[0].z,
+                q.corners[2].x,
+                q.corners[2].z,
+            )
+        };
+        let pose_at = |x: f32, y: f32, z: f32, yaw: f32| Pose {
+            pos: V(x, y, z),
+            yaw,
+        };
+
+        let mut steps = 0;
+        let mut tries = 0;
+        while steps < FIXTURE_STEPS {
+            tries += 1;
+            assert!(
+                tries < 400_000,
+                "the step fixtures do not fill ({steps} kept)"
+            );
+            let k = &w.kinds[tries % w.kinds.len()];
+            let yaw: f32 = if rng.gen_bool(0.15) {
+                [0.0, PI / 2.0, -PI / 2.0, -PI][rng.gen_range(0..4)]
+            } else {
+                rng.gen_range(-PI..PI)
+            };
+            // The floor under the hull with nothing but the ground and the
+            // water counted, and with every top under it counted.
+            let low_at = |x: f32, z: f32| hull_floor(t, k, pose_at(x, -100.0, z, yaw));
+            let high_at = |x: f32, z: f32| hull_floor(t, k, pose_at(x, 500.0, z, yaw));
+            // One circle of the hull, and where it is from the hull's middle:
+            // the scenarios that put a circle somewhere put this one.
+            let circle = k.hull[rng.gen_range(0..k.hull.len())];
+            let (ox, oz) = pose_at(0.0, 0.0, 0.0, yaw).to_world(circle.x, circle.z);
+            // Where, and for the scenarios that say so how high, which way,
+            // or at what.
+            type Start = (f32, f32, Option<f32>, Option<Vec3f>, Option<(f32, f32)>);
+            let (x, z, y, dir, aim): Start = match rng.gen_range(0..20) {
+                // At a cliff's foot, low, mostly flying at it.
+                12 => {
+                    let (foot, toward) = if rng.gen_bool(0.5) {
+                        (30.0, 1.0)
+                    } else {
+                        (55.0, -1.0)
+                    };
+                    let x = foot - toward * rng.gen_range(-0.3..1.8f32);
+                    let z = rng.gen_range(-38.0..38.0f32);
+                    let over = if rng.gen_bool(0.5) {
+                        0.0
+                    } else {
+                        rng.gen_range(0.0..2.5f32)
+                    };
+                    let at = (x + toward * 10.0, z + rng.gen_range(-3.0..3.0f32));
+                    (x, z, Some(low_at(x, z) + over), None, Some(at))
+                }
+                // On the bank, at rest or just over it, mostly flying up it.
+                13 => {
+                    let x = rng.gen_range(-60.5..-49.5f32);
+                    let z = rng.gen_range(-38.0..38.0f32);
+                    let over = if rng.gen_bool(0.5) {
+                        0.0
+                    } else {
+                        rng.gen_range(0.0..0.5f32)
+                    };
+                    let at = (-55.0, z + rng.gen_range(-2.0..2.0f32));
+                    (x, z, Some(low_at(x, z) + over), None, Some(at))
+                }
+                // A circle over a floor's corner, which none of the points
+                // its floor is read at is over, coming down.
+                14 => {
+                    let q = floors[rng.gen_range(0..floors.len())];
+                    let j = rng.gen_range(0..4);
+                    let (sx, sz) = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)][j];
+                    let a = circle.r * rng.gen_range(0.38..0.62f32);
+                    let x = q.corners[j].x + sx * a - ox;
+                    let z = q.corners[j].z + sz * a - oz;
+                    let dir = if rng.gen_bool(0.6) {
+                        V(0.0, -1.0, 0.0)
+                    } else {
+                        V(rng.gen_range(-0.3..0.3), -0.9, rng.gen_range(-0.3..0.3))
+                    };
+                    let y = q.top + rng.gen_range(0.02..0.6f32);
+                    (x, z, Some(y), Some(dir), None)
+                }
+                // Straight at a thin wall from just short of it.
+                15 => {
+                    let (x0, z0, x1, z1) =
+                        span_of(&w.prisms[w.walls[rng.gen_range(0..w.walls.len())]]);
+                    let gap = circle.r + rng.gen_range(0.005..0.25f32);
+                    let near_side = rng.gen_bool(0.5);
+                    let (cx, cz, dir) = if x1 - x0 < 0.2 {
+                        let cz = rng.gen_range(z0 + 2.0..z1 - 2.0);
+                        if near_side {
+                            (x0 - gap, cz, V(1.0, 0.0, 0.0))
+                        } else {
+                            (x1 + gap, cz, V(-1.0, 0.0, 0.0))
+                        }
+                    } else {
+                        let cx = rng.gen_range(x0 + 2.0..x1 - 2.0);
+                        if near_side {
+                            (cx, z0 - gap, V(0.0, 0.0, 1.0))
+                        } else {
+                            (cx, z1 + gap, V(0.0, 0.0, -1.0))
+                        }
+                    };
+                    let (x, z) = (cx - ox, cz - oz);
+                    let y = low_at(x, z) + rng.gen_range(0.0..1.0f32);
+                    (x, z, Some(y), Some(dir), None)
+                }
+                // Head-high at a deck or a beam: the hull's first two metres
+                // pass under it and its top does not.
+                16 => {
+                    let q = box_decks[rng.gen_range(0..box_decks.len())];
+                    let (x0, z0, x1, z1) = span_of(q);
+                    let gap = circle.r + rng.gen_range(0.05..0.6f32);
+                    let (cx, cz, dir) = match rng.gen_range(0..4) {
+                        0 => (x0 - gap, rng.gen_range(z0..z1), V(1.0, 0.0, 0.0)),
+                        1 => (x1 + gap, rng.gen_range(z0..z1), V(-1.0, 0.0, 0.0)),
+                        2 => (rng.gen_range(x0..x1), z0 - gap, V(0.0, 0.0, 1.0)),
+                        _ => (rng.gen_range(x0..x1), z1 + gap, V(0.0, 0.0, -1.0)),
+                    };
+                    let y = q.base - rng.gen_range(2.05..k.top - 0.05);
+                    (cx - ox, cz - oz, Some(y), Some(dir), None)
+                }
+                // Under a deck, up by its underside.
+                17 => {
+                    let q = decks[rng.gen_range(0..decks.len())];
+                    let (mx, mz) = middle(q);
+                    let x = mx + rng.gen_range(-1.0..1.0f32);
+                    let z = mz + rng.gen_range(-1.0..1.0f32);
+                    let floor = low_at(x, z);
+                    let under = q.base - k.top - CEILING_GAP;
+                    if under <= floor {
+                        continue;
+                    }
+                    let y = (under - rng.gen_range(0.0..1.5f32)).max(floor);
+                    (x, z, Some(y), None, None)
+                }
+                // By the cliffs and the ramp.
+                8 | 9 => (
+                    rng.gen_range(8.0..60.0),
+                    rng.gen_range(-38.0..38.0),
+                    None,
+                    None,
+                    None,
+                ),
+                // Anywhere.
+                10 | 11 => (
+                    rng.gen_range(-58.0..58.0),
+                    rng.gen_range(-38.0..38.0),
+                    None,
+                    None,
+                    None,
+                ),
+                // By a solid.
+                _ => {
+                    let q = &w.prisms[rng.gen_range(0..w.prisms.len())];
+                    let c = q.corners[rng.gen_range(0..q.corners.len())];
+                    (
+                        c.x + rng.gen_range(-4.0..4.0f32),
+                        c.z + rng.gen_range(-4.0..4.0f32),
+                        None,
+                        None,
+                        Some(middle(q)),
+                    )
+                }
+            };
+            if !(x.abs() <= FIXTURE_HALF_X && z.abs() <= FIXTURE_HALF_Z) {
+                continue;
+            }
+            // How high, where the scenario did not say: at rest on the
+            // ground or the water, at rest on the highest top under it, low,
+            // in the middle air, or up by its ceiling.
+            let y: f32 = match y {
+                Some(y) => y,
+                None => {
+                    let (low, high) = (low_at(x, z), high_at(x, z));
+                    match rng.gen_range(0..9) {
+                        0 | 1 => low,
+                        2 => high,
+                        3..=5 => {
+                            (if rng.gen_bool(0.5) { low } else { high }) + rng.gen_range(0.02..3.0)
+                        }
+                        6 | 7 => high + rng.gen_range(3.0..25.0),
+                        _ => high + rng.gen_range(105.0..124.0),
+                    }
+                }
+            };
+            let from = pose_at(x, y, z, yaw);
+            if !air_pose_ok(t, k, from) {
+                continue;
+            }
+            // Which way, where the scenario did not say: nowhere, straight up
+            // or down, along an axis, across the ground, at what it is by, or
+            // any way at all; now and then longer than a direction may be.
+            let unit2 = |dx: f32, dz: f32| {
+                let len = (dx * dx + dz * dz).sqrt();
+                (len > 0.05).then(|| (dx / len, dz / len))
+            };
+            let any2 = (rng.gen_range(-1.0..1.0f32), rng.gen_range(-1.0..1.0f32));
+            let lift: f32 = [0.0, 0.0, 0.5, -0.5, 1.0, -1.0][rng.gen_range(0..6)];
+            let part: f32 = if rng.gen_bool(0.25) {
+                rng.gen_range(0.2..1.0)
+            } else {
+                1.0
+            };
+            let pick = rng.gen_range(0..20);
+            let mut dir = match (dir, aim) {
+                (Some(dir), _) => dir,
+                (None, Some(at)) if pick >= 8 => match unit2(at.0 - x, at.1 - z) {
+                    Some((dx, dz)) => V(dx * part, lift, dz * part).clamp_length(1.0),
+                    None => continue,
+                },
+                _ => match pick % 12 {
+                    0 => Vec3f::ZERO,
+                    1 => V(0.0, 1.0, 0.0),
+                    2 => V(0.0, -1.0, 0.0),
+                    3 => V(part, 0.0, 0.0),
+                    4 => V(-part, 0.0, 0.0),
+                    5 => V(0.0, 0.0, part),
+                    6 => V(0.0, 0.0, -part),
+                    7..=9 => match unit2(any2.0, any2.1) {
+                        Some((dx, dz)) => V(dx * part, 0.0, dz * part),
+                        None => continue,
+                    },
+                    _ => V(any2.0, rng.gen_range(-1.0..1.0), any2.1).clamp_length(1.0),
+                },
+            };
+            if rng.gen_bool(0.05) {
+                dir = V(dir.x * 1.7, dir.y * 1.7, dir.z * 1.7);
+            }
+            let want_yaw = if rng.gen_bool(0.4) {
+                yaw
+            } else {
+                wrap_angle(yaw + rng.gen_range(-PI..PI))
+            };
+            let answer = step_air(t, k, from, dir, want_yaw, DT);
+            // Steady: the same answer from a start a hair off each way. (A
+            // hull at rest is not nudged up or down: resting on a top exactly
+            // is the case, and a hair lower is inside the solid.)
+            let at_rest = y - hull_floor(t, k, from) < 0.01;
+            let mut nudges = vec![
+                (NUDGE, 0.0, 0.0, 0.0),
+                (-NUDGE, 0.0, 0.0, 0.0),
+                (0.0, 0.0, NUDGE, 0.0),
+                (0.0, 0.0, -NUDGE, 0.0),
+                (0.0, 0.0, 0.0, TURN_NUDGE),
+                (0.0, 0.0, 0.0, -TURN_NUDGE),
+            ];
+            if !at_rest {
+                nudges.push((0.0, NUDGE, 0.0, 0.0));
+                nudges.push((0.0, -NUDGE, 0.0, 0.0));
+            }
+            let steady = nudges.iter().all(|&(nx, ny, nz, nyaw)| {
+                let near = pose_at(x + nx, y + ny, z + nz, yaw + nyaw);
+                let got = step_air(t, k, near, dir, want_yaw, DT);
+                got.pos.distance_to(answer.pos) <= 2.0 * FIXTURE_NEAR
+                    && wrap_angle(got.yaw - answer.yaw).abs() <= 2.0 * FIXTURE_NEAR
+            });
+            // Plain: the whole move and the whole turn, nothing in the way.
+            let reach = k.speed * DT;
+            let whole = dir.clamp_length(1.0);
+            let turn = wrap_angle(want_yaw - yaw).clamp(-k.turn_rate * DT, k.turn_rate * DT);
+            let plain = same_pose(
+                answer,
+                pose_at(
+                    x + whole.x * reach,
+                    y + whole.y * reach,
+                    z + whole.z * reach,
+                    wrap_angle(yaw + turn),
+                ),
+            );
+            if !steady || (plain && steps % 2 == 0) {
+                continue;
+            }
+            writeln!(
+                out,
+                "step {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} -> {:?} {:?} {:?} {:?}",
+                k.id,
+                x,
+                y,
+                z,
+                yaw,
+                dir.x,
+                dir.y,
+                dir.z,
+                want_yaw,
+                answer.pos.x,
+                answer.pos.y,
+                answer.pos.z,
+                answer.yaw
+            )
+            .unwrap();
+            steps += 1;
+        }
+
+        let mut floors = 0;
+        let mut tries = 0;
+        while floors < FIXTURE_FLOORS {
+            tries += 1;
+            assert!(
+                tries < 100_000,
+                "the floor fixtures do not fill ({floors} kept)"
+            );
+            let k = &w.kinds[tries % w.kinds.len()];
+            let (x, z): (f32, f32) = if rng.gen_bool(0.6) {
+                let q = &w.prisms[rng.gen_range(0..w.prisms.len())];
+                let c = q.corners[rng.gen_range(0..q.corners.len())];
+                (
+                    (c.x + rng.gen_range(-3.0..3.0f32)).clamp(-FIXTURE_HALF_X, FIXTURE_HALF_X),
+                    (c.z + rng.gen_range(-3.0..3.0f32)).clamp(-FIXTURE_HALF_Z, FIXTURE_HALF_Z),
+                )
+            } else {
+                (rng.gen_range(-58.0..58.0), rng.gen_range(-38.0..38.0))
+            };
+            let yaw: f32 = rng.gen_range(-PI..PI);
+            let y: f32 = match rng.gen_range(0..4) {
+                0 => -100.0,
+                1 => 500.0,
+                _ => snap3(t.ground(x, z) + rng.gen_range(0.0..12.0)),
+            };
+            let floor = hull_floor(t, k, pose_at(x, y, z, yaw));
+            let steady = [
+                (NUDGE, 0.0, 0.0),
+                (-NUDGE, 0.0, 0.0),
+                (0.0, NUDGE, 0.0),
+                (0.0, -NUDGE, 0.0),
+                (0.0, 0.0, TURN_NUDGE),
+                (0.0, 0.0, -TURN_NUDGE),
+            ]
+            .iter()
+            .all(|&(nx, nz, nyaw)| {
+                (hull_floor(t, k, pose_at(x + nx, y, z + nz, yaw + nyaw)) - floor).abs()
+                    <= FIXTURE_NEAR
+            });
+            // Half of them at least over something other than bare ground
+            // under the hull's middle.
+            let bare = (floor - t.ground(x, z)).abs() <= FIXTURE_NEAR;
+            if !steady || (bare && floors % 2 == 0) {
+                continue;
+            }
+            writeln!(out, "floor {} {x:?} {y:?} {z:?} {yaw:?} -> {floor:?}", k.id).unwrap();
+            floors += 1;
+        }
+        out
+    }
+
+    /// `data/vehicle_step_fixtures.txt` holds what the step answers. The
+    /// client's check replays the file through its own copy of the step
+    /// (`scripts/vehicle_step.gd`), so a change to the step on one side alone
+    /// fails here or there. Here every held answer is asked again and must be
+    /// what the step answers now (to `FIXTURE_NEAR`: the file is compared by
+    /// what it says, not byte for byte, since a sine's last bit differs from
+    /// one build to another), over the scenery the file itself describes.
+    /// After a deliberate change, run once with PD_WRITE_FIXTURES=1 and
+    /// commit the file.
+    #[test]
+    fn the_step_fixtures_are_current() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/data/vehicle_step_fixtures.txt"
+        );
+        let w = FixtureWorld::build();
+        if std::env::var("PD_WRITE_FIXTURES").as_deref() == Ok("1") {
+            std::fs::write(path, step_fixtures(&w)).unwrap();
+        }
+        let held = std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        const STALE: &str = "data/vehicle_step_fixtures.txt is not what the step answers now; \
+             if the step was changed on purpose, rerun with PD_WRITE_FIXTURES=1, \
+             commit the file, and make the same change in the client's \
+             scripts/vehicle_step.gd";
+        let is_case = |l: &str| l.starts_with("step ") || l.starts_with("floor ");
+        let scenery: String = held
+            .lines()
+            .filter(|l| !is_case(l))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(
+            scenery == w.describe(),
+            "the scenery in the file is not the fixtures' scenery. {STALE}"
+        );
+        let num = |s: &str| -> f32 {
+            s.parse()
+                .unwrap_or_else(|_| panic!("the fixtures hold {s:?} where a number goes"))
+        };
+        let t = &w.terrain;
+        let (mut steps, mut floors) = (0, 0);
+        for line in held.lines().filter(|l| is_case(l)) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let k = w.kind(f[1]);
+            let from = Pose {
+                pos: V(num(f[2]), num(f[3]), num(f[4])),
+                yaw: num(f[5]),
+            };
+            if f[0] == "step" {
+                assert!(
+                    f.len() == 15 && f[10] == "->",
+                    "a step line reads wrong: {line}"
+                );
+                let dir = V(num(f[6]), num(f[7]), num(f[8]));
+                let got = step_air(t, k, from, dir, num(f[9]), DT);
+                let held = Pose {
+                    pos: V(num(f[11]), num(f[12]), num(f[13])),
+                    yaw: num(f[14]),
+                };
+                assert!(
+                    same_pose(got, held),
+                    "{line}\n  the step answers {got:?}. {STALE}"
+                );
+                steps += 1;
+            } else {
+                assert!(
+                    f.len() == 8 && f[6] == "->",
+                    "a floor line reads wrong: {line}"
+                );
+                let got = hull_floor(t, k, from);
+                assert!(
+                    (got - num(f[7])).abs() <= FIXTURE_NEAR,
+                    "{line}\n  the floor is {got}. {STALE}"
+                );
+                floors += 1;
+            }
+        }
+        assert_eq!(
+            (steps, floors),
+            (FIXTURE_STEPS, FIXTURE_FLOORS),
+            "the file holds too few cases. {STALE}"
+        );
     }
 }

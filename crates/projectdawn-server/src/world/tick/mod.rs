@@ -244,6 +244,11 @@ pub async fn run(
         flyable_share = %format_args!("{:.1}%", terrain.flight_map().flyable_share() * 100.0),
         "flight map"
     );
+    // The vehicle table (data/vehicles.toml) is read here, at boot: a table
+    // that breaks a rule stops the server now, where an operator sees it, and
+    // not inside the tick of the first player to use a deed (a review
+    // finding, 2026-12-15).
+    tracing::info!(kinds = super::vehicles::kinds().len(), "vehicle table");
 
     // Corpse / resurrection Slice 1 — server-owned player corpses (persisted
     // LootBags). Load every persisted corpse BEFORE the loop (so before any login

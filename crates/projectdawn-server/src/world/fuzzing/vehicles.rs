@@ -51,7 +51,8 @@
 //!   but for an owner whose deed went while they rode, who pays what the
 //!   height costs and nothing else;
 //! * a vehicle is its owner's deed: one a player, gone with its owner, its
-//!   deed, or its park time empty; put away from its helm only when low;
+//!   deed, or its park time empty; put away by an owner aboard it only
+//!   when low, unless someone else has the helm;
 //! * from a seat, a swing, a cast, a skill, a drop, a loot, a bind and a sit
 //!   come to nothing, a passenger's Moves steer nothing, and the handler
 //!   seats and moves nobody.
@@ -71,6 +72,7 @@ use crate::world::{
 };
 use protocol::world::{EntityId, SlotRef, ANY_SEAT, VEHICLE_ID_BASE};
 use renet::ClientId;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// How long a voyage runs: 45 seconds, room for a fight's lockout to pass, a
@@ -154,6 +156,8 @@ pub struct VoyageReport {
     /// Vehicles ended: by their deed used again, by the deed's loss, by
     /// their owner's leaving, by standing empty.
     pub put_away: u64,
+    /// Put away low by an owner aboard with nobody at the helm.
+    pub put_away_helm_empty: u64,
     pub deed_lost: u64,
     pub owner_gone: u64,
     pub idle: u64,
@@ -199,6 +203,7 @@ impl VoyageReport {
         self.seat_moves += o.seat_moves;
         self.disembarks += o.disembarks;
         self.put_away += o.put_away;
+        self.put_away_helm_empty += o.put_away_helm_empty;
         self.deed_lost += o.deed_lost;
         self.owner_gone += o.owner_gone;
         self.idle += o.idle;
@@ -916,6 +921,7 @@ impl Voyage {
         asked_off: [bool; N],
         used_deed: [bool; N],
         soak_summoned: [bool; N],
+        boarded_by_others: &HashSet<EntityId>,
     ) {
         let terrain = &self.terrain;
         let mut changed: Vec<usize> = Vec::new();
@@ -1068,15 +1074,30 @@ impl Voyage {
                             "a vehicle went with nobody's deed used, {}",
                             self.what()
                         );
-                        let owner_at_helm = was_c
+                        // An owner lands what is theirs to fly: aboard it,
+                        // with the helm their own or empty. (Judged from how
+                        // the tick began, so not when someone else asked for
+                        // a seat aboard it in the same tick: the helm may
+                        // have been theirs by the time the deed was used.)
+                        let owner_aboard = was_c
                             .get(&v.owner)
-                            .is_some_and(|o| o.aboard == Some((vid, HELM)));
-                        if owner_at_helm {
+                            .is_some_and(|o| o.aboard.is_some_and(|(at, _)| at == vid));
+                        let helm = was_c
+                            .iter()
+                            .find(|(_, c)| c.aboard == Some((vid, HELM)))
+                            .map(|(at_helm, _)| *at_helm);
+                        if owner_aboard
+                            && helm.is_none_or(|at_helm| at_helm == v.owner)
+                            && !boarded_by_others.contains(&vid)
+                        {
                             assert!(
                                 height <= VEHICLE_LAND_HEIGHT + EPS,
-                                "a vehicle was put away from its helm {height:.2} m up, {}",
+                                "a vehicle its owner could fly was put away {height:.2} m up, {}",
                                 self.what()
                             );
+                            if helm.is_none() {
+                                self.report.put_away_helm_empty += 1;
+                            }
                         }
                         // (Someone who stepped down in the same tick is under
                         // the vehicle, which is its set-down spot when it is
@@ -1524,6 +1545,19 @@ impl Voyage {
             .iter()
             .filter(|r| matches!(r, VehicleRequest::Board { .. }))
             .count() as u64;
+        // Vehicles someone other than their owner asked for a seat aboard
+        // this tick (the put-away rule of `judge_requests`).
+        let boarded_by_others: HashSet<EntityId> = requests
+            .iter()
+            .filter_map(|r| match r {
+                VehicleRequest::Board { cid, vehicle, .. }
+                    if was_v.get(vehicle).is_some_and(|v| v.owner != *cid) =>
+                {
+                    Some(*vehicle)
+                }
+                _ => None,
+            })
+            .collect();
         let asked_off = std::mem::take(&mut self.asked_off);
         let used_deed = std::mem::take(&mut self.used_deed);
         let soak_summons = std::mem::take(&mut self.soak_summons);
@@ -1551,7 +1585,14 @@ impl Voyage {
                 }
             }
         }
-        self.judge_requests(&was_v, &was_c, asked_off, used_deed, soak_summoned);
+        self.judge_requests(
+            &was_v,
+            &was_c,
+            asked_off,
+            used_deed,
+            soak_summoned,
+            &boarded_by_others,
+        );
         self.report.turned_away +=
             asked.saturating_sub(self.report.boards + self.report.seat_moves - boards_before);
 

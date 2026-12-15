@@ -43,6 +43,9 @@ pub(crate) const IN_COMBAT: &str = "You cannot board in the middle of a fight.";
 pub(crate) const TOO_HIGH: &str = "You are too high to get off. Fly lower first.";
 pub(crate) const NO_LANDING: &str = "You cannot get off here.";
 const WAIT: &str = "You must wait a moment.";
+/// The one answer to a `Board` for a vehicle that is not there and for one
+/// that is out of reach (`board`).
+pub(crate) const NOTHING_IN_REACH: &str = "There is nothing in reach to board.";
 
 /// The pieces of the world the vehicle steps touch. A struct, so the soak
 /// (world/fuzzing/vehicles.rs) drives the same functions the tick does.
@@ -497,11 +500,22 @@ pub(in crate::world) fn summon_kind(
     }
 }
 
+/// Whether the owner must land their vehicle before their deed puts it away:
+/// whenever it is theirs to fly, which is aboard it with the helm their own
+/// or empty. (At the helm only, an owner alone would step to another seat in
+/// the air and put it away from there: a way down from any height with no
+/// landing. A review finding, 2026-12-15.) With someone else at the helm, or
+/// from the ground, the deed works wherever the vehicle is: the owner's tool
+/// against a stranger flying it.
+fn owner_lands_first(owner_aboard: bool, helm: Option<ClientId>, owner: ClientId) -> bool {
+    owner_aboard && helm.is_none_or(|at_helm| at_helm == owner)
+}
+
 /// The owner's deed used with its vehicle out: the vehicle goes back into
-/// the deed. An owner at the helm lands it first (the landing rule, as for
-/// `Disembark`); an owner anywhere else may put it away from wherever they
-/// are, which is their tool against a stranger at the helm, and everyone
-/// aboard is set down at the vehicle's set-down spot.
+/// the deed. An owner whose vehicle is theirs to fly lands it first
+/// (`owner_lands_first`; the landing rule, as for `Disembark`); otherwise the
+/// deed puts it away from wherever it is, and everyone aboard is set down at
+/// the vehicle's set-down spot.
 fn put_away(
     parts: &mut VehicleParts<'_>,
     cid: ClientId,
@@ -520,10 +534,8 @@ fn put_away(
         handlers::send_refusal(&mut *parts.server, cid, WAIT);
         return;
     }
-    let at_helm = conn
-        .aboard
-        .is_some_and(|a| a.vehicle == vid && a.seat == HELM);
-    if at_helm {
+    let aboard_it = conn.aboard.is_some_and(|a| a.vehicle == vid);
+    if owner_lands_first(aboard_it, vehicle.helm(), cid) {
         if let Some(why) = landing_refusal(parts.terrain, vehicle) {
             handlers::send_refusal(&mut *parts.server, cid, why);
             return;
@@ -554,6 +566,30 @@ fn landing_refusal(terrain: &Terrain, vehicle: &Vehicle) -> Option<&'static str>
     }
 }
 
+/// Which seat a `Board` for `seat` gets aboard `vehicle`: the one asked for
+/// when it exists and is free, or (`ANY_SEAT`) the server's pick: the helm
+/// for the owner, a passenger seat for anyone else, the helm when that is
+/// all that is left.
+fn pick_seat(vehicle: &Vehicle, cid: ClientId, seat: u8) -> Result<u8, &'static str> {
+    let free = |n: usize| vehicle.seats.get(n).is_some_and(Option::is_none);
+    if seat == ANY_SEAT {
+        let pick = if cid == vehicle.owner && free(HELM as usize) {
+            Some(HELM as usize)
+        } else {
+            (1..vehicle.seats.len())
+                .find(|&n| free(n))
+                .or_else(|| free(HELM as usize).then_some(HELM as usize))
+        };
+        pick.map(|n| n as u8).ok_or("It is full.")
+    } else if seat as usize >= vehicle.seats.len() {
+        Err("There is no such seat.")
+    } else if !free(seat as usize) {
+        Err("That seat is taken.")
+    } else {
+        Ok(seat)
+    }
+}
+
 /// `Board`: a seat taken from the ground, or another seat taken by someone
 /// already aboard the same vehicle.
 fn board(
@@ -566,37 +602,13 @@ fn board(
     boarded: &mut Vec<ClientId>,
 ) {
     let hunted = is_hunted(parts.enemies, cid);
-    let (Some(conn), Some(vehicle)) = (parts.connections.get(&cid), parts.vehicles.get_mut(&vid))
-    else {
-        // No such vehicle (it ended, or the id was made up): one line for
-        // both, and nothing about what is or is not out there.
-        handlers::send_refusal(&mut *parts.server, cid, "There is nothing there to board.");
+    let Some(conn) = parts.connections.get(&cid) else {
         return;
     };
-    let kind = vehicle.kind;
     let refuse = |server: &mut RenetServer, why: &str| handlers::send_refusal(server, cid, why);
-    // Which seat: the one asked for when it exists and is free, or the
-    // server's pick: the helm for the owner, a passenger seat for anyone
-    // else, the helm when that is all that is left.
-    let free = |v: &Vehicle, n: usize| v.seats.get(n).is_some_and(Option::is_none);
-    let wanted: Result<u8, &'static str> = if seat == ANY_SEAT {
-        let pick = if cid == vehicle.owner && free(vehicle, HELM as usize) {
-            Some(HELM as usize)
-        } else {
-            (1..vehicle.seats.len())
-                .find(|&n| free(vehicle, n))
-                .or_else(|| free(vehicle, HELM as usize).then_some(HELM as usize))
-        };
-        pick.map(|n| n as u8).ok_or("It is full.")
-    } else if seat as usize >= vehicle.seats.len() {
-        Err("There is no such seat.")
-    } else if !free(vehicle, seat as usize) {
-        Err("That seat is taken.")
-    } else {
-        Ok(seat)
-    };
     if let Some(a) = conn.aboard {
-        // Already aboard: a move to another seat of the same vehicle.
+        // Already aboard: a move to another seat of the same vehicle. Any
+        // other id gets one answer, whether or not it names a vehicle.
         if a.vehicle != vid {
             refuse(&mut *parts.server, handlers::ABOARD_REFUSAL);
             return;
@@ -612,7 +624,12 @@ fn board(
             refuse(&mut *parts.server, WAIT);
             return;
         }
-        let to = match wanted {
+        let Some(vehicle) = parts.vehicles.get_mut(&vid) else {
+            // Aboard a vehicle that is gone: the next vehicle step sets the
+            // body down (`step_vehicles`).
+            return;
+        };
+        let to = match pick_seat(vehicle, cid, seat) {
             Ok(to) => to,
             Err(why) => {
                 refuse(&mut *parts.server, why);
@@ -633,35 +650,46 @@ fn board(
         );
         return;
     }
+    // From the ground. What the body's own state refuses comes first: it
+    // says nothing about the vehicle asked for.
     if let Some(why) = board_refusal(conn, hunted, now) {
         refuse(&mut *parts.server, why);
         return;
     }
-    // Within the kind's reach of the hull, along a path a body could walk:
-    // distance alone would let a hand through a wall.
+    // No such vehicle (it ended, or the id was made up) and a vehicle out of
+    // reach get ONE line, so a `Board` tells a player nothing about which
+    // vehicle ids are out in the zone: the rule for inspect, skills and
+    // casts (a target that is absent and one that is too far answer alike;
+    // a review finding, 2026-12-15). In reach means within the kind's reach
+    // of the hull along a path a body could walk: distance alone would let
+    // a hand through a wall.
+    let at = conn.pos;
     let obstacles = parts.terrain.obstacles();
-    let pose = vehicle.pose;
-    let reachable = kind.hull.iter().any(|c| {
-        let (x, z) = pose.to_world(c.x, c.z);
-        let flat = (((conn.pos.x - x).powi(2) + (conn.pos.z - z).powi(2)).sqrt() - c.r).max(0.0);
-        let up = conn.pos.y - pose.pos.y;
-        (flat * flat + up * up).sqrt() <= kind.boarding_reach
-            && obstacles.run_clear_at(
-                crate::world::obstacles::P2::of(conn.pos),
-                crate::world::obstacles::P2::new(x, z),
-                crate::world::obstacles::BODY_RADIUS,
-                crate::world::obstacles::Span::on_foot(conn.pos.y),
-            )
-    });
-    if !reachable {
-        refuse(&mut *parts.server, "You are too far away to board.");
+    let in_reach = |vehicle: &Vehicle| {
+        let (kind, pose) = (vehicle.kind, vehicle.pose);
+        kind.hull.iter().any(|c| {
+            let (x, z) = pose.to_world(c.x, c.z);
+            let flat = (((at.x - x).powi(2) + (at.z - z).powi(2)).sqrt() - c.r).max(0.0);
+            let up = at.y - pose.pos.y;
+            (flat * flat + up * up).sqrt() <= kind.boarding_reach
+                && obstacles.run_clear_at(
+                    crate::world::obstacles::P2::of(at),
+                    crate::world::obstacles::P2::new(x, z),
+                    crate::world::obstacles::BODY_RADIUS,
+                    crate::world::obstacles::Span::on_foot(at.y),
+                )
+        })
+    };
+    let Some(vehicle) = parts.vehicles.get_mut(&vid).filter(|v| in_reach(v)) else {
+        refuse(&mut *parts.server, NOTHING_IN_REACH);
         return;
-    }
+    };
+    let kind = vehicle.kind;
     if !(vehicle.speed_now <= rules::VEHICLE_BOARD_MAX_SPEED) {
         refuse(&mut *parts.server, "It is moving too fast to board.");
         return;
     }
-    let to = match wanted {
+    let to = match pick_seat(vehicle, cid, seat) {
         Ok(to) => to,
         Err(why) => {
             refuse(&mut *parts.server, why);
@@ -920,6 +948,8 @@ pub(in crate::world) fn step_vehicles(
     for vehicle in parts.vehicles.values_mut() {
         let Some(driver) = vehicle.helm().and_then(|cid| parts.connections.get(&cid)) else {
             vehicle.speed_now = 0.0;
+            // Nobody's Move is in this pose (the wire's word for it: 0).
+            vehicle.driver_ack = 0;
             continue;
         };
         let fresh = driver.linkdead_since.is_none()
@@ -1223,5 +1253,102 @@ mod tests {
         assert_eq!(conn.latest_direction.y, 0.0, "a driver's climb is no walk");
         let saved = conn.saved_pos();
         assert_eq!((saved.x, saved.y, saved.z), (0.0, 0.0, 0.0));
+    }
+
+    /// An owner lands what is theirs to fly before their deed puts it away:
+    /// at the helm, and aboard with nobody at the helm (a step to another
+    /// seat in the air is no way round the landing). With someone else at
+    /// the helm, or from the ground, the deed works wherever the vehicle is.
+    #[test]
+    fn an_owner_lands_what_is_theirs_to_fly() {
+        let (owner, other): (ClientId, ClientId) = (7, 9);
+        assert!(owner_lands_first(true, Some(owner), owner), "at the helm");
+        assert!(
+            owner_lands_first(true, None, owner),
+            "aboard, with nobody at the helm"
+        );
+        assert!(
+            !owner_lands_first(true, Some(other), owner),
+            "a stranger flies it: the deed is the owner's way out"
+        );
+        assert!(!owner_lands_first(false, Some(other), owner));
+        assert!(!owner_lands_first(false, None, owner), "from the ground");
+    }
+
+    /// A helm that steers is not sitting still (no camp from it); a helm that
+    /// holds is, and so is any passenger, whatever its Moves say.
+    #[test]
+    fn a_helm_that_steers_is_not_sitting_still() {
+        let now = Instant::now();
+        let ahead = Vec3f {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        };
+        let mut conn = conn_at(now);
+        seated(&mut conn);
+        conn.latest_direction = ahead;
+        assert!(!conn.steering(), "a passenger steers nothing");
+        if let Some(a) = conn.aboard.as_mut() {
+            a.seat = HELM;
+        }
+        assert!(conn.steering());
+        conn.latest_direction = Vec3f {
+            x: 0.0,
+            y: -1.0,
+            z: 0.0,
+        };
+        assert!(conn.steering(), "a descent is steering");
+        conn.latest_direction = Vec3f::ZERO;
+        assert!(!conn.steering(), "a helm that holds");
+        assert!(conn.seated_for_camp());
+        conn.aboard = None;
+        conn.latest_direction = ahead;
+        assert!(!conn.steering(), "on foot");
+    }
+
+    /// The seat a `Board` gets: the owner the helm and anyone else a
+    /// passenger seat when none is named, the helm when it is all that is
+    /// left, and a named seat only when it exists and is free.
+    #[test]
+    fn the_owner_is_given_the_helm_and_anyone_else_a_passenger_seat() {
+        let (owner, other, third): (ClientId, ClientId, ClientId) = (7, 9, 11);
+        let kind = rules::kind("gyrocopter").expect("the gyrocopter is in the table");
+        let mut v = Vehicle {
+            id: protocol::world::VEHICLE_ID_BASE,
+            kind,
+            owner,
+            deed: "res://data/loot/items/gyrocopter_key.tres",
+            pose: Pose {
+                pos: Vec3f::ZERO,
+                yaw: 0.0,
+            },
+            seats: vec![None; kind.seats.len()],
+            set_down: Vec3f::ZERO,
+            sequence: 0,
+            driver_ack: 0,
+            speed_now: 0.0,
+            empty_since: None,
+            cell: aoi::cell_for(0.0, 0.0),
+            last_sent_at: None,
+        };
+        assert_eq!(v.seats.len(), 2, "the test reads a two-seat kind");
+        assert_eq!(pick_seat(&v, owner, ANY_SEAT), Ok(HELM));
+        assert_eq!(pick_seat(&v, other, ANY_SEAT), Ok(1));
+        assert_eq!(
+            pick_seat(&v, other, HELM),
+            Ok(HELM),
+            "the helm is a seat like any other when it is asked for"
+        );
+        assert_eq!(pick_seat(&v, other, 2), Err("There is no such seat."));
+        v.seats[1] = Some(other);
+        assert_eq!(pick_seat(&v, third, 1), Err("That seat is taken."));
+        assert_eq!(
+            pick_seat(&v, third, ANY_SEAT),
+            Ok(HELM),
+            "the helm when it is all that is left"
+        );
+        v.seats[0] = Some(owner);
+        assert_eq!(pick_seat(&v, third, ANY_SEAT), Err("It is full."));
     }
 }

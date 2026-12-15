@@ -27,6 +27,10 @@ const DOWN: Vec3 = Vec3 {
 const FEATHER: &str = "res://data/loot/items/griffon_feather.tres";
 const GYRO_KEY: &str = "res://data/loot/items/gyrocopter_key.tres";
 const ABOARD: &str = "You cannot do that while aboard.";
+/// The one answer to a `Board` for a vehicle that is not there and for one out of reach.
+const NOTHING: &str = "There is nothing in reach to board.";
+const IN_A_FIGHT: &str = "You cannot board in the middle of a fight.";
+const TOO_HIGH: &str = "You are too high to get off. Fly lower first.";
 
 /// The seat changes told about `who`, in order: (vehicle, seat).
 fn aboard_of(msgs: &[ServerWorldMsg], who: i64) -> Vec<(Option<u64>, u8)> {
@@ -268,6 +272,120 @@ async fn an_owner_flies_their_griffon_and_gets_off_near_the_ground() {
     a.pump_for(Duration::from_millis(500)).await;
     let landed = own_position_now(&mut a, a_char_id).await;
     assert!(landed.y.abs() < 0.05, "on the ground: {landed:?}");
+
+    // Hurt a moment ago, the owner is in a fight for ten seconds, and a Board says so
+    // whatever id it names: what a body's own state refuses is said before anything
+    // about the vehicle, so no answer tells which vehicle ids are out in the zone.
+    a.send_board(VEHICLE_ID_BASE + 987_654, ANY_SEAT);
+    let msgs = until_says(&mut a, IN_A_FIGHT).await;
+    assert!(
+        says(&msgs, IN_A_FIGHT) && !says(&msgs, NOTHING),
+        "a made-up vehicle, asked for in a fight: {msgs:?}"
+    );
+}
+
+/// An owner alone in a two-seat vehicle. A camp from the helm runs while the vehicle
+/// holds and ends the moment the helm steers (a seat is a seat, but flying one is not
+/// sitting still), and one asked for while steering never starts. And the owner lands
+/// before putting the vehicle away, also after stepping to the passenger seat in the
+/// air: with nobody at the helm it is still theirs to fly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_alone_camps_only_while_it_holds_and_lands_before_putting_away() {
+    let h = start_both().await;
+    let (a_session, a_char_id, _) =
+        provision_client(&h.auth_url, "vehsolo", "Sollo", "Human", "Warrior").await;
+    set_char_pos(&h.db_url, a_char_id, 0.0, 80.0).await;
+    give_char_item(&h.db_url, a_char_id, "base", 0, GYRO_KEY, 1).await;
+    let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
+    a.pump_for(Duration::from_millis(400)).await;
+    let _ = collect_system(&mut a, Duration::from_millis(200)).await;
+    a.send_use_consumable_base(0);
+    let msgs = until_says(&mut a, "You take the helm of your Gnomish Gyrocopter").await;
+    let shown = vehicle_spawns(&msgs);
+    assert_eq!(shown.len(), 1, "{msgs:?}");
+    let vid = shown[0].0;
+    let camp_updates = |msgs: &[ServerWorldMsg]| -> Vec<bool> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerWorldMsg::CampUpdate { active, .. } => Some(*active),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut seq: u32 = 1;
+
+    // At the helm, holding still: the camp begins.
+    a.send_move(seq, ZERO);
+    seq += 1;
+    a.send_camp();
+    let msgs = collect_system(&mut a, Duration::from_millis(500)).await;
+    assert_eq!(
+        camp_updates(&msgs),
+        vec![true],
+        "a camp from a seat: {msgs:?}"
+    );
+
+    // The helm climbs: the camp is over.
+    a.send_move(seq, UP);
+    seq += 1;
+    let msgs = collect_system(&mut a, Duration::from_millis(500)).await;
+    assert_eq!(
+        camp_updates(&msgs),
+        vec![false],
+        "steering ends it: {msgs:?}"
+    );
+
+    // Asked for while climbing, none begins.
+    for _ in 0..6 {
+        a.send_move(seq, UP);
+        seq += 1;
+        a.send_camp();
+        tick_one(&mut a.client, &mut a.transport);
+        tokio::time::sleep(TICK_DT).await;
+    }
+    a.send_move(seq, ZERO);
+    let msgs = collect_system(&mut a, Duration::from_millis(400)).await;
+    assert!(
+        camp_updates(&msgs).is_empty(),
+        "no camp from a helm that flies: {msgs:?}"
+    );
+    let (high, _) = vehicle_position_now(&mut a, vid).await;
+    assert!(high.y > 4.0, "the gyrocopter climbed: {high:?}");
+
+    // Past the wait, the owner steps to the passenger seat, and past it again uses the
+    // key: too high, as from the helm, and the gyrocopter stays.
+    a.pump_for(Duration::from_millis(2_100)).await;
+    a.send_board(vid, 1);
+    let msgs = collect_system(&mut a, Duration::from_millis(600)).await;
+    assert_eq!(
+        aboard_of(&msgs, a_char_id),
+        vec![(Some(vid), 1)],
+        "moved to the passenger seat: {msgs:?}"
+    );
+    // With nobody at the helm, nobody's Move is in the vehicle's position.
+    let parked = a
+        .wait_for(CHANNEL_POSITION, Duration::from_secs(2), |m| {
+            matches!(m, ServerWorldMsg::VehiclePosition { id, driver_ack: 0, .. } if *id == vid)
+        })
+        .await;
+    assert!(
+        parked.is_some(),
+        "a parked vehicle acknowledges no driver's Move"
+    );
+    a.pump_for(Duration::from_millis(2_100)).await;
+    a.send_use_consumable_base(0);
+    let msgs = until_says(&mut a, TOO_HIGH).await;
+    assert!(says(&msgs, TOO_HIGH), "the owner lands first: {msgs:?}");
+    assert!(
+        !despawned(&msgs, vid) && teleports(&msgs).is_empty(),
+        "the gyrocopter stays, and its owner aboard it: {msgs:?}"
+    );
+    let (still, _) = vehicle_position_now(&mut a, vid).await;
+    assert!(
+        (still.y - high.y).abs() < 0.05,
+        "with nobody at the helm it hangs where it was left: {still:?}"
+    );
 }
 
 /// A newcomer who arrives while someone is aboard a vehicle is shown the vehicle, then
@@ -364,9 +482,10 @@ async fn gyrocopter_with_a_passenger(
     assert_eq!(vehicle_spawns(&c_msgs), shown);
     assert_eq!(aboard_of(&a_msgs, a_char_id), vec![(Some(vid), 0)]);
 
-    // From 12 m off, no seat.
+    // From 12 m off, no seat, and the line a vehicle that is not there gets.
     c.send_board(vid, ANY_SEAT);
-    let msgs = until_says(&mut c, "You are too far away to board.").await;
+    let msgs = until_says(&mut c, NOTHING).await;
+    assert!(says(&msgs, NOTHING), "out of reach: {msgs:?}");
     assert!(aboard_of(&msgs, c_char_id).is_empty(), "{msgs:?}");
 
     // The passenger asks for any seat and is given the passenger's; the owner and the
@@ -407,9 +526,19 @@ async fn a_passenger_rides_and_is_set_down_when_the_owner_leaves() {
         assert!(aboard_of(&msgs, c_char_id).is_empty(), "{msgs:?}");
         beat(&mut [&mut a, &mut p]);
     }
+    // A made-up vehicle gets the line the real one got from 12 m off, and from a seat
+    // any other id gets the seat's line: nothing a Board answers tells a vehicle that
+    // is out there from one that is not.
     c.send_board(VEHICLE_ID_BASE + 987_654, ANY_SEAT);
-    let msgs = until_says(&mut c, "There is nothing there to board.").await;
-    assert!(says(&msgs, "There is nothing there to board."), "{msgs:?}");
+    let msgs = until_says(&mut c, NOTHING).await;
+    assert!(says(&msgs, NOTHING), "a made-up vehicle: {msgs:?}");
+    p.send_board(VEHICLE_ID_BASE + 987_654, ANY_SEAT);
+    let msgs = until_says(&mut p, ABOARD).await;
+    assert!(
+        says(&msgs, ABOARD) && !says(&msgs, NOTHING),
+        "a made-up vehicle, asked for from a seat: {msgs:?}"
+    );
+    beat(&mut [&mut a, &mut c]);
 
     // Aboard: nothing dropped, nothing cast, and a passenger's Moves steer nothing.
     p.send_drop_item("base", 0, 1);

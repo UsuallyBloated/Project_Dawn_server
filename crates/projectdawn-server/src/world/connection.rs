@@ -1246,6 +1246,15 @@ impl PerConnection {
         self.aboard.is_some_and(|a| a.seat == super::vehicles::HELM)
     }
 
+    /// True while this body, at a vehicle's helm, asks the vehicle to go
+    /// somewhere: its last Move carries a direction. A camp is thirty seconds
+    /// of sitting still, and a helm that flies is not that (`tick/camp.rs`);
+    /// a passenger is carried and steers nothing.
+    pub fn steering(&self) -> bool {
+        let d = self.latest_direction;
+        self.at_helm() && (d.x != 0.0 || d.y != 0.0 || d.z != 0.0)
+    }
+
     /// The position the AOI files this body under: its own, or the vehicle's
     /// while it is aboard one (`Aboard::vehicle_pos`).
     pub fn aoi_pos(&self) -> Vec3f {

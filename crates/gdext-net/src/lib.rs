@@ -1053,11 +1053,13 @@ impl NetClient {
     /// with `player_aboard` or a refusal line.
     #[func]
     fn send_board(&mut self, vehicle: i64, seat: i64) -> bool {
-        let msg = ClientWorldMsg::Board {
-            vehicle: vehicle.max(0) as u64,
-            seat: seat.clamp(0, 255) as u8,
+        // A seat outside the byte names no seat, and nothing is sent for it:
+        // clamped, 256 and up would arrive as 255, which is "whichever the
+        // server picks" (a review finding, 2026-12-15).
+        let (Ok(vehicle), Ok(seat)) = (u64::try_from(vehicle), u8::try_from(seat)) else {
+            return false;
         };
-        self.send_app(CHANNEL_SYSTEM, &msg)
+        self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::Board { vehicle, seat })
     }
 
     /// PD_W0034 — leave the vehicle you are aboard. The server lets it only

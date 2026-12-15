@@ -1947,8 +1947,13 @@ pub fn handle_message(
             // (tick/camp.rs) drives cancel-on-stand/move/damage + completion.
             // A seat aboard a vehicle is a seat: a passenger may camp out of
             // a vehicle someone else flies (they come back on the ground, at
-            // its set-down spot).
-            if !conn.ready || !conn.seated_for_camp() || conn.camp_since.is_some() {
+            // its set-down spot). A driver may too, while the vehicle holds:
+            // steering is moving (the camp sweep cancels one that steers).
+            if !conn.ready
+                || !conn.seated_for_camp()
+                || conn.steering()
+                || conn.camp_since.is_some()
+            {
                 return Outcome::Continue;
             }
             conn.camp_since = Some(now);

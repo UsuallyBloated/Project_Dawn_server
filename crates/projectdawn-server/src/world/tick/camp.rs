@@ -12,8 +12,11 @@ pub(super) fn camp_sweep(world: &mut WorldState, _q: &mut Intents, now: Instant)
     //     movement integration (which clears is_sitting on a move) and after
     //     all damage application this tick, so both cancel conditions are
     //     current. A camp cancels if the player is no longer seated (covers
-    //     an explicit stand AND movement) or has taken damage since it began;
-    //     on cancel we fan a CampUpdate so the client hides its countdown.
+    //     an explicit stand AND movement), steers a vehicle from its helm (a
+    //     seat is a seat, but flying one is not sitting still: a passenger
+    //     may camp while carried, the driver only while the vehicle holds),
+    //     or has taken damage since it began; on cancel we fan a CampUpdate
+    //     so the client hides its countdown.
     //
     //     Completion is CLIENT-DRIVEN: at CAMP_SECS the client runs the same
     //     clean logout as Quit Game (a clean Disconnect), which reaps the body
@@ -31,7 +34,9 @@ pub(super) fn camp_sweep(world: &mut WorldState, _q: &mut Intents, now: Instant)
         let Some(start) = conn.camp_since else {
             continue;
         };
-        let cancelled = !conn.seated_for_camp() || conn.last_damaged_at.is_some_and(|t| t >= start);
+        let cancelled = !conn.seated_for_camp()
+            || conn.steering()
+            || conn.last_damaged_at.is_some_and(|t| t >= start);
         if cancelled {
             conn.camp_since = None;
             handlers::send_camp_update(&mut *server, *camp_cid, 0, false);

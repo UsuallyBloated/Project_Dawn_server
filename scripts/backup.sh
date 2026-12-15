@@ -4,10 +4,13 @@
 #   0 4 * * * projectdawn /opt/projectdawn/scripts/backup.sh
 set -euo pipefail
 # Backups hold what the live database does (password hashes, every account),
-# so nothing this script writes may be read by anyone but this account: the
-# copies are made 600 and a directory created here 700. An existing backup
-# directory keeps its own mode (the runbook's one-time chmod 750 covers it).
-umask 077
+# so nothing this script writes may be read outside this account and its
+# group: the copies are made 640 and a directory created here 750. The
+# operator account is in the projectdawn group (it holds sudo already, so the
+# group grants it nothing new), which is how the weekly off-box copy reads
+# them; nobody else can. An existing backup directory keeps its own mode and
+# group (the runbook's one-time chgrp and chmod cover it).
+umask 027
 
 DB="${PROJECTDAWN_DB:-/var/lib/projectdawn/world.db}"
 DEST="${PROJECTDAWN_BACKUP_DIR:-/var/lib/projectdawn/backups}"

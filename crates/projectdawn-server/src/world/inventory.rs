@@ -2478,7 +2478,7 @@ impl PlayerInventory {
 
     /// Whether the player holds at least one `item_path` anywhere: the base
     /// slots, the bags (a bag held on the cursor included), the cursor or
-    /// worn. A rider's mount stays only while they still hold its item.
+    /// worn. A vehicle stays only while its owner still holds its deed.
     pub fn holds(&self, item_path: &str) -> bool {
         let is = |e: &InventoryEntry| e.item_path == item_path && e.count > 0;
         self.base.iter().flatten().any(is)

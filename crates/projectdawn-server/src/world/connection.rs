@@ -50,30 +50,34 @@ pub enum DevCmdAuth {
 /// (an item name, a mob name), so it is cut here rather than trusted.
 pub const GM_AUDIT_ARGS_MAX: usize = 200;
 
-/// A body in flight: a GM (docs/design/handoff_gm_flight.md), or a rider on
-/// a flying mount (player flight, the client repo's
-/// docs/design/player_flight.md). The speed it flies at, and the ground under
-/// the body as of the last movement step, which is where a GM in flight is
-/// saved (a body saved in the air would read as a walk-off at the next login
-/// and fall). Never persisted: every login starts on foot.
+/// A GM in flight (docs/design/handoff_gm_flight.md): the speed it flies at,
+/// and the ground under the body as of the last movement step, which is where
+/// a GM in flight is saved (a body saved in the air would read as a walk-off
+/// at the next login and fall). Never persisted: every login starts on foot.
+/// A player who flies does it aboard a vehicle (`Aboard`), not with this.
 #[derive(Debug, Clone, Copy)]
 pub struct Flight {
     pub speed: f32,
     pub ground_y: f32,
-    /// `Some` for a rider: what they ride. A GM's flight has none.
-    pub mount: Option<Mount>,
 }
 
-/// What a rider rides, and the last place under them a rider could be let
-/// down (`FlightMap::landable`), which is where a rider is saved: never on a
-/// perch no foot reaches, wherever they were flying when the save came.
+/// A body aboard a vehicle (the client repo's docs/design/vehicles.md): which
+/// vehicle, and which seat (0 is the helm, whose occupant drives). The body's
+/// `pos` stays its place in the world, set from the vehicle every tick, so
+/// everything that reads a position keeps working. Never persisted: every
+/// login starts on foot, at `set_down`.
 #[derive(Debug, Clone, Copy)]
-pub struct Mount {
-    /// The model ("ornithopter", "griffon"): the item's `mount_kind`.
-    pub kind: &'static str,
-    /// The item ridden, so using it again in the air gets off.
-    pub item_path: &'static str,
-    pub landing: Vec3f,
+pub struct Aboard {
+    pub vehicle: protocol::world::EntityId,
+    pub seat: u8,
+    /// The vehicle's own position as of the last vehicle step. The AOI reads
+    /// it in place of the seat's, so a vehicle and everyone aboard it change
+    /// cell in the same tick.
+    pub vehicle_pos: Vec3f,
+    /// The vehicle's set-down spot as of the last vehicle step: bare ground
+    /// a foot reaches, where this body is put when it leaves the vehicle any
+    /// way but by landing, and what a save writes (never a seat in the air).
+    pub set_down: Vec3f,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -306,10 +310,11 @@ pub struct PerConnection {
     pub last_attack_at: Option<Instant>,
 
     /// When this player last had a hostile spell accepted (a nuke, a DoT, an
-    /// AoE, a charm), on a mob or a player. A flying mount's combat lockout
-    /// reads it beside `last_attack_at` and `last_damaged_at`: a caster who
-    /// struck a player from range, took no blow and swung nothing was
-    /// otherwise free to fly off at once (a review finding, 2026-12-12).
+    /// AoE, a charm), on a mob or a player. A vehicle's combat lockout
+    /// (`tick/vehicles.rs::board_refusal`) reads it beside `last_attack_at`
+    /// and `last_damaged_at`: a caster who struck a player from range, took
+    /// no blow and swung nothing was otherwise free to fly off at once (a
+    /// review finding, 2026-12-12).
     pub last_hostile_cast_at: Option<Instant>,
 
     /// Server-authoritative bind point: where `Respawn` teleports this player.
@@ -426,11 +431,15 @@ pub struct PerConnection {
     /// and the pose relay tells everyone when the real pose has moved off it.
     pub pose_told: protocol::world::Pose,
     pub pose_told_at: Option<Instant>,
-    /// Player flight: the mount the rider and the players in view were last
-    /// told (`PlayerMount`; the kind and the speed), and when the rider last
-    /// got on or off (a new change waits `MOUNT_CHANGE_COOLDOWN`).
-    pub mount_told: Option<(&'static str, f32)>,
-    pub mount_changed_at: Option<Instant>,
+    /// Vehicles: `Some` while this body is aboard one. Set and cleared by
+    /// the vehicle step (tick/vehicles.rs) and by `teleport_to`: every server
+    /// move of the body takes it off the vehicle first.
+    pub aboard: Option<Aboard>,
+    /// The vehicle and seat the player and the players in view were last
+    /// told (`PlayerAboard`), and when this player last took or left a seat
+    /// (a new change waits `VEHICLE_CHANGE_COOLDOWN`).
+    pub aboard_told: Option<(protocol::world::EntityId, u8)>,
+    pub vehicle_changed_at: Option<Instant>,
 
     /// Track 6: authoritative resources. Seeded from DB at spawn, mutated
     /// by the regen tick + future combat / heal / damage paths, fanned out
@@ -853,8 +862,9 @@ impl PerConnection {
             crouching: false,
             pose_told: protocol::world::Pose::Standing,
             pose_told_at: None,
-            mount_told: None,
-            mount_changed_at: None,
+            aboard: None,
+            aboard_told: None,
+            vehicle_changed_at: None,
             hp: spawn.hp,
             max_hp: spawn.max_hp,
             mp: spawn.mp,
@@ -1091,6 +1101,9 @@ impl PerConnection {
             Pose::Standing
         } else if self.is_flying() {
             Pose::Flying
+        } else if self.aboard.is_some() {
+            // A seat is a seat on every screen.
+            Pose::Sitting
         } else if self.swimming {
             Pose::Swimming
         } else if super::buffs::is_feigning(&self.active_buffs) {
@@ -1207,24 +1220,49 @@ impl PerConnection {
         self.last_persisted_yaw = self.yaw;
     }
 
-    /// True while this body flies (a GM, or a rider on a flying mount).
+    /// True while this body flies as a GM does (`GmCommand` `fly`).
     pub fn is_flying(&self) -> bool {
         self.flight.is_some()
     }
 
-    /// What this player rides, if they ride a flying mount.
-    pub fn mount(&self) -> Option<Mount> {
-        self.flight.and_then(|f| f.mount)
+    /// True while nothing can touch this body and it can touch nothing: a GM
+    /// in flight, or anyone aboard a vehicle. THE one question every immunity
+    /// asks (the design's section 3.8): no mob or player targets it, it deals
+    /// no swing, cast or skill, and it takes no share of XP, coin, quest
+    /// credit or faction. A site that asked `is_flying()` for this would miss
+    /// a passenger, who is not flying.
+    pub fn untouchable(&self) -> bool {
+        self.flight.is_some() || self.aboard.is_some()
     }
 
-    /// The position a save writes: where the body is, except that a flier is
-    /// saved on the ground: a GM on the ground under them, a rider where they
-    /// last flew over ground they could have been let down on. Every login
+    /// Whether this body is seated as `/camp` asks: sitting on the ground,
+    /// or in a seat aboard a vehicle.
+    pub fn seated_for_camp(&self) -> bool {
+        self.is_sitting || self.aboard.is_some()
+    }
+
+    /// True while this body sits at a vehicle's helm: its Move steers.
+    pub fn at_helm(&self) -> bool {
+        self.aboard.is_some_and(|a| a.seat == super::vehicles::HELM)
+    }
+
+    /// The position the AOI files this body under: its own, or the vehicle's
+    /// while it is aboard one (`Aboard::vehicle_pos`).
+    pub fn aoi_pos(&self) -> Vec3f {
+        self.aboard.map_or(self.pos, |a| a.vehicle_pos)
+    }
+
+    /// The position a save writes: where the body is, except that nobody is
+    /// saved in the air or in a seat: a GM in flight on the ground under them,
+    /// a body aboard a vehicle at the vehicle's set-down spot (bare ground a
+    /// foot reaches, wherever the vehicle was when the save came). Every login
     /// starts on foot, and a body saved in the air would read to the movement
     /// step as a walk-off.
     pub fn saved_pos(&self) -> Vec3f {
+        if let Some(a) = self.aboard {
+            return a.set_down;
+        }
         match self.flight {
-            Some(Flight { mount: Some(m), .. }) => m.landing,
             Some(f) => Vec3f {
                 x: self.pos.x,
                 y: f.ground_y,
@@ -1235,12 +1273,15 @@ impl PerConnection {
     }
 
     /// The server moves the body to `pos` (a respawn, a port, a resurrection
-    /// summon): standing, any fall already settled by the caller, and no
-    /// longer flying. The caller sends the `Teleport`, which is also what ends
-    /// flight on the client (docs/design/handoff_gm_flight.md, section 3).
+    /// summon, a set-down from a vehicle): standing, any fall already settled
+    /// by the caller, no longer flying and no longer aboard anything (left
+    /// aboard, the next vehicle step would put the body back in its seat and
+    /// undo the move). The caller sends the `Teleport`, which is also what
+    /// ends flight and a seat on the client.
     pub fn teleport_to(&mut self, pos: Vec3f) {
         self.pos = pos;
         self.vertical = super::fall::Vertical::default();
+        self.aboard = None;
         self.end_flight();
     }
 
@@ -1249,6 +1290,9 @@ impl PerConnection {
     /// last sent is cut back to a walk (no vertical, at most a full run), or
     /// the on-foot step would integrate a boosted, climbing direction for the
     /// stale-move window after the flight ended. A review finding, 2026-11-15.
+    /// A driver's direction (it carries a vertical too) is cut the same way
+    /// when they leave the helm, which every way off a vehicle does through
+    /// `teleport_to`.
     pub fn end_flight(&mut self) {
         self.flight = None;
         self.latest_direction = Vec3f {
@@ -1719,7 +1763,6 @@ pub(crate) mod tests {
         conn.flight = Some(Flight {
             speed: 20.0,
             ground_y: 0.0,
-            mount: None,
         });
         assert_eq!(conn.pose(), Pose::Flying, "flying over everything");
         conn.hp = 0.0;

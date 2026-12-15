@@ -70,7 +70,7 @@ pub struct ChaseReport {
     pub off_plate: u64,
 }
 
-fn template(speed: f32, aggro: f32) -> MobTemplate {
+pub(super) fn template(speed: f32, aggro: f32) -> MobTemplate {
     MobTemplate {
         name: "Soak".into(),
         level: 1,

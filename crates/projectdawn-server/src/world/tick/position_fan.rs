@@ -25,10 +25,17 @@ pub(super) fn fan_out_positions(
     //    Self-broadcast is preserved (sender is in its own
     //    neighbourhood) — Track 2 snap-or-lerp still needs it.
     //    Encode each sender once; clone bytes only to visible peers.
+    //    A player aboard a vehicle has no position of their own to send:
+    //    they are where their seat is, and every client works that out from
+    //    the vehicle's position (tick/vehicles.rs fans it). Sent as their
+    //    own, each body would be smoothed on its own and drift in its seat.
     for sender_id in in_world_ids {
         let Some(sender) = connections.get(sender_id) else {
             continue;
         };
+        if sender.aboard.is_some() {
+            continue;
+        }
         let Some(bytes) = handlers::build_position_msg(sender) else {
             continue;
         };

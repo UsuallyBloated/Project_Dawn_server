@@ -31,7 +31,7 @@ pub(super) fn camp_sweep(world: &mut WorldState, _q: &mut Intents, now: Instant)
         let Some(start) = conn.camp_since else {
             continue;
         };
-        let cancelled = !conn.is_sitting || conn.last_damaged_at.is_some_and(|t| t >= start);
+        let cancelled = !conn.seated_for_camp() || conn.last_damaged_at.is_some_and(|t| t >= start);
         if cancelled {
             conn.camp_since = None;
             handlers::send_camp_update(&mut *server, *camp_cid, 0, false);

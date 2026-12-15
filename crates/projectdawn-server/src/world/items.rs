@@ -170,25 +170,23 @@ pub struct Item {
     #[serde(default)]
     pub no_drop: bool,
 
-    // A flying mount (player flight, the client repo's
-    // docs/design/player_flight.md): the model the rider sits on
-    // ("ornithopter", "griffon"), empty for every other item, and the speed
-    // it flies at in m/s. Using the item takes to the air; it is not consumed.
+    // A vehicle's deed (the client repo's docs/design/vehicles.md): the kind
+    // of vehicle it summons, a row of `data/vehicles.toml` ("griffon",
+    // "ornithopter", "gyrocopter"); empty for every other item. Using the
+    // item summons the vehicle or puts it away; it is not consumed.
     #[serde(default)]
-    pub mount_kind: String,
-    #[serde(default)]
-    pub flight_speed: f32,
+    pub vehicle_kind: String,
 }
 
 impl Item {
-    /// Whether this item is a flying mount: a model to ride and a speed that
-    /// is a finite number inside [`crate::world::MIN_MOUNT_SPEED`,
-    /// `crate::world::MAX_MOUNT_SPEED`] (a load check holds every one there).
-    pub fn is_flying_mount(&self) -> bool {
-        !self.mount_kind.is_empty()
-            && self.flight_speed.is_finite()
-            && (crate::world::MIN_MOUNT_SPEED..=crate::world::MAX_MOUNT_SPEED)
-                .contains(&self.flight_speed)
+    /// The vehicle this item is the deed of, if it is one. A test holds
+    /// every `vehicle_kind` in the item table to a row of the vehicle table.
+    pub fn vehicle(&self) -> Option<&'static crate::world::vehicles::VehicleKind> {
+        if self.vehicle_kind.is_empty() {
+            None
+        } else {
+            crate::world::vehicles::kind(&self.vehicle_kind)
+        }
     }
 }
 
@@ -304,33 +302,49 @@ pub fn bag_num_slots(path: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
-    /// Every item that names a mount model is a flying mount: its speed a
-    /// number inside the bounds (player flight). The two the zone sells are
-    /// among them.
+    /// Every item that names a vehicle kind names one the vehicle table
+    /// holds (a deed for nothing would be a dead item), is one to a stack (a
+    /// stack of deeds is still one vehicle) and is never a NO RENT conjure.
+    /// The three the zone sells are among them, and every kind has a deed.
     #[test]
-    fn every_mount_item_flies_inside_the_bounds() {
-        let mounts: Vec<&Item> = all_paths()
+    fn every_deed_names_a_vehicle_in_the_table() {
+        let deeds: Vec<&Item> = all_paths()
             .into_iter()
             .filter_map(lookup)
-            .filter(|i| !i.mount_kind.is_empty())
+            .filter(|i| !i.vehicle_kind.is_empty())
             .collect();
-        for item in &mounts {
+        for item in &deeds {
             assert!(
-                item.is_flying_mount(),
-                "{} flies at {}",
+                item.vehicle().is_some(),
+                "{} names the vehicle {:?}, which is not in vehicles.toml",
                 item.name,
-                item.flight_speed
+                item.vehicle_kind
             );
+            assert_eq!(item.stack_size, 1, "{} stacks", item.name);
         }
-        for name in ["Clockwork Ornithopter Key", "Griffon Feather"] {
-            assert!(
-                lookup_by_name(name).is_some_and(Item::is_flying_mount),
+        for (name, kind) in [
+            ("Clockwork Ornithopter Key", "ornithopter"),
+            ("Griffon Feather", "griffon"),
+            ("Gyrocopter Key", "gyrocopter"),
+        ] {
+            assert_eq!(
+                lookup_by_name(name)
+                    .and_then(Item::vehicle)
+                    .map(|k| k.id.as_str()),
+                Some(kind),
                 "{name}"
             );
         }
+        for kind in crate::world::vehicles::kinds() {
+            assert!(
+                deeds.iter().any(|i| i.vehicle_kind == kind.id),
+                "no deed summons the {}",
+                kind.id
+            );
+        }
         assert!(
-            !lookup_by_name("Brown Steed Whistle").is_some_and(Item::is_flying_mount),
-            "a horse does not fly"
+            lookup_by_name("Brown Steed Whistle").is_some_and(|i| i.vehicle().is_none()),
+            "a horse is no vehicle yet"
         );
     }
 

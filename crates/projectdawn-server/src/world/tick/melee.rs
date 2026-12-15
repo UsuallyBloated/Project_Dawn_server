@@ -1329,13 +1329,16 @@ pub(super) fn apply_attacks(
                 // table and returns free every 15 s, so two flagged
                 // accounts could farm its bag (review of spell batch
                 // step 5; this path had always rolled it).
-                let owned_victim = entity.owner.is_some();
-                let loot_items = if owned_victim {
+                // Nor does a kill credited to someone nothing can touch
+                // (`kill_pays`: a pet's owner aboard a vehicle or in flight).
+                let no_loot = entity.owner.is_some()
+                    || !kill_pays(connections, owner_cid_opt.map(|c| c as EntityId));
+                let loot_items = if no_loot {
                     Vec::new()
                 } else {
                     loot::roll_for_mob(&entity.mob.name).unwrap_or_default()
                 };
-                let loot_coins = if owned_victim {
+                let loot_coins = if no_loot {
                     protocol::world::Coins::ZERO
                 } else {
                     loot::roll_coin_for_mob(&entity.mob.name, entity.mob.level)

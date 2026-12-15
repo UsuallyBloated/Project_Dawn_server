@@ -47,21 +47,23 @@ pub fn can_attack(
 ) -> bool {
     // Dev override: both sides must have flipped /pvp on. Future
     // /duel handshakes layer over the same flag. Nobody fights to or from
-    // the air (a GM in flight, a rider on a mount): a flier can answer no
-    // blow, and no mob can reach one either.
+    // where nothing can touch them (a GM in flight, anyone aboard a
+    // vehicle; `PerConnection::untouchable`): they can answer no blow, and
+    // no mob can reach them either.
     attacker.pvp_override_on
         && target.pvp_override_on
-        && !attacker.is_flying()
-        && !target.is_flying()
+        && !attacker.untouchable()
+        && !target.untouchable()
 }
 
 /// Whether `attacker` may strike a pet `owner` owns: `can_attack` with the
-/// owner's flight left out, since the pet stands on the ground whether or not
-/// its owner rides (a review finding, 2026-12-12: with the owner's flight
-/// counted, a rider's pet could not be touched in PvP). The attacker must
-/// still be on the ground: nobody fights from the air.
+/// owner's own state left out, since the pet stands on the ground whether or
+/// not its owner flies or rides (a review finding, 2026-12-12: with the
+/// owner's flight counted, a rider's pet could not be touched in PvP). The
+/// attacker must still be on the ground and on foot: nobody fights from the
+/// air or from a seat.
 pub fn can_attack_pet_of(attacker: &PerConnection, owner: &PerConnection) -> bool {
-    attacker.pvp_override_on && owner.pvp_override_on && !attacker.is_flying()
+    attacker.pvp_override_on && owner.pvp_override_on && !attacker.untouchable()
 }
 
 // Mirrors of `autoloads/combat.gd` constants. Keep in lockstep.

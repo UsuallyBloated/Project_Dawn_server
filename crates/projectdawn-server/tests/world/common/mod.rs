@@ -1009,8 +1009,25 @@ impl WorldClient {
         send_msg(&mut self.client, CHANNEL_SYSTEM, &msg);
     }
 
-    pub fn send_dismount(&mut self) {
-        send_msg(&mut self.client, CHANNEL_SYSTEM, &ClientWorldMsg::Dismount);
+    /// Vehicles: ask for `seat` of `vehicle` (`protocol::world::ANY_SEAT` for
+    /// the server's pick).
+    pub fn send_board(&mut self, vehicle: u64, seat: u8) {
+        let msg = ClientWorldMsg::Board { vehicle, seat };
+        send_msg(&mut self.client, CHANNEL_SYSTEM, &msg);
+    }
+
+    /// Vehicles: leave the vehicle the client is aboard.
+    pub fn send_disembark(&mut self) {
+        send_msg(&mut self.client, CHANNEL_SYSTEM, &ClientWorldMsg::Disembark);
+    }
+
+    pub fn send_destroy_item(&mut self, location: &str, slot: u32, count: u32) {
+        let msg = ClientWorldMsg::DestroyItem {
+            location: location.into(),
+            slot,
+            count,
+        };
+        send_msg(&mut self.client, CHANNEL_SYSTEM, &msg);
     }
 
     pub fn send_stop_song(&mut self) {
@@ -1765,6 +1782,49 @@ pub async fn own_position(c: &mut WorldClient, char_id: i64) -> Option<Vec3> {
         }
     }
     last
+}
+
+/// The newest position and facing the server has fanned for `vehicle`, read
+/// over about a second of pumping; None if none arrives. Someone aboard a
+/// vehicle is sent no Position of their own: their client puts them at their
+/// seat from this.
+pub async fn vehicle_position(c: &mut WorldClient, vehicle: u64) -> Option<(Vec3, f32)> {
+    let deadline = Instant::now() + Duration::from_millis(1_000);
+    let mut last = None;
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match c
+            .wait_for(
+                CHANNEL_POSITION,
+                left,
+                |m| matches!(m, ServerWorldMsg::VehiclePosition { id, .. } if *id == vehicle),
+            )
+            .await
+        {
+            Some(ServerWorldMsg::VehiclePosition { pos, yaw, .. }) => last = Some((pos, yaw)),
+            _ => break,
+        }
+    }
+    last
+}
+
+/// `vehicle_position`, or a panic: for a test that cannot go on without it.
+pub async fn vehicle_position_now(c: &mut WorldClient, vehicle: u64) -> (Vec3, f32) {
+    vehicle_position(c, vehicle)
+        .await
+        .expect("the server fans the vehicle's position")
+}
+
+/// Where a character was last saved, read from the database: (x, y, z).
+pub async fn saved_char_pos(db_url: &str, char_id: i64) -> (f32, f32, f32) {
+    let pool = db::open(db_url).await.expect("open pool");
+    let row: (f64, f64, f64) =
+        sqlx::query_as("SELECT pos_x, pos_y, pos_z FROM characters WHERE id = ?1")
+            .bind(char_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the saved position");
+    (row.0 as f32, row.1 as f32, row.2 as f32)
 }
 
 /// Send `ticks` Moves along `dir` from `who` while pumping `other`, then

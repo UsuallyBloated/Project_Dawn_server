@@ -132,6 +132,10 @@ pub(super) struct WorldState {
     /// The air each departed character left with (tick/breath.rs): leaving
     /// is no way to a fresh breath.
     pub(super) air_ledger: super::breath::AirLedger,
+    /// The vehicles in the world (tick/vehicles.rs; the client repo's
+    /// docs/design/vehicles.md). Not in the AOI grid: each carries its cell,
+    /// and there is at most one per player.
+    pub(super) vehicles: HashMap<EntityId, crate::world::vehicles::Vehicle>,
 }
 
 // Track 6 sub-task 5 — group intents buffered for the
@@ -344,14 +348,19 @@ pub(super) struct BankMoveItemI {
     pub(super) to_cursor: bool,
 }
 
-/// A rider's request (player flight, `mounts.rs`): a flying mount item used
-/// (getting on, or off when it is the mount ridden), or a `Dismount`.
-pub(super) enum MountRequest {
-    Use {
+/// A vehicle request (`tick/vehicles.rs`): a deed used (its vehicle summoned
+/// or put away), a seat asked for, or a seat left.
+pub(in crate::world) enum VehicleRequest {
+    UseDeed {
         cid: ClientId,
         item: &'static crate::world::items::Item,
     },
-    Dismount {
+    Board {
+        cid: ClientId,
+        vehicle: EntityId,
+        seat: u8,
+    },
+    Disembark {
         cid: ClientId,
     },
 }
@@ -433,9 +442,9 @@ pub(super) struct Intents {
     // GM flight: the GMs who took to the air this tick (the flight itself is
     // set in the drain). Every mob forgets them where the enemies map is.
     pub(super) fly_takeoffs: Vec<ClientId>,
-    // Player flight: a mount item used, or a `Dismount`, applied after the
-    // consumables where the enemies map is (`mounts.rs`).
-    pub(super) mount_requests: Vec<MountRequest>,
+    // Vehicles: a deed used, a seat asked for or left, applied after the
+    // consumables where the enemies map is (`vehicles.rs`).
+    pub(super) vehicle_requests: Vec<VehicleRequest>,
     // Spell bar writes (a memorize, a forget, the one-time seed), applied
     // after dispatch where the pool is.
     pub(super) spell_gem_saves: Vec<(i64, Vec<(i32, String)>, bool)>,

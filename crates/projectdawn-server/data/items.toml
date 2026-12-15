@@ -198,8 +198,7 @@ rarity = 2
 stack_size = 1
 vendor_price = 1500
 weight = 0.2
-mount_kind = "ornithopter"
-flight_speed = 20.0
+vehicle_kind = "ornithopter"
 
 [[item]]
 path = "res://data/loot/items/cloth_cap.tres"
@@ -643,8 +642,17 @@ rarity = 2
 stack_size = 1
 vendor_price = 1200
 weight = 0.1
-mount_kind = "griffon"
-flight_speed = 16.0
+vehicle_kind = "griffon"
+
+[[item]]
+path = "res://data/loot/items/gyrocopter_key.tres"
+name = "Gyrocopter Key"
+item_type = "misc"
+rarity = 2
+stack_size = 1
+vendor_price = 2500
+weight = 0.3
+vehicle_kind = "gyrocopter"
 
 [[item]]
 path = "res://data/loot/items/ground_bone.tres"

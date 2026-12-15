@@ -59,6 +59,26 @@ impl FactionKill {
     }
 }
 
+/// Whether a kill credited to `credit_id` pays anything at all: XP, quest
+/// credit, faction, alignment and loot. Not when the creditor is someone
+/// nothing can touch (a GM in flight, anyone aboard a vehicle;
+/// `PerConnection::untouchable`). They cannot swing, cast or use a skill, and
+/// taking to the air or a seat wiped them from every mob's ledger
+/// (`wipe_hate`), so a kill credited to them since is their pet's work or a
+/// damage shield's: done for an owner no mob could answer. Paid, a pet left
+/// at a camp's edge would farm for an owner sitting safe in a vehicle (the
+/// vehicle design's section 3.8). Every kill path asks before its loot roll,
+/// and `award_kill` asks for the rest.
+pub(super) fn kill_pays(
+    connections: &HashMap<ClientId, PerConnection>,
+    credit_id: Option<EntityId>,
+) -> bool {
+    credit_id
+        .filter(|id| IdKind::of(*id) == IdKind::Player)
+        .and_then(|id| connections.get(&(id as ClientId)))
+        .is_none_or(|c| !c.untouchable())
+}
+
 /// exempt from the RANGE half only (a pet owner may legitimately direct a
 /// kill from afar, and the coin analogue — the looter — always collects),
 /// never from the alive half. The pool divides among eligible members only.
@@ -88,6 +108,10 @@ pub(super) fn award_kill(
     if victim_owned {
         return;
     }
+    // Nor does a kill credited to someone nothing can touch (`kill_pays`).
+    if !kill_pays(connections, Some(credit_id)) {
+        return;
+    }
     let credit_cid = credit_id as ClientId;
     // Factions (2026-10-23, EQ's rule): the kill's hits go to every player
     // on the mob's hate list, grouped or not, in range or not, so a healer
@@ -113,12 +137,12 @@ pub(super) fn award_kill(
     // member the mob dropped in this same tick (death sweep runs at end
     // of tick).
     let alive = |c: &PerConnection| !c.death_processed && c.hp > 0.0;
-    // XP share: alive, on foot (a GM in flight earns nothing from the air,
-    // docs/design/handoff_gm_flight.md) and in range (the creditor is exempt
-    // from the range half only).
+    // XP share: alive, where a mob could answer (a GM in flight and anyone
+    // aboard a vehicle earn nothing, `PerConnection::untouchable`) and in
+    // range (the creditor is exempt from the range half only).
     let xp_eligible = |cid: ClientId, c: &PerConnection| -> bool {
         alive(c)
-            && !c.is_flying()
+            && !c.untouchable()
             && (cid == credit_cid || c.pos.distance_to(victim_pos) <= GROUP_SHARE_RANGE)
     };
     // The candidate set: the group, or the solo creditor. Liveness check on
@@ -309,8 +333,9 @@ pub(super) fn kill_enemy(
     // An owned victim (a pet, a charmed mob) drops nothing, as it pays no
     // XP: a warder is "Wolf" with a wolf's loot table and returns free every
     // 15 s, so two flagged accounts could farm its bag (the review of step 5
-    // found the melee path had always rolled it).
-    if victim_owned {
+    // found the melee path had always rolled it). And a kill credited to
+    // someone nothing can touch drops nothing either (`kill_pays`).
+    if victim_owned || !kill_pays(connections, credit_id_opt) {
         return;
     }
     let loot_items = loot::roll_for_mob(&mob_name).unwrap_or_default();

@@ -866,7 +866,7 @@ pub(super) fn apply_consumables(
     let Intents {
         use_consumable_intents,
         eat_emotes,
-        mount_requests,
+        vehicle_requests,
         ..
     } = q;
     // 4hh-tris. Track 15.2 — apply use-consumable intents. Looks
@@ -916,10 +916,11 @@ pub(super) fn apply_consumables(
                 handlers::send_refusal(&mut *server, owner_cid, "You can't use that.");
                 continue;
             };
-            // A flying mount is used, not eaten: the mount step decides
-            // (player flight, `mounts.rs`), and nothing leaves the slot.
-            if item.is_flying_mount() {
-                mount_requests.push(MountRequest::Use {
+            // A vehicle's deed is used, not eaten: the vehicle step decides
+            // (`vehicles.rs`: it summons the vehicle or puts it away), and
+            // nothing leaves the slot.
+            if item.vehicle().is_some() {
+                vehicle_requests.push(VehicleRequest::UseDeed {
                     cid: owner_cid,
                     item,
                 });

@@ -385,12 +385,31 @@ impl NetClient {
     #[signal]
     fn player_pose(id: i64, pose: GString);
 
-    /// PD_W0034 — the flying mount a player rides (player flight, the client
-    /// repo's docs/design/player_flight.md): `kind` ("ornithopter",
-    /// "griffon"), "" when they are on foot, and `speed` the m/s it flies at.
-    /// For your own character too: your body flies itself by it.
+    /// PD_W0034 — a vehicle in view (vehicles, the client repo's
+    /// docs/design/vehicles.md): its id (the vehicle range, from
+    /// 4,000,000,000), its kind's id in the vehicle table ("griffon",
+    /// "ornithopter", "gyrocopter"), its owner, where its hull's middle is
+    /// and its heading. It goes with the ordinary `entity_despawn`. Sent
+    /// before the spawn of anyone aboard it.
     #[signal]
-    fn player_mount(id: i64, kind: GString, speed: f64);
+    fn vehicle_spawn(id: i64, kind: GString, owner: i64, pos: Vector3, yaw: f32);
+
+    /// PD_W0034 — where a vehicle is: every tick while someone is at its
+    /// helm, a keepalive while it is parked. `sequence` only rises;
+    /// `driver_ack` is the sequence of the driver's last Move the server
+    /// took into this position (the driver's own prediction), 0 with nobody
+    /// at the helm. On the position channel: it can arrive before the
+    /// `vehicle_spawn` it belongs to.
+    #[signal]
+    fn vehicle_position(id: i64, pos: Vector3, yaw: f32, sequence: i64, driver_ack: i64);
+
+    /// PD_W0034 — which vehicle a player is aboard and in which seat (0 the
+    /// helm); `vehicle` is 0 when they are on foot again. For your own
+    /// character too, and after the `entity_spawn` that shows someone aboard
+    /// to a newcomer. While aboard a player has no `position` of their own:
+    /// they are where their seat is.
+    #[signal]
+    fn player_aboard(id: i64, vehicle: i64, seat: i64);
 
     /// The memorized spell bar as the server holds it (index = gem, "" =
     /// empty); `seeded` false means the server holds none yet and the client
@@ -1028,11 +1047,25 @@ impl NetClient {
         self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::StopSong)
     }
 
-    /// PD_W0034 — get off the flying mount ridden (player flight). The server
-    /// answers with `player_mount` ("" kind) or a refusal line.
+    /// PD_W0034 — ask for a seat on a vehicle (vehicles): `seat` 255 for
+    /// whichever the server picks, or a seat's number (0 the helm); aboard
+    /// that vehicle already, a move to another free seat. The server answers
+    /// with `player_aboard` or a refusal line.
     #[func]
-    fn send_dismount(&mut self) -> bool {
-        self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::Dismount)
+    fn send_board(&mut self, vehicle: i64, seat: i64) -> bool {
+        let msg = ClientWorldMsg::Board {
+            vehicle: vehicle.max(0) as u64,
+            seat: seat.clamp(0, 255) as u8,
+        };
+        self.send_app(CHANNEL_SYSTEM, &msg)
+    }
+
+    /// PD_W0034 — leave the vehicle you are aboard. The server lets it only
+    /// where the vehicle is low over ground a body may stand on, and answers
+    /// with a `teleport` and `player_aboard` (vehicle 0) or a refusal line.
+    #[func]
+    fn send_disembark(&mut self) -> bool {
+        self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::Disembark)
     }
 
     /// Consider an NPC (by its npcs.toml id; "" for none) or a mob (by
@@ -2061,10 +2094,24 @@ enum Incoming {
         id: i64,
         pose: &'static str,
     },
-    PlayerMount {
+    VehicleSpawn {
         id: i64,
         kind: String,
-        speed: f32,
+        owner: i64,
+        pos: WireVec3,
+        yaw: f32,
+    },
+    VehiclePosition {
+        id: i64,
+        pos: WireVec3,
+        yaw: f32,
+        sequence: u32,
+        driver_ack: u32,
+    },
+    PlayerAboard {
+        id: i64,
+        vehicle: i64,
+        seat: u8,
     },
     ChatMessage {
         speaker: String,
@@ -2968,13 +3015,49 @@ impl NetClient {
                         &[id.to_variant(), GString::from(pose).to_variant()],
                     );
                 }
-                Incoming::PlayerMount { id, kind, speed } => {
+                Incoming::VehicleSpawn {
+                    id,
+                    kind,
+                    owner,
+                    pos,
+                    yaw,
+                } => {
                     self.base_mut().emit_signal(
-                        "player_mount",
+                        "vehicle_spawn",
                         &[
                             id.to_variant(),
                             GString::from(kind.as_str()).to_variant(),
-                            (speed as f64).to_variant(),
+                            owner.to_variant(),
+                            Vector3::new(pos.x, pos.y, pos.z).to_variant(),
+                            yaw.to_variant(),
+                        ],
+                    );
+                }
+                Incoming::VehiclePosition {
+                    id,
+                    pos,
+                    yaw,
+                    sequence,
+                    driver_ack,
+                } => {
+                    self.base_mut().emit_signal(
+                        "vehicle_position",
+                        &[
+                            id.to_variant(),
+                            Vector3::new(pos.x, pos.y, pos.z).to_variant(),
+                            yaw.to_variant(),
+                            (sequence as i64).to_variant(),
+                            (driver_ack as i64).to_variant(),
+                        ],
+                    );
+                }
+                Incoming::PlayerAboard { id, vehicle, seat } => {
+                    self.base_mut().emit_signal(
+                        "player_aboard",
+                        &[
+                            id.to_variant(),
+                            vehicle.to_variant(),
+                            (seat as i64).to_variant(),
                         ],
                     );
                 }
@@ -3501,10 +3584,37 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
             id: id as i64,
             pose: pose.as_str(),
         },
-        ServerWorldMsg::PlayerMount { id, kind, speed } => Incoming::PlayerMount {
+        ServerWorldMsg::VehicleSpawn {
+            id,
+            kind,
+            owner,
+            pos,
+            yaw,
+        } => Incoming::VehicleSpawn {
             id: id as i64,
             kind,
-            speed,
+            owner: owner as i64,
+            pos,
+            yaw,
+        },
+        ServerWorldMsg::VehiclePosition {
+            id,
+            pos,
+            yaw,
+            sequence,
+            driver_ack,
+        } => Incoming::VehiclePosition {
+            id: id as i64,
+            pos,
+            yaw,
+            sequence,
+            driver_ack,
+        },
+        // On foot again is vehicle 0: no vehicle has that id.
+        ServerWorldMsg::PlayerAboard { id, vehicle, seat } => Incoming::PlayerAboard {
+            id: id as i64,
+            vehicle: vehicle.map_or(0, |v| v as i64),
+            seat,
         },
         ServerWorldMsg::ChatMessage {
             speaker,

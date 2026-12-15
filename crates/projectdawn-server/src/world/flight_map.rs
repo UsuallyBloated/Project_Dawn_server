@@ -1,12 +1,13 @@
-//! The flight map: where a rider on a flying mount may fly and where they may
-//! land (player flight, the client repo's docs/design/player_flight.md).
+//! The flight map: where an air vehicle may fly and where anyone aboard one
+//! may be set down (the client repo's docs/design/vehicles.md and
+//! player_flight.md).
 //!
-//! Built once from the server's own ground, lazily, the first time a rider
+//! Built once from the server's own ground, lazily, the first time a vehicle
 //! asks (`Terrain::flight_map`). Two answers, one per question:
 //!
 //! - **Landable** is the ground a body could walk or swim to from the town
-//!   (`RoamMap::build_floors` with water as a road): a rider is let down only
-//!   there, so a mount never puts anyone on a perch no foot reaches (the
+//!   (`RoamMap::build_floors` with water as a road): a body is set down only
+//!   there, so a vehicle never puts anyone on a perch no foot reaches (the
 //!   ridge's crest, a cliff's face, the mountains outside the zone).
 //! - **Flyable** is a grid of 10 m cells: every cell within
 //!   [`FLY_MARGIN_CELLS`] of a landable one, and every cell the zone's walls

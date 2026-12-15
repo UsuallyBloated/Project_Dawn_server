@@ -423,8 +423,16 @@ pub enum Outcome {
         requester: ClientId,
         height: f32,
     },
-    /// Player flight: get off the mount ridden (`tick/mounts.rs` decides).
-    DismountIntent {
+    /// Vehicles: take a seat on `vehicle` (`seat` may be `ANY_SEAT`), or
+    /// move to another seat of the one already boarded. `tick/vehicles.rs`
+    /// decides, where the vehicles and the enemies are.
+    BoardIntent {
+        requester: ClientId,
+        vehicle: protocol::world::EntityId,
+        seat: u8,
+    },
+    /// Vehicles: leave the vehicle the requester is aboard.
+    DisembarkIntent {
         requester: ClientId,
     },
     /// GM flight (`GmCommand` `fly <m/s>` / `fly off`), dev-gated and audited
@@ -530,6 +538,13 @@ pub const MAX_FLING_HEIGHT: f32 = 100.0;
 /// fight (docs/design/handoff_gm_flight.md, the user's call 5). The client
 /// refuses first with the same words, so only a modified client meets this.
 pub const FLYING_REFUSAL: &str = "You cannot do that while flying.";
+
+/// The refusal anyone aboard a vehicle gets for a swing, a cast, a skill, a
+/// `/pet attack`, a drop, a loot, a bind or a seat on the floor: nobody
+/// fights from a vehicle or leaves anything from one (the client repo's
+/// docs/design/vehicles.md, sections 3.7 and 3.8). The client refuses first
+/// with the same words.
+pub const ABOARD_REFUSAL: &str = "You cannot do that while aboard.";
 
 /// The speed a `GmCommand` `fly` argument asks for: `Some(None)` to land,
 /// `Some(Some(speed))` to fly, `None` for anything else (a speed that is not
@@ -691,37 +706,63 @@ pub fn handle_message(
             return Outcome::Continue;
         }
     }
-    // ── The flying gate (GM flight, docs/design/handoff_gm_flight.md) ─────
-    // A flier does not fight: no mob can reach one, so nothing a flier deals
-    // could be answered, and kill credit, loot and XP from the air would land
-    // in the GM's ledger and stats. A cast or a skill is told privately (the
-    // client drops what it began); a swing is dropped silently, as under a
-    // mez or a stun, since it arrives at the swing rate. The honest client
-    // refuses all three first.
-    if conn.is_flying() {
+    // ── The untouchable gate (GM flight, docs/design/handoff_gm_flight.md;
+    // vehicles, the client repo's docs/design/vehicles.md section 3.8) ─────
+    // A GM in flight and anyone aboard a vehicle do not fight: no mob can
+    // reach them, so nothing they deal could be answered, and kill credit,
+    // loot and XP would be had from where nothing can answer. A cast or a
+    // skill is told privately (the client drops what it began); a swing is
+    // dropped silently, as under a mez or a stun, since it arrives at the
+    // swing rate. The honest client refuses all three first.
+    if conn.untouchable() {
         let caster = conn.char_id as u64;
+        let refusal = if conn.aboard.is_some() {
+            ABOARD_REFUSAL
+        } else {
+            FLYING_REFUSAL
+        };
         match &msg {
             ClientWorldMsg::Attack { .. } => return Outcome::Continue,
             ClientWorldMsg::CastStartBroadcast { .. } | ClientWorldMsg::CastSpell { .. } => {
-                fan_out_cast_fail(server, &[client_id], caster, FLYING_REFUSAL.to_string());
+                fan_out_cast_fail(server, &[client_id], caster, refusal.to_string());
                 fan_out_mana_update(server, &[client_id], caster, conn.mp, conn.max_mp);
                 return Outcome::Continue;
             }
             ClientWorldMsg::UseSkill { skill_name, .. } => {
-                send_skill_fail(server, client_id, skill_name, FLYING_REFUSAL);
+                send_skill_fail(server, client_id, skill_name, refusal);
                 return Outcome::Continue;
             }
-            // Nor through a pet: a `/pet attack` from the air is refused (the
-            // other pet commands stand; the takeoff already stood the pet
-            // down). Review finding, 2026-11-15.
+            // Nor through a pet: a `/pet attack` from the air or a seat is
+            // refused (the other pet commands stand; the takeoff already
+            // stood the pet down). Review finding, 2026-11-15.
             ClientWorldMsg::PetCommand { command, .. }
                 if *command == protocol::world::pet_command::ATTACK =>
             {
-                send_refusal(server, client_id, FLYING_REFUSAL);
+                send_refusal(server, client_id, refusal);
                 return Outcome::Continue;
             }
             _ => {}
         }
+    }
+    // ── The aboard gate (vehicles, the design's section 3.7) ─────────────
+    // What would leave something behind from a seat, or take something from
+    // one: a dropped bag lands under the dropper (from an airship, on a
+    // perch or the mountains), a bind would be a position in a seat, loot
+    // would be had from where nothing can answer, and a seat is a seat
+    // already. The GM's fling and `fly` are refused in their own arms.
+    if conn.aboard.is_some()
+        && matches!(
+            msg,
+            ClientWorldMsg::DropItem { .. }
+                | ClientWorldMsg::LootItem { .. }
+                | ClientWorldMsg::LootAll { .. }
+                | ClientWorldMsg::LootToCursor { .. }
+                | ClientWorldMsg::BindAtCurrentLocation
+                | ClientWorldMsg::Sit
+        )
+    {
+        send_refusal(server, client_id, ABOARD_REFUSAL);
+        return Outcome::Continue;
     }
     match msg {
         ClientWorldMsg::Connect {
@@ -838,22 +879,32 @@ pub fn handle_message(
                 || super::buffs::is_stunned(&conn.active_buffs)
             {
                 Vec3f::ZERO
+            } else if conn.aboard.is_some() {
+                // Aboard a vehicle only the helm's Move means anything: it
+                // steers (the vertical too, for an air vehicle), a direction
+                // at most one long, since a vehicle flies at its kind's speed
+                // with no boost. A passenger's direction is nothing. The
+                // vehicle step decides where the vehicle goes.
+                if conn.at_helm() {
+                    Vec3f {
+                        x: direction.x,
+                        y: direction.y,
+                        z: direction.z,
+                    }
+                    .clamp_length(1.0)
+                } else {
+                    Vec3f::ZERO
+                }
             } else if conn.is_flying() {
                 // GM flight: the vertical is the flier's too (climb and
                 // descend), and the boost is a direction up to FLY_BOOST long.
                 // The movement step clamps where it goes.
-                // A rider has no boost: a mount flies at its own speed.
-                let longest = if conn.mount().is_some() {
-                    1.0
-                } else {
-                    super::FLY_BOOST
-                };
                 Vec3f {
                     x: direction.x,
                     y: direction.y,
                     z: direction.z,
                 }
-                .clamp_length(longest)
+                .clamp_length(super::FLY_BOOST)
             } else if conn.swimming {
                 // A swimmer dives and rises (world/water.rs): the vertical is
                 // its own while the movement step has it in swimming-depth
@@ -1501,9 +1552,12 @@ pub fn handle_message(
             if !conn.in_world || !conn.can_use_dev_cmds() {
                 return Outcome::Continue;
             }
+            // Nor is anyone flung out of a seat (a fall begun from a vehicle
+            // could be steered onto a perch): get off first.
             if !(height.is_finite() && height > 0.0 && height <= MAX_FLING_HEIGHT)
                 || conn.hp <= 0.0
                 || conn.death_processed
+                || conn.aboard.is_some()
             {
                 return Outcome::Continue;
             }
@@ -1862,11 +1916,8 @@ pub fn handle_message(
                 return Outcome::Continue;
             }
             // Nobody sits in swimming-depth water (so nobody meditates or
-            // camps there either): swim to a bank first.
-            if conn.mount().is_some() {
-                send_refusal(server, client_id, "You cannot sit while flying.");
-                return Outcome::Continue;
-            }
+            // camps there either): swim to a bank first. (A seat aboard a
+            // vehicle is refused by the aboard gate above.)
             if conn.swimming {
                 send_refusal(server, client_id, "You cannot sit while swimming.");
                 return Outcome::Continue;
@@ -1894,7 +1945,10 @@ pub fn handle_message(
             // already camping. On accept, start the countdown and confirm to the
             // client so its display matches our clock; the per-tick camp sweep
             // (tick/camp.rs) drives cancel-on-stand/move/damage + completion.
-            if !conn.ready || !conn.is_sitting || conn.camp_since.is_some() {
+            // A seat aboard a vehicle is a seat: a passenger may camp out of
+            // a vehicle someone else flies (they come back on the ground, at
+            // its set-down spot).
+            if !conn.ready || !conn.seated_for_camp() || conn.camp_since.is_some() {
                 return Outcome::Continue;
             }
             conn.camp_since = Some(now);
@@ -2570,6 +2624,12 @@ pub fn handle_message(
                 if conn.hp <= 0.0 || conn.death_processed {
                     return Outcome::Continue;
                 }
+                // Nobody takes to the air out of a seat: a GM aboard a
+                // vehicle gets off first (dropped before the audit row, like
+                // the dead: a row means the command ran).
+                if conn.aboard.is_some() {
+                    return Outcome::Continue;
+                }
                 if speed.is_none() && !conn.is_flying() {
                     return Outcome::Continue;
                 }
@@ -2590,13 +2650,24 @@ pub fn handle_message(
             Outcome::Continue
         }
 
-        // Player flight (docs/design/player_flight.md in the client repo):
-        // getting off. The mount step checks the height and the ground.
-        ClientWorldMsg::Dismount => {
+        // Vehicles (docs/design/vehicles.md in the client repo): taking a
+        // seat and leaving one. The vehicle step decides both, where the
+        // vehicles are; only an id in the vehicle range is passed on.
+        ClientWorldMsg::Board { vehicle, seat } => {
+            if !conn.in_world || IdKind::of(vehicle) != IdKind::Vehicle {
+                return Outcome::Continue;
+            }
+            Outcome::BoardIntent {
+                requester: client_id,
+                vehicle,
+                seat,
+            }
+        }
+        ClientWorldMsg::Disembark => {
             if !conn.in_world {
                 return Outcome::Continue;
             }
-            Outcome::DismountIntent {
+            Outcome::DisembarkIntent {
                 requester: client_id,
             }
         }
@@ -2695,32 +2766,93 @@ pub fn send_entity_spawn(server: &mut RenetServer, recipient_id: ClientId, conn:
     if conn.pose_told != protocol::world::Pose::Standing {
         send_player_pose(server, &[recipient_id], conn.char_id as u64, conn.pose_told);
     }
-    // And a rider is shown on their mount (player flight).
-    if let Some((kind, speed)) = conn.mount_told {
-        send_player_mount(server, &[recipient_id], conn.char_id as u64, kind, speed);
+    // And someone aboard a vehicle is shown in their seat (vehicles): the
+    // seat every other viewer holds, after the spawn. The vehicle's own
+    // spawn went first (the caller's order; both are on the ordered channel).
+    if let Some((vehicle, seat)) = conn.aboard_told {
+        send_player_aboard(
+            server,
+            &[recipient_id],
+            conn.char_id as u64,
+            Some(vehicle),
+            seat,
+        );
     }
 }
 
-/// The mount a player rides (`kind` empty: none) to `recipients`: the rider
-/// and the players who can see them (player flight).
-pub fn send_player_mount(
+/// Which vehicle and seat a player is in (`vehicle` `None`: on foot again)
+/// to `recipients`: the player and the players who can see them.
+pub fn send_player_aboard(
     server: &mut RenetServer,
     recipients: &[ClientId],
     id: u64,
-    kind: &str,
-    speed: f32,
+    vehicle: Option<protocol::world::EntityId>,
+    seat: u8,
 ) {
     if recipients.is_empty() {
         return;
     }
-    let msg = ServerWorldMsg::PlayerMount {
-        id,
-        kind: kind.to_string(),
-        speed,
+    let msg = ServerWorldMsg::PlayerAboard { id, vehicle, seat };
+    let Some(bytes) = encode(&msg) else { return };
+    for recipient in recipients {
+        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
+    }
+}
+
+/// A vehicle shown to `recipients`: when it is summoned in their view, when
+/// it flies into it, when they walk into view of it, and when they enter the
+/// world beside it. On the ordered channel, before the spawn of anyone
+/// aboard.
+pub fn send_vehicle_spawn(
+    server: &mut RenetServer,
+    recipients: &[ClientId],
+    vehicle: &super::vehicles::Vehicle,
+) {
+    if recipients.is_empty() {
+        return;
+    }
+    let msg = ServerWorldMsg::VehicleSpawn {
+        id: vehicle.id,
+        kind: vehicle.kind.id.clone(),
+        owner: vehicle.owner,
+        pos: Vec3 {
+            x: vehicle.pose.pos.x,
+            y: vehicle.pose.pos.y,
+            z: vehicle.pose.pos.z,
+        },
+        yaw: vehicle.pose.yaw,
     };
     let Some(bytes) = encode(&msg) else { return };
     for recipient in recipients {
         server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
+    }
+}
+
+/// Where a vehicle is, to the players who can see it. On the position
+/// channel, like every other position: it may be lost, and the next one
+/// replaces it.
+pub fn send_vehicle_position(
+    server: &mut RenetServer,
+    recipients: &[ClientId],
+    vehicle: &super::vehicles::Vehicle,
+) {
+    if recipients.is_empty() {
+        return;
+    }
+    let msg = ServerWorldMsg::VehiclePosition {
+        id: vehicle.id,
+        pos: Vec3 {
+            x: vehicle.pose.pos.x,
+            y: vehicle.pose.pos.y,
+            z: vehicle.pose.pos.z,
+        },
+        yaw: vehicle.pose.yaw,
+        sequence: vehicle.sequence,
+        driver_ack: vehicle.driver_ack,
+    };
+    let Some(bytes) = encode(&msg) else { return };
+    for recipient in recipients {
+        server.send_message(*recipient, CHANNEL_POSITION, bytes.clone());
     }
 }
 

@@ -360,8 +360,8 @@ pub(super) fn run_spawning(
     }
 }
 
-/// What a takeoff does to the world round the flier (a GM's `fly`, a rider
-/// getting on a mount): every mob forgets the flier, as for a port, and what
+/// What a takeoff does to the world round the flier (a GM's `fly`, a seat
+/// taken on a vehicle): every mob forgets the flier, as for a port, and what
 /// they left ticking ends with their hate. Mobs never see a flier again until
 /// it lands (`enemy_ai`), and a flier cannot fight, so nothing is paid from
 /// where no mob can answer.

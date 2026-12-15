@@ -454,7 +454,11 @@ pub(super) async fn apply_loot_intents(
                     bag.assigned_looter = group_manager.next_loot_turn(owner_cid, |cand| {
                         connections
                             .get(&cand)
-                            .map(|c| c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE)
+                            // Never someone who cannot loot (in flight, or
+                            // aboard a vehicle): the turn would be wasted.
+                            .map(|c| {
+                                !c.untouchable() && c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE
+                            })
                             .unwrap_or(false)
                     });
                 }
@@ -524,7 +528,12 @@ pub(super) async fn apply_loot_intents(
                     if let Some(g) = group {
                         for &m in &g.members {
                             if let Some(c) = connections.get(&m) {
-                                if c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE {
+                                // No share for someone nothing can touch
+                                // (in flight, or aboard a vehicle): coin is
+                                // earned where a mob could answer.
+                                if !c.untouchable()
+                                    && c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE
+                                {
                                     recipients.push(m);
                                 }
                             }
@@ -749,7 +758,10 @@ pub(super) async fn apply_loot_intents(
                         bag.assigned_looter = group_manager.next_loot_turn(owner_cid, |cand| {
                             connections
                                 .get(&cand)
-                                .map(|c| c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE)
+                                .map(|c| {
+                                    !c.untouchable()
+                                        && c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE
+                                })
                                 .unwrap_or(false)
                         });
                     }

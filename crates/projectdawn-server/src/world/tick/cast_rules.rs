@@ -322,7 +322,7 @@ fn resolve_cast_target(
                 return Ok(ResolvedTarget::Pet(raw));
             }
             match IdKind::of(raw) {
-                IdKind::Bag => return Err("Cannot heal that target.".to_string()),
+                IdKind::Bag | IdKind::Vehicle => return Err("Cannot heal that target.".to_string()),
                 IdKind::Enemy => return Err("Cannot heal enemies.".to_string()),
                 IdKind::Player | IdKind::Pet => {}
             }
@@ -405,6 +405,13 @@ fn resolve_cast_target(
             };
             if t.hp <= 0.0 || t.death_processed {
                 return Err("That target is no longer here.".to_string());
+            }
+            // Nobody is bound in a seat or in the air: the bind written is
+            // the target's own position, and a seat aboard a vehicle (or a
+            // GM's flight) can be over anything (the vehicle design's
+            // section 3.7).
+            if t.untouchable() {
+                return Err("They must be on the ground to be bound.".to_string());
             }
             if crate::world::safe_areas::containing(t.pos).is_none() {
                 return Err(

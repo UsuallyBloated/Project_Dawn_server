@@ -213,11 +213,14 @@ use serde::{Deserialize, Serialize};
 /// trailing `crouching` flag, the one stance only the client knows.
 /// Both sides move together.
 ///
-/// PD_W0034: player flight (the client repo's docs/design/player_flight.md,
-/// user 2026-12-12). `Dismount` is appended at the end of `ClientWorldMsg`
-/// (getting off a flying mount; getting on is a `UseConsumable` of the mount
-/// item), and `PlayerMount` at the end of `ServerWorldMsg`: which mount a
-/// player rides, told to the rider and to the players who can see them.
+/// PD_W0034: vehicles (the client repo's docs/design/vehicles.md, slice 1a,
+/// user 2026-12-12 to 12-14; player flight's `Dismount` and `PlayerMount`
+/// never shipped and are replaced here, one bump). A vehicle is a server
+/// entity with seats, in an id range of its own (`VEHICLE_ID_BASE`; the pet
+/// range now ends below it). `Board` and `Disembark` are appended at the end
+/// of `ClientWorldMsg` (a deed item's `UseConsumable` summons or puts away
+/// the vehicle), and `VehicleSpawn`, `VehiclePosition` and `PlayerAboard` at
+/// the end of `ServerWorldMsg`. Both sides move together.
 pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3334; // "PD_W0034"
 
 pub type EntityId = u64;
@@ -1228,13 +1231,25 @@ pub enum ClientWorldMsg {
         inner_slot: Option<u32>,
         to_cursor: bool,
     },
-    /// PD_W0034 — get off the flying mount this player rides. The server
-    /// lands them only near the ground over ground they could walk to from
-    /// the town, and answers with `PlayerMount` (an empty `kind`) or a
-    /// refusal line. Getting on is a `UseConsumable` of the mount item, which
-    /// also gets off when used in the air. Appended last.
-    Dismount,
+    /// PD_W0034 — take a seat on a vehicle: `vehicle` is its entity id and
+    /// `seat` the seat wanted (0 is the helm, whose occupant drives), or
+    /// `ANY_SEAT` for the server's choice. Sent while aboard that vehicle it
+    /// moves to another free seat. The server refuses out of reach or through
+    /// a wall, in a fight, onto a full or fast-moving vehicle, and answers
+    /// with `PlayerAboard` or a refusal line. Appended last.
+    Board {
+        vehicle: EntityId,
+        seat: u8,
+    },
+    /// PD_W0034 — leave the vehicle this player is aboard. The server lets
+    /// it only where the vehicle is low over a spot a body may be set down
+    /// on, puts the body there (a `Teleport`), and answers with `PlayerAboard`
+    /// (no vehicle) or a refusal line. Appended last.
+    Disembark,
 }
+
+/// `Board::seat` for "whichever seat the server picks".
+pub const ANY_SEAT: u8 = 255;
 
 // ─── Server → Client ─────────────────────────────────────────────────────
 
@@ -1891,15 +1906,41 @@ pub enum ServerWorldMsg {
         id: EntityId,
         pose: Pose,
     },
-    /// PD_W0034 — the flying mount a player rides (player flight): `kind` is
-    /// the mount's model ("ornithopter", "griffon"), empty when they are on
-    /// foot, and `speed` the m/s it flies at. To the rider (whose client flies
-    /// itself by it) and to the players who can see them, when it changes,
-    /// and after the `EntitySpawn` that shows a rider to a newcomer.
-    PlayerMount {
+    /// PD_W0034 — a vehicle comes into view (or is summoned in view): its id
+    /// (at or above `VEHICLE_ID_BASE`), its kind (a row of the vehicle table
+    /// both sides hold: "griffon", "ornithopter", "gyrocopter"), its owner's
+    /// character id, and where it is: `pos` is the centre of its hull's base
+    /// and `yaw` its heading. It leaves view, or ends, with the ordinary
+    /// `EntityDespawn`. Sent before the spawn of anyone aboard it.
+    VehicleSpawn {
         id: EntityId,
         kind: String,
-        speed: f32,
+        owner: EntityId,
+        pos: Vec3,
+        yaw: f32,
+    },
+    /// PD_W0034 — where a vehicle is, to the players who can see it: every
+    /// tick while it is driven, a keepalive while it is parked. `sequence`
+    /// only rises (a watcher's interpolation); `driver_ack` is the sequence
+    /// of the driver's last Move the server took into this position (the
+    /// driver's own prediction), 0 with nobody at the helm. On the position
+    /// channel: it may arrive before the `VehicleSpawn` it belongs to.
+    VehiclePosition {
+        id: EntityId,
+        pos: Vec3,
+        yaw: f32,
+        sequence: u32,
+        driver_ack: u32,
+    },
+    /// PD_W0034 — which vehicle a player is aboard and in which seat (0 the
+    /// helm), or `vehicle: None` when they are on foot again. To the player
+    /// and to the players who can see them, when it changes, and after the
+    /// `EntitySpawn` that shows someone aboard to a newcomer. While aboard, a
+    /// player has no `Position` of their own: they are where their seat is.
+    PlayerAboard {
+        id: EntityId,
+        vehicle: Option<EntityId>,
+        seat: u8,
     },
 }
 
@@ -1952,10 +1993,14 @@ pub const ENEMY_ID_BASE: EntityId = 1_000_000_000;
 /// < PET_ID_BASE → bag, else pet.
 pub const LOOT_BAG_ID_BASE: EntityId = 2_000_000_000;
 /// First entity id reserved for server-spawned player-owned pets
-/// (Track 11). Sits above the bag partition; the four ranges
-/// (player < 1B, enemy < 2B, bag < 3B, pet ≥ 3B) cover the id
-/// space the client routes on.
+/// (Track 11). Sits above the bag partition; the five ranges
+/// (player < 1B, enemy < 2B, bag < 3B, pet < 4B, vehicle ≥ 4B) cover the
+/// id space the client routes on.
 pub const PET_ID_BASE: EntityId = 3_000_000_000;
+/// First entity id reserved for vehicles (PD_W0034). The pet range ends
+/// here: a pet id is never minted at or above it, on either side, or a
+/// client would make a pet of every vehicle.
+pub const VEHICLE_ID_BASE: EntityId = 4_000_000_000;
 
 /// What an entity id names. The id space is partitioned (the `*_ID_BASE`
 /// constants above), so an id's kind is its range and nothing else; ask this
@@ -1971,6 +2016,8 @@ pub enum IdKind {
     Bag,
     /// A player-owned pet, summoned or charmed.
     Pet,
+    /// A vehicle: something with seats that carries players.
+    Vehicle,
 }
 
 impl IdKind {
@@ -1981,8 +2028,10 @@ impl IdKind {
             Self::Enemy
         } else if id < PET_ID_BASE {
             Self::Bag
-        } else {
+        } else if id < VEHICLE_ID_BASE {
             Self::Pet
+        } else {
+            Self::Vehicle
         }
     }
 }
@@ -2001,7 +2050,7 @@ pub mod pet_command {
 
 #[cfg(test)]
 mod id_kind_tests {
-    use super::{IdKind, ENEMY_ID_BASE, LOOT_BAG_ID_BASE, PET_ID_BASE};
+    use super::{IdKind, ENEMY_ID_BASE, LOOT_BAG_ID_BASE, PET_ID_BASE, VEHICLE_ID_BASE};
 
     #[test]
     fn each_partition_starts_at_its_base() {
@@ -2012,7 +2061,10 @@ mod id_kind_tests {
         assert_eq!(IdKind::of(LOOT_BAG_ID_BASE), IdKind::Bag);
         assert_eq!(IdKind::of(PET_ID_BASE - 1), IdKind::Bag);
         assert_eq!(IdKind::of(PET_ID_BASE), IdKind::Pet);
-        assert_eq!(IdKind::of(u64::MAX), IdKind::Pet);
+        // The pet range is closed: a vehicle is never read as a pet.
+        assert_eq!(IdKind::of(VEHICLE_ID_BASE - 1), IdKind::Pet);
+        assert_eq!(IdKind::of(VEHICLE_ID_BASE), IdKind::Vehicle);
+        assert_eq!(IdKind::of(u64::MAX), IdKind::Vehicle);
     }
 }
 

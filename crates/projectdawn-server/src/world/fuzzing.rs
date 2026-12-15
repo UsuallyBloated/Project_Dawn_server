@@ -30,6 +30,8 @@ use std::time::Instant;
 
 mod mobs;
 pub use mobs::{mob_chase, ChaseReport};
+mod vehicles;
+pub use vehicles::{vehicle_voyage, VoyageReport};
 
 const CLIENT: renet::ClientId = 1;
 

@@ -13,6 +13,8 @@ went down for everyone).
 | `decode_and_handle` | Raw bytes as they arrive on the wire, decoded first. Mostly exercises the decoder. |
 | `bank_sitting` | A character at the banker (bags, hand, both vaults) and a run of moves, destroys and bank intents, through the real item-vault step. |
 | `walk` | A small ground with solids on it, half the time partly under water, and a GM stood there, then ticks of the real movement step and the breath step under Moves, silences, flight, flings, deaths and dropped links. |
+| `mob_chase` | A small ground with solids, water and a tall perch or two, a wounded mob set on a player who stands on the ground or on a top, then ticks of the mob's real AI step. |
+| `vehicle_voyage` | A basin round a town with solids and sometimes a lake, four players with a vehicle's deed each, then ticks of the real vehicle steps while they summon, board, steer into and over things, change seats, get off, are hurt, die, quit, lose their deeds and are ported. |
 
 The first two look for panics in the message handler, which only queues most
 intents. `bank_sitting` goes where a bank intent is applied
@@ -33,13 +35,36 @@ never otherwise, and the drowning 10 and doubling every two seconds. A failure
 there is a way off the map, through a wall, up a cliff, out of a fall, across
 the top of a lake or through a dive on one breath.
 
-The entry points are `crates/projectdawn-server/src/world/fuzzing.rs`, built
-only with the server's `fuzzing` feature, so none of it reaches the deployed
-server. The same code runs as short seeded soaks in every `cargo test`
+`mob_chase` goes where a mob takes its step (`entity.rs`, the chase and the
+walk home) and holds every tick to the rules of where a mob may be: out of
+every solid and every water it cannot wade, on a floor it stepped onto,
+swinging only within reach; a chase it cannot finish ends within the stuck
+clock's bound, and a walk home ends at home, healed. A failure there is a
+perch to kill from: a mob that neither reaches its target nor gives up.
+
+`vehicle_voyage` goes where a vehicle is summoned, boarded, flown and ended
+(`tick/vehicles.rs`, `vehicles.rs`) and holds every tick to the rules of a
+vehicle: its hull inside the zone, out of every solid and between its floor
+and its ceiling, moved no further than its kind's speed through nothing
+solid; seats and bodies agreeing; a seat taken only by the living, on the
+ground, out of a fight, within reach along a clear run; whoever leaves one
+set down on bare ground a foot reaches, unhurt unless they let their own deed
+go in the air; and nothing done from a seat that a seat refuses. A failure
+there is a way through a wall or out of the zone, a seat taken to leave a
+fight, or a body left where no foot reaches. `PD_SOAK_TRACE=1` with
+`PD_SOAK_VOYAGE_HEX=<bytes>` on the seeded test prints one voyage tick by
+tick.
+
+The entry points are `crates/projectdawn-server/src/world/fuzzing.rs` and the
+files under `world/fuzzing/`, built only with the server's `fuzzing` feature,
+so none of it reaches the deployed server. The same code runs as short seeded
+soaks in every `cargo test`
 (`random_client_messages_never_panic_the_handler`,
 `random_bank_sittings_never_make_or_lose_an_item`,
-`random_walks_never_break_the_rules_of_where_a_body_may_be`); this folder is
-the long, coverage-guided version.
+`random_walks_never_break_the_rules_of_where_a_body_may_be`,
+`random_chases_never_break_the_rules_of_a_fight_with_a_mob`,
+`random_voyages_never_break_the_rules_of_a_vehicle`); this folder is the
+long, coverage-guided version.
 
 ## Running
 

@@ -47,130 +47,6 @@ pub(super) fn land(
     );
 }
 
-/// The floor under a rider on a flying mount at `(x, z)` whose feet are at
-/// `y`: the ground, the top of a standable solid under its feet, or the
-/// surface of the water there (a mount skims a lake; it does not dive).
-pub(crate) fn mount_floor(terrain: &crate::world::terrain::Terrain, x: f32, z: f32, y: f32) -> f32 {
-    let floor = terrain.support(x, z, y, 0.0);
-    terrain
-        .water_level(x, z)
-        .map_or(floor, |level| floor.max(level))
-}
-
-/// One tick of a rider on a flying mount (player flight, the client repo's
-/// docs/design/player_flight.md): from `from`, along `dir` (its length at most
-/// 1, the vertical the rider's own), `reach` metres at most. Returns where the
-/// rider ends, and the spot under them they could be let down on, when there
-/// is one (`Mount::landing`).
-///
-/// - Across the ground the rider is held to the flight map's flyable cells,
-///   an axis at a time, so it slides along the zone's edge rather than
-///   stopping dead; and ground that rises more than a tick's reach under the
-///   step is a wall (a cliff is climbed by climbing, not by flying into it).
-/// - What stands on the ground stops a rider as it stops a body in the air
-///   (`Span::in_air`): a trunk, a wall, a roof above its feet. A rider flies
-///   over a house, never through it.
-/// - Up and down it stays between its floor (`mount_floor`) and
-///   `MOUNT_MAX_HEIGHT` over that floor (`FLY_CEILING` at most), and under
-///   anything hanging over it.
-pub(crate) fn mount_step(
-    terrain: &crate::world::terrain::Terrain,
-    from: Vec3f,
-    dir: Vec3f,
-    reach: f32,
-) -> (Vec3f, Option<Vec3f>) {
-    let map = terrain.flight_map();
-    let obstacles = terrain.obstacles();
-    let dir = if dir.x.is_finite() && dir.y.is_finite() && dir.z.is_finite() {
-        dir.clamp_length(1.0)
-    } else {
-        Vec3f::ZERO
-    };
-    let reach = if reach.is_finite() {
-        reach.max(0.0)
-    } else {
-        0.0
-    };
-    let rise_ok = |x: f32, z: f32| terrain.ground(x, z) <= from.y + reach + MOUNT_RISE_SLACK;
-    let ok = |x: f32, z: f32| map.flyable(x, z) && rise_ok(x, z);
-    let (wx, wz) = (from.x + dir.x * reach, from.z + dir.z * reach);
-    let (mut x, mut z) = if ok(wx, wz) {
-        (wx, wz)
-    } else if ok(wx, from.z) {
-        (wx, from.z)
-    } else if ok(from.x, wz) {
-        (from.x, wz)
-    } else {
-        (from.x, from.z)
-    };
-    let walked = obstacles.resolve_at(
-        P2::of(from),
-        P2::new(x, z),
-        BODY_RADIUS,
-        Span::in_air(from.y),
-    );
-    if ok(walked.x, walked.z) {
-        (x, z) = (walked.x, walked.z);
-    } else {
-        (x, z) = (from.x, from.z);
-    }
-    // The room at (x, z): the floor, and the highest the feet may be, under
-    // the mount's ceiling over that floor (come down to at most a reach a
-    // tick when the ground falls away under a rider high over it, so leaving
-    // a plateau is a descent, not a drop of tens of metres in one tick), the
-    // zone's, and the underside of anything overhead.
-    let room = |x: f32, z: f32| {
-        let floor = mount_floor(terrain, x, z, from.y);
-        let over_floor = (floor + crate::world::MOUNT_MAX_HEIGHT).max(from.y - reach);
-        let mut top = over_floor.min(crate::world::FLY_CEILING);
-        if let Some(under) = obstacles.ceiling(P2::new(x, z), BODY_RADIUS, from.y + BODY_HEIGHT) {
-            top = top.min(under - BODY_HEIGHT);
-        }
-        (floor, top)
-    };
-    let (mut floor, mut top) = room(x, z);
-    // Ground or a top that would lift the head into an underside (a deck, a
-    // lintel, an arch) is no step: the rider holds its place, as a body on
-    // foot does (`head_meets_underside`). Let through, the head would be
-    // inside the solid, and from there nothing overhead would stop a climb
-    // through it (a review finding, 2026-12-12).
-    if floor > top {
-        (x, z) = (from.x, from.z);
-        (floor, top) = room(x, z);
-    }
-    let y = (from.y + dir.y * reach).min(top).max(floor);
-    (Vec3f { x, y, z }, landing_spot(terrain, x, z))
-}
-
-/// Where a rider over `(x, z)` may be let down, when it may: landable ground
-/// (`FlightMap::landable`, ground a foot reaches from the town), dry, bare (no
-/// top of a standable solid under the rider: a crag, a roof or a tor's tier
-/// may be one no foot reaches, and the proof that nobody climbs out of the
-/// zone covers only tops reached from the ground; a review finding,
-/// 2026-12-12), and room for a body there. The spot is on the ground.
-pub(crate) fn landing_spot(
-    terrain: &crate::world::terrain::Terrain,
-    x: f32,
-    z: f32,
-) -> Option<Vec3f> {
-    let ground = terrain.ground(x, z);
-    let bare = terrain
-        .obstacles()
-        .stand_top(P2::new(x, z), f32::MAX)
-        .is_none_or(|top| top <= ground);
-    (terrain.flight_map().landable(x, z)
-        && terrain.water_level(x, z).is_none()
-        && bare
-        && terrain
-            .obstacles()
-            .is_free_at(P2::new(x, z), BODY_RADIUS, Span::on_foot(ground)))
-    .then_some(Vec3f { x, y: ground, z })
-}
-
-/// A rider's step may rise onto ground this much higher than a tick's reach
-/// (rounding on a slope), metres.
-const MOUNT_RISE_SLACK: f32 = 0.05;
-
 /// How far over the floating height a body may stand and still be taken for
 /// one in the water (rounding, and the last step down a bank), metres.
 const SWIM_ENTER_SLACK: f32 = 0.05;
@@ -207,6 +83,16 @@ fn move_body(
     dt: f32,
     in_world_recipients_now: &[ClientId],
 ) {
+    // A body aboard a vehicle is where its seat is: the vehicle step
+    // (tick/vehicles.rs), which runs just before this one, put it there. It
+    // takes no step of its own, and a jump asked for in a seat is dropped,
+    // not kept for the ground.
+    if conn.aboard.is_some() {
+        conn.jump_wanted = false;
+        conn.swimming = false;
+        conn.vertical = fall::Vertical::default();
+        return;
+    }
     let obstacles = terrain.obstacles();
     // Linkdead bodies are frozen: they stay in `connections` (vulnerable)
     // but read no direction, or a body that dropped mid-run would keep
@@ -285,21 +171,6 @@ fn move_body(
         conn.vertical = fall::Vertical::default();
         conn.end_flight();
         conn.pos = terrain.support_vec(before, 0.0);
-    } else if let Some(crate::world::connection::Flight {
-        speed,
-        ground_y,
-        mount: Some(mount),
-    }) = conn.flight.as_mut()
-    {
-        // A rider on a flying mount (player flight, the client repo's
-        // docs/design/player_flight.md): `mount_step` decides where it goes.
-        let (to, landing) = mount_step(terrain, before, dir, *speed * dt);
-        *ground_y = terrain.ground(to.x, to.z);
-        if let Some(spot) = landing {
-            mount.landing = spot;
-        }
-        conn.vertical = fall::Vertical::default();
-        conn.pos = to;
     } else if let Some(flight) = conn.flight.as_mut() {
         // GM flight (docs/design/handoff_gm_flight.md): three dimensions
         // at the flier's own speed (the boost is the direction's length),
@@ -700,6 +571,7 @@ pub(super) fn run_movement(
         corpses,
         terrain,
         tick_health,
+        vehicles,
         ..
     } = world;
     // 5. Integrate movement intent exactly once per tick. The Move
@@ -729,8 +601,11 @@ pub(super) fn run_movement(
             in_world_recipients_now,
         );
 
-        // Track 7: detect cell boundary crossing.
-        let new_cell = aoi::cell_for(conn.pos.x, conn.pos.z);
+        // Track 7: detect cell boundary crossing. A body aboard a vehicle
+        // is filed under the vehicle's position, so the vehicle and everyone
+        // aboard it change cell in the same tick.
+        let filed_at = conn.aoi_pos();
+        let new_cell = aoi::cell_for(filed_at.x, filed_at.z);
         if new_cell != conn.aoi_cell {
             cell_changes.push((*client_id, conn.aoi_cell, new_cell));
             conn.aoi_cell = new_cell;
@@ -750,6 +625,17 @@ pub(super) fn run_movement(
             continue;
         }
         let (gained_cells, lost_cells) = aoi.update(mover_entity, *old_cell, *new_cell);
+
+        // Vehicles first (they are not in the grid: each carries its cell):
+        // one that came into view is spawned before anyone aboard it is, and
+        // one that left view is despawned.
+        for vehicle in vehicles.values() {
+            if gained_cells.contains(&vehicle.cell) {
+                handlers::send_vehicle_spawn(&mut *server, std::slice::from_ref(mover_id), vehicle);
+            } else if lost_cells.contains(&vehicle.cell) {
+                handlers::send_entity_despawn(&mut *server, *mover_id, vehicle.id);
+            }
+        }
 
         // Newly visible — entities in cells that entered our neighbourhood.
         let newly_visible = aoi.entities_in_cells(gained_cells.iter());

@@ -163,7 +163,7 @@ impl Terrain {
         self
     }
 
-    /// Where a rider on a flying mount may fly and land (`flight_map.rs`),
+    /// Where an air vehicle may fly and a body may be set down (`flight_map.rs`),
     /// read from the town (the world's origin, where the roam map is read
     /// from too) the first time it is asked for.
     pub fn flight_map(&self) -> &FlightMap {

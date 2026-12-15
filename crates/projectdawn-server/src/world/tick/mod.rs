@@ -55,7 +55,6 @@ mod intake;
 mod inventory_ops;
 mod looting;
 mod melee;
-mod mounts;
 mod movement;
 mod pet_commands;
 mod pose_relay;
@@ -66,6 +65,7 @@ mod session;
 mod spawning;
 mod trading;
 mod upkeep;
+mod vehicles;
 mod vendors;
 
 // The rules several steps share.
@@ -82,8 +82,8 @@ use cast_rules::{
 };
 use fanout::{despawn_recipients, fan_entity_cell_crossing, say_recipients};
 use kills::{
-    apply_spell_damage_to_enemy, award_kill, clear_player_dots_from, kill_enemy, wipe_hate,
-    FactionKill,
+    apply_spell_damage_to_enemy, award_kill, clear_player_dots_from, kill_enemy, kill_pays,
+    wipe_hate, FactionKill,
 };
 use pet_life::{
     charm_mob, despawn_owned_pets, pet_owner_cid, return_charmed_mob, summon_scaled_pet,
@@ -108,6 +108,14 @@ pub(in crate::world) use banking::{run_item_bank_ops, BankOp};
 pub(in crate::world) use intake::{apply_fling, apply_fly};
 #[cfg(any(test, feature = "fuzzing"))]
 pub(in crate::world) use movement::run_body_step;
+// The vehicle steps, for the vehicle soak (world/fuzzing/vehicles.rs).
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) use state::VehicleRequest;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) use vehicles::{
+    apply_vehicle_requests, relay_vehicles, set_down_the_dying, step_vehicles, summon_kind,
+    VehicleParts,
+};
 // One body's breath for one tick, for the same soak.
 #[cfg(any(test, feature = "fuzzing"))]
 pub(in crate::world) use breath::breathe;
@@ -320,6 +328,7 @@ pub async fn run(
         terrain,
         roam_map,
         air_ledger: breath::AirLedger::new(),
+        vehicles: HashMap::new(),
     };
 
     loop {
@@ -424,7 +433,7 @@ pub async fn run(
 
         inventory_ops::apply_consumables(&mut world, &mut q, now, &in_world_recipients_now);
 
-        mounts::apply_mounts(&mut world, &mut q, now, &in_world_recipients_now);
+        vehicles::apply_requests(&mut world, &mut q, now, &in_world_recipients_now);
 
         inventory_ops::apply_gm_gives(&mut world, &mut q, now);
 
@@ -452,6 +461,8 @@ pub async fn run(
 
         looting::expire_bags_and_corpses(&mut world, &mut q, now, &in_world_recipients_now).await;
 
+        vehicles::run_vehicles(&mut world, now, dt, &in_world_recipients_now);
+
         movement::run_movement(&mut world, &mut q, now, dt, &in_world_recipients_now);
 
         breath::run_breath(&mut world, now, dt);
@@ -468,7 +479,7 @@ pub async fn run(
 
         pose_relay::fan_out_poses(&mut world, now, &in_world_recipients_now);
 
-        mounts::fan_out_mounts(&mut world, now, &in_world_recipients_now);
+        vehicles::fan_out_vehicles(&mut world, now, &in_world_recipients_now);
 
         position_fan::fan_out_positions(&mut world, &mut q, now, &in_world_recipients_now);
 

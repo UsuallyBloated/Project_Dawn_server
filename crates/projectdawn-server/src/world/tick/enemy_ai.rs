@@ -42,12 +42,13 @@ pub(super) fn run_enemy_ai(
         // Dropping the dead from the list makes an enemy lose its target the
         // moment you die, so it leashes home instead of beating your body
         // (playtest 2026-08-12).
-        // A GM in flight is left out as well: no mob notices, chases or
-        // swings at one (docs/design/handoff_gm_flight.md), as no mob could
-        // reach one.
+        // A GM in flight and anyone aboard a vehicle are left out as well
+        // (`PerConnection::untouchable`): no mob notices, chases or swings
+        // at one (docs/design/handoff_gm_flight.md; the vehicle design's
+        // section 3.8), as no mob could reach one.
         let player_snapshots: Vec<(EntityId, Vec3f)> = connections
             .values()
-            .filter(|c| c.in_world && c.hp > 0.0 && !c.is_flying())
+            .filter(|c| c.in_world && c.hp > 0.0 && !c.untouchable())
             .map(|c| (c.char_id as u64, c.pos))
             .collect();
         // Track 11.4 — enemies aggro on pets too. Build a combined
@@ -57,12 +58,13 @@ pub(super) fn run_enemy_ai(
         // enemy's POV; the new enemy→pet hit dispatch below
         // applies damage to pets.
         // Players a Hide holds (active skills): an idle mob's proximity
-        // scan passes over them; a provoked mob still finds them. A GM in
-        // flight counts as hidden here too, so their pet's hits put no owner
-        // token on a mob's hate list for a body it could never reach.
+        // scan passes over them; a provoked mob still finds them. Someone
+        // nothing can touch (a GM in flight, anyone aboard a vehicle) counts
+        // as hidden here too, so their pet's hits put no owner token on a
+        // mob's hate list for a body it could never reach.
         let hidden_players: Vec<EntityId> = connections
             .values()
-            .filter(|c| c.in_world && (buffs::is_hidden(&c.active_buffs) || c.is_flying()))
+            .filter(|c| c.in_world && (buffs::is_hidden(&c.active_buffs) || c.untouchable()))
             .map(|c| c.char_id as u64)
             .collect();
         let mut targets_for_enemy_ai: Vec<(EntityId, Vec3f)> = player_snapshots.clone();
@@ -791,8 +793,13 @@ pub(super) fn run_enemy_ai(
                                 );
                             }
                         }
-                        // An owned victim drops nothing (see kill_enemy).
-                        if let Some(mob_name) = mob_name_dead.as_ref().filter(|_| !victim_owned) {
+                        // An owned victim drops nothing (see kill_enemy),
+                        // and a kill credited to someone nothing can touch
+                        // pays nothing (`kill_pays`).
+                        let pays = kill_pays(connections, credit_id_opt);
+                        if let Some(mob_name) =
+                            mob_name_dead.as_ref().filter(|_| !victim_owned && pays)
+                        {
                             let loot_items = loot::roll_for_mob(mob_name).unwrap_or_default();
                             let loot_coins = loot::roll_coin_for_mob(mob_name, mob_level);
                             if !loot_items.is_empty() || loot_coins != protocol::world::Coins::ZERO

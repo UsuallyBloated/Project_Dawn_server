@@ -52,3 +52,9 @@ name = "mob_chase"
 path = "fuzz_targets/mob_chase.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "vehicle_voyage"
+path = "fuzz_targets/vehicle_voyage.rs"
+test = false
+doc = false

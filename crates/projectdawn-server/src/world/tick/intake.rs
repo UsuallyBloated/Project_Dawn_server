@@ -157,7 +157,7 @@ fn route_outcome(
         dev_spawn_intents,
         dev_despawn_intents,
         fly_takeoffs,
-        mount_requests,
+        vehicle_requests,
         spell_gem_saves,
         complete_quest_intents,
         quest_lifecycle_intents,
@@ -643,8 +643,19 @@ fn route_outcome(
                 apply_fling(&mut *server, requester, conn, height);
             }
         }
-        Outcome::DismountIntent { requester } => {
-            mount_requests.push(MountRequest::Dismount { cid: requester });
+        Outcome::BoardIntent {
+            requester,
+            vehicle,
+            seat,
+        } => {
+            vehicle_requests.push(VehicleRequest::Board {
+                cid: requester,
+                vehicle,
+                seat,
+            });
+        }
+        Outcome::DisembarkIntent { requester } => {
+            vehicle_requests.push(VehicleRequest::Disembark { cid: requester });
         }
         Outcome::FlyIntent { requester, speed } => {
             if let Some(conn) = connections.get_mut(&requester) {
@@ -738,9 +749,7 @@ pub(in crate::world) fn apply_fly(
     let mut took_off = false;
     match (speed, conn.flight.as_mut()) {
         (Some(speed), Some(flight)) => {
-            // A GM riding a mount who types `/fly` flies as a GM from here.
             flight.speed = speed;
-            flight.mount = None;
             handlers::send_system_line(
                 &mut *server,
                 requester,
@@ -758,7 +767,6 @@ pub(in crate::world) fn apply_fly(
             conn.flight = Some(crate::world::connection::Flight {
                 speed,
                 ground_y: terrain.ground(conn.pos.x, conn.pos.z),
-                mount: None,
             });
             conn.last_attacked_enemy = None;
             conn.last_attacked_at = None;

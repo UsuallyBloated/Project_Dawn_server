@@ -593,7 +593,7 @@ pub(super) fn apply_casts(
             // A hostile cast from the shadows ends a Hide (active
             // skills), as a swing does.
             if matches!(spell.target_type.as_str(), "ENEMY" | "AOE" | "PET_CHARM") {
-                // A hostile cast is a fight a flying mount waits out.
+                // A hostile cast is a fight a seat on a vehicle waits out.
                 if let Some(c) = connections.get_mut(&caster_cid) {
                     c.last_hostile_cast_at = Some(now);
                 }

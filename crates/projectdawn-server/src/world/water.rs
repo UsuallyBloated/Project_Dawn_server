@@ -934,4 +934,76 @@ mod tests {
             );
         }
     }
+
+    /// The sea twin of the test above. A sea is open only where its outline
+    /// leaves the plate (the plate's hold is its edge there); everywhere
+    /// inside the plate, the ground just outside its outline stands at or
+    /// over its level, so no swimmer crossing the outline is dropped to the
+    /// ground beyond. A river running in decides its own channel. And a sea
+    /// has swimming depth somewhere.
+    #[test]
+    fn every_compiled_sea_is_deep_and_closed_inside_the_plate() {
+        let terrain = crate::world::terrain::compiled();
+        let seas = compiled().seas();
+        assert!(!seas.is_empty(), "the zone has a sea");
+        for s in seas {
+            let o = &s.outline;
+            let near_edge = |x: f32, z: f32| {
+                (0..o.len()).any(|i| {
+                    let (a, b) = (o[i], o[(i + 1) % o.len()]);
+                    let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+                    let len2 = dx * dx + dz * dz;
+                    let t = (((x - a[0]) * dx + (z - a[1]) * dz) / len2).clamp(0.0, 1.0);
+                    let (px, pz) = (a[0] + t * dx, a[1] + t * dz);
+                    (x - px).powi(2) + (z - pz).powi(2) <= 15.0 * 15.0
+                })
+            };
+            let min_x = o.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min) - 20.0;
+            let max_x = o.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max) + 20.0;
+            let min_z = o.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min) - 20.0;
+            let max_z = o.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max) + 20.0;
+            let step = 2.0;
+            let (mut deepest, mut checked) = (0.0f32, 0usize);
+            let mut open: Option<(f32, f32, f32)> = None;
+            let mut x = min_x;
+            while x <= max_x {
+                let mut z = min_z;
+                while z <= max_z {
+                    if terrain.on_plate(x, z) {
+                        let ground = terrain.ground(x, z);
+                        if s.contains(x, z) {
+                            deepest = deepest.max(s.level - ground);
+                        } else if ground < s.level
+                            && !compiled().in_river_reach(x, z)
+                            && open.is_none()
+                            && near_edge(x, z)
+                        {
+                            open = Some((x, z, ground));
+                        }
+                        if !s.contains(x, z) && near_edge(x, z) {
+                            checked += 1;
+                        }
+                    }
+                    z += step;
+                }
+                x += step;
+            }
+            assert!(
+                deepest > FLOAT_DRAFT + 1.0,
+                "{}: no swimming depth (deepest {deepest} m)",
+                s.name
+            );
+            assert!(
+                checked > 1000,
+                "{}: only {checked} points read beside its outline",
+                s.name
+            );
+            assert!(
+                open.is_none(),
+                "{}: ground below the level ({}) just outside its outline: {open:?}",
+                s.name,
+                s.level
+            );
+        }
+    }
 }

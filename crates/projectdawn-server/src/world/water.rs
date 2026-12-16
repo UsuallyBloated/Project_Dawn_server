@@ -132,12 +132,16 @@ pub struct River {
 
 /// Where a point lies against a river: the level and the current mid-stream
 /// at the nearest point of its line, the way the line runs there (a unit
-/// vector, source to mouth), and how far the point is from the line.
+/// vector, source to mouth), how steeply the surface falls there (metres
+/// down for each metre along; nothing where the nearest point is an end of
+/// a stretch, since the level is one height all round it), and how far the
+/// point is from the line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RiverAt {
     level: f32,
     speed: f32,
     along: (f32, f32),
+    grade: f32,
     off: f32,
     half: f32,
 }
@@ -161,6 +165,11 @@ impl River {
                     level: a.level + (b.level - a.level) * t,
                     speed: a.speed + (b.speed - a.speed) * t,
                     along: (abx / len, abz / len),
+                    grade: if t > 0.0 && t < 1.0 {
+                        (a.level - b.level) / len
+                    } else {
+                        0.0
+                    },
                     off,
                     half,
                 });
@@ -354,6 +363,14 @@ impl Waters {
             }
             _ => (0.0, 0.0),
         }
+    }
+
+    /// How steeply the water's surface falls over (x, z), given the ground
+    /// there: a river's fall along its line, metres down for each metre.
+    /// Nothing in still water or on dry ground. What holds a boat at the
+    /// head of a rapid (`vehicles::BOAT_MAX_GRADE`).
+    pub fn grade_at(&self, x: f32, z: f32, ground: f32) -> f32 {
+        self.river_over(x, z, ground).map_or(0.0, |at| at.grade)
     }
 
     /// The height a floating body's feet ride at over (x, z): `Some` where

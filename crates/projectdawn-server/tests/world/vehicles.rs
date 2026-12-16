@@ -5,9 +5,18 @@
 //! may stand on, and whoever is aboard when it ends is set down on such ground; a seat
 //! is no place to fight, cast, drop or earn from. Every test here fails on the server
 //! before vehicles, which knew neither `Board` nor a vehicle.
+//!
+//! Slice 1b (boats): a rowboat is launched on the water beside its owner and nowhere
+//! else, a swimmer climbs in, it is rowed across the lake at the height of the water,
+//! and whoever leaves it (by the word, when it is put away, by quitting) is in the
+//! water where it lay. It fails on the server before boats, which knew no vehicle that
+//! floats and refused every seat to a swimmer.
 
 use crate::common::*;
+use projectdawn_server::world::terrain::Terrain;
+use projectdawn_server::world::water::{Water, Waters, FLOAT_DRAFT};
 use protocol::world::{ANY_SEAT, VEHICLE_ID_BASE};
+use std::sync::Arc;
 
 const ZERO: Vec3 = Vec3 {
     x: 0.0,
@@ -24,8 +33,17 @@ const DOWN: Vec3 = Vec3 {
     y: -1.0,
     z: 0.0,
 };
+const EAST: Vec3 = Vec3 {
+    x: 1.0,
+    y: 0.0,
+    z: 0.0,
+};
+/// The height of the ground these tests stand on: the harness's plate lies at the
+/// town's level.
+const GROUND: f32 = projectdawn_server::world::TOWN_LEVEL;
 const FEATHER: &str = "res://data/loot/items/griffon_feather.tres";
 const GYRO_KEY: &str = "res://data/loot/items/gyrocopter_key.tres";
+const OAR: &str = "res://data/loot/items/rowboat_oar.tres";
 const ABOARD: &str = "You cannot do that while aboard.";
 /// The one answer to a `Board` for a vehicle that is not there and for one out of reach.
 const NOTHING: &str = "There is nothing in reach to board.";
@@ -140,7 +158,7 @@ async fn an_owner_flies_their_griffon_and_gets_off_near_the_ground() {
 
     // On foot, an up Move lifts nobody.
     steer(&mut a, &mut seq, UP, 10).await;
-    assert!(own_position_now(&mut a, a_char_id).await.y.abs() < 0.05);
+    assert!((own_position_now(&mut a, a_char_id).await.y - GROUND).abs() < 0.05);
 
     // The feather: a griffon, told to both, its owner at the helm, the feather still
     // in the bag.
@@ -178,7 +196,7 @@ async fn an_owner_flies_their_griffon_and_gets_off_near_the_ground() {
     // vehicle is; its rider has no Position of their own.
     steer(&mut a, &mut seq, UP, 10).await;
     let (high, _) = vehicle_position_now(&mut a, vid).await;
-    assert!((high.y - 8.0).abs() < 1.0, "flew up 8 m: {high:?}");
+    assert!((high.y - GROUND - 8.0).abs() < 1.0, "flew up 8 m: {high:?}");
     let (seen, _) = vehicle_position_now(&mut w, vid).await;
     assert!((seen.y - high.y).abs() < 0.05, "the watcher sees it there");
     assert!(
@@ -211,7 +229,7 @@ async fn an_owner_flies_their_griffon_and_gets_off_near_the_ground() {
     );
     let put = teleports(&a_msgs);
     assert!(
-        put.len() == 1 && put[0].y.abs() < 0.05,
+        put.len() == 1 && (put[0].y - GROUND).abs() < 0.05,
         "put on the ground: {put:?}"
     );
 
@@ -222,7 +240,7 @@ async fn an_owner_flies_their_griffon_and_gets_off_near_the_ground() {
     assert!(vehicle_spawns(&msgs).is_empty(), "{msgs:?}");
     steer(&mut a, &mut seq, UP, 10).await;
     assert!(
-        own_position_now(&mut a, a_char_id).await.y.abs() < 0.05,
+        (own_position_now(&mut a, a_char_id).await.y - GROUND).abs() < 0.05,
         "on foot again"
     );
 
@@ -264,14 +282,17 @@ async fn an_owner_flies_their_griffon_and_gets_off_near_the_ground() {
     let put = teleports(&msgs);
     assert!(
         put.len() == 1
-            && put[0].y.abs() < 0.05
+            && (put[0].y - GROUND).abs() < 0.05
             && put[0].x.abs() < 0.5
             && (put[0].z - 80.0).abs() < 0.5,
         "set down on the ground under the vehicle: {put:?}"
     );
     a.pump_for(Duration::from_millis(500)).await;
     let landed = own_position_now(&mut a, a_char_id).await;
-    assert!(landed.y.abs() < 0.05, "on the ground: {landed:?}");
+    assert!(
+        (landed.y - GROUND).abs() < 0.05,
+        "on the ground: {landed:?}"
+    );
 
     // Hurt a moment ago, the owner is in a fight for ten seconds, and a Board says so
     // whatever id it names: what a body's own state refuses is said before anything
@@ -351,7 +372,7 @@ async fn an_owner_alone_camps_only_while_it_holds_and_lands_before_putting_away(
         "no camp from a helm that flies: {msgs:?}"
     );
     let (high, _) = vehicle_position_now(&mut a, vid).await;
-    assert!(high.y > 4.0, "the gyrocopter climbed: {high:?}");
+    assert!(high.y > GROUND + 4.0, "the gyrocopter climbed: {high:?}");
 
     // Past the wait, the owner steps to the passenger seat, and past it again uses the
     // key: too high, as from the helm, and the gyrocopter stays.
@@ -573,7 +594,7 @@ async fn a_passenger_rides_and_is_set_down_when_the_owner_leaves() {
     let mut seq: u32 = 1;
     steer(&mut a, &mut seq, UP, 10).await;
     let (high, _) = vehicle_position_now(&mut p, vid).await;
-    assert!((high.y - 9.0).abs() < 1.0, "flew up 9 m: {high:?}");
+    assert!((high.y - GROUND - 9.0).abs() < 1.0, "flew up 9 m: {high:?}");
 
     // No getting off up here.
     p.send_disembark();
@@ -610,19 +631,25 @@ async fn a_passenger_rides_and_is_set_down_when_the_owner_leaves() {
     let put = teleports(&msgs);
     assert!(
         put.len() == 1
-            && put[0].y.abs() < 0.05
+            && (put[0].y - GROUND).abs() < 0.05
             && put[0].x.abs() < 0.5
             && (put[0].z - 80.0).abs() < 0.5,
         "set down on the ground under the vehicle: {put:?}"
     );
     p.pump_for(Duration::from_millis(400)).await;
     let landed = own_position_now(&mut p, p_char_id).await;
-    assert!(landed.y.abs() < 0.05, "on the ground: {landed:?}");
+    assert!(
+        (landed.y - GROUND).abs() < 0.05,
+        "on the ground: {landed:?}"
+    );
 
     // And the owner was saved on the ground, not 9 m up in a seat.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (_, y, _) = saved_char_pos(&h.db_url, a_char_id).await;
-    assert!(y.abs() < 0.05, "the owner is saved on the ground: y = {y}");
+    assert!(
+        (y - GROUND).abs() < 0.05,
+        "the owner is saved on the ground: y = {y}"
+    );
 }
 
 /// A passenger who quits in the air is saved on the ground under the vehicle, never in
@@ -634,7 +661,7 @@ async fn a_passenger_who_quits_in_the_air_is_saved_on_the_ground() {
     let mut seq: u32 = 1;
     steer(&mut a, &mut seq, UP, 20).await;
     let (high, _) = vehicle_position_now(&mut a, vid).await;
-    assert!(high.y > 15.0, "18 m up: {high:?}");
+    assert!(high.y > GROUND + 15.0, "18 m up: {high:?}");
     beat(&mut [&mut c]);
 
     p.send_disconnect();
@@ -642,7 +669,7 @@ async fn a_passenger_who_quits_in_the_air_is_saved_on_the_ground() {
     a.pump_for(Duration::from_millis(500)).await;
     let (x, y, z) = saved_char_pos(&h.db_url, p_char_id).await;
     assert!(
-        y.abs() < 0.05 && x.abs() < 0.5 && (z - 80.0).abs() < 0.5,
+        (y - GROUND).abs() < 0.05 && x.abs() < 0.5 && (z - 80.0).abs() < 0.5,
         "saved on the ground under the vehicle: ({x}, {y}, {z})"
     );
 
@@ -692,7 +719,7 @@ async fn a_port_takes_a_rider_off_their_vehicle() {
     let mut bseq: u32 = 1;
     steer(&mut b, &mut bseq, UP, 5).await;
     let (up, _) = vehicle_position_now(&mut b, vid).await;
-    assert!(up.y > 3.0, "in the air: {up:?}");
+    assert!(up.y > GROUND + 3.0, "in the air: {up:?}");
 
     a.send_cast_start("Evacuate", 5.0);
     pump_all_for(&mut [&mut a, &mut b], Duration::from_millis(5_200)).await;
@@ -718,7 +745,7 @@ async fn a_port_takes_a_rider_off_their_vehicle() {
     steer(&mut b, &mut bseq, UP, 10).await;
     let here = own_position_now(&mut b, b_char_id).await;
     assert!(
-        here.y.abs() < 0.05 && here.x.abs() < 1.0 && here.z.abs() < 1.0,
+        (here.y - GROUND).abs() < 0.05 && here.x.abs() < 1.0 && here.z.abs() < 1.0,
         "standing in the square: {here:?}"
     );
 }
@@ -783,7 +810,7 @@ async fn nobody_aboard_takes_an_xp_share() {
     let mut aseq: u32 = 1;
     steer(&mut a, &mut aseq, UP, 10).await;
     let (up, _) = vehicle_position_now(&mut a, vid).await;
-    assert!(up.y > 5.0, "A is in the air: {up:?}");
+    assert!(up.y > GROUND + 5.0, "A is in the air: {up:?}");
 
     // B kills the dummy with its fists; A pumps meanwhile.
     let mut a_msgs: Vec<ServerWorldMsg> = Vec::new();
@@ -823,5 +850,256 @@ async fn nobody_aboard_takes_an_xp_share() {
             .iter()
             .any(|m| matches!(m, ServerWorldMsg::XpGained { amount, .. } if *amount > 0)),
         "nothing is earned from a seat: {a_msgs:?}"
+    );
+}
+
+const LAKE_Z: f32 = 100.0;
+const LAKE_LEVEL: f32 = 9.0;
+/// How far under the surface a rowboat's base rides (its `draft` in vehicles.toml).
+const ROWBOAT_DRAFT: f32 = 0.3;
+
+/// A lake for a boat: a plate 400 m wide at the town's level with a basin dug north of
+/// the town (its middle at x = 0, z = 100; 6 m deep, 24 m by 80 m across its bed, banks
+/// that fall 6 m in 8 on every side), under water whose surface is a metre below the
+/// plate. The water's edge is 18.7 m from the middle to the west and the east.
+fn boat_lake() -> Terrain {
+    const CELLS: usize = 100;
+    const CELL: f32 = 4.0;
+    let n = CELLS + 1;
+    let mut heights = Vec::with_capacity(n * n);
+    for iz in 0..n {
+        for ix in 0..n {
+            let x = (ix as f32 - CELLS as f32 / 2.0) * CELL;
+            let z = (iz as f32 - CELLS as f32 / 2.0) * CELL;
+            let fx = ((20.0 - x.abs()) / 8.0).clamp(0.0, 1.0);
+            let fz = ((48.0 - (z - LAKE_Z).abs()) / 8.0).clamp(0.0, 1.0);
+            heights.push(GROUND - 6.0 * fx * fz);
+        }
+    }
+    let waters = Waters::new(vec![Water {
+        name: "the boat lake".into(),
+        center: [0.0, LAKE_Z],
+        level: LAKE_LEVEL,
+        radius: 30.0,
+    }])
+    .expect("a valid lake");
+    Terrain::from_heights(CELLS, CELL, [0.0; 3], 0.0, heights)
+        .expect("a valid plate")
+        .with_waters(Arc::new(waters))
+}
+
+/// The oar launches a rowboat on the water beside its owner (inland it launches
+/// nothing), the owner at the helm; a swimmer beside it climbs in; a climb in the helm's
+/// Moves lifts no boat and a pull rows it across the lake at the height of the water;
+/// the passenger climbs out into the water where the boat is, afloat and unhurt; the
+/// oar puts the boat away and leaves its owner afloat the same; a swimmer's griffon
+/// feather summons nothing (only a boat is boarded from the water); and an owner who
+/// quits at the helm is saved in the water where the boat lay, the boat gone with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rowboat_is_launched_rowed_and_left_into_the_water() {
+    let h = start_with_terrain(boat_lake()).await;
+    let (a_session, a_char_id, _) =
+        provision_client(&h.auth_url, "boatowna", "Rowwa", "Human", "Warrior").await;
+    let (p_session, p_char_id, _) =
+        provision_client(&h.auth_url, "boatpass", "Paddo", "Human", "Warrior").await;
+    let (w_session, w_char_id, _) =
+        provision_client(&h.auth_url, "boatwatc", "Wadda", "Human", "Warrior").await;
+    // The owner and the passenger a step from the water's edge on the west bank, the
+    // watcher 20 m inland; the owner and the watcher each hold an oar.
+    set_char_pos(&h.db_url, a_char_id, -19.5, LAKE_Z).await;
+    set_char_pos(&h.db_url, p_char_id, -19.5, LAKE_Z + 3.5).await;
+    set_char_pos(&h.db_url, w_char_id, -40.0, LAKE_Z).await;
+    give_char_item(&h.db_url, a_char_id, "base", 0, OAR, 1).await;
+    give_char_item(&h.db_url, w_char_id, "base", 0, OAR, 1).await;
+    // The passenger holds a griffon's feather: of no use from the water.
+    give_char_item(&h.db_url, p_char_id, "base", 0, FEATHER, 1).await;
+    let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
+    let p_token = request_world_token(&h.auth_url, &p_session, p_char_id).await;
+    let mut p = WorldClient::start(p_token, &p_session, p_char_id).await;
+    let w_token = request_world_token(&h.auth_url, &w_session, w_char_id).await;
+    let mut w = WorldClient::start(w_token, &w_session, w_char_id).await;
+    pump_all_for(&mut [&mut a, &mut p, &mut w], Duration::from_millis(400)).await;
+    let _ = tokio::join!(
+        collect_system(&mut a, Duration::from_millis(200)),
+        collect_system(&mut p, Duration::from_millis(200)),
+        collect_system(&mut w, Duration::from_millis(200)),
+    );
+    let afloat = LAKE_LEVEL - FLOAT_DRAFT;
+
+    // Inland there is nothing to float a boat on, and the oar launches nothing.
+    w.send_use_consumable_base(0);
+    let msgs = until_says(&mut w, "There is no water here to float your Rowboat").await;
+    assert!(
+        says(&msgs, "There is no water here to float your Rowboat"),
+        "told why: {msgs:?}"
+    );
+    assert!(vehicle_spawns(&msgs).is_empty(), "{msgs:?}");
+    assert!(aboard_of(&msgs, w_char_id).is_empty(), "{msgs:?}");
+
+    // At the water's edge: the boat is on the water beside its owner, who has the helm;
+    // everyone in view is shown it.
+    beat(&mut [&mut p, &mut w]);
+    a.send_use_consumable_base(0);
+    let (a_msgs, p_msgs, w_msgs) = tokio::join!(
+        until_says(&mut a, "You take the helm of your Rowboat"),
+        collect_system(&mut p, Duration::from_millis(1_000)),
+        collect_system(&mut w, Duration::from_millis(1_000)),
+    );
+    let shown = vehicle_spawns(&a_msgs);
+    assert_eq!(shown.len(), 1, "one boat shown to its owner: {a_msgs:?}");
+    let (vid, kind, owner) = shown[0].clone();
+    assert_eq!((kind.as_str(), owner), ("rowboat", a_char_id as u64));
+    assert_eq!(vehicle_spawns(&p_msgs), shown, "and to the one beside them");
+    assert_eq!(vehicle_spawns(&w_msgs), shown, "and to the watcher");
+    assert_eq!(aboard_of(&a_msgs, a_char_id), vec![(Some(vid), 0)]);
+    let (berth, _) = vehicle_position_now(&mut a, vid).await;
+    assert!(
+        (berth.y - (LAKE_LEVEL - ROWBOAT_DRAFT)).abs() < 0.01,
+        "riding with its base its draft under the surface: {berth:?}"
+    );
+    assert!(
+        berth.x > -19.0 && berth.x < -12.0 && (berth.z - LAKE_Z).abs() < 6.5,
+        "on the water beside its owner: {berth:?}"
+    );
+
+    // The one beside it wades in until they swim, and climbs in from the water.
+    let mut pseq: u32 = 1;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut at = own_position_now(&mut p, p_char_id).await;
+    while at.y > afloat + 0.05 {
+        assert!(Instant::now() < deadline, "never afloat: {at:?}");
+        steer(&mut p, &mut pseq, EAST, 4).await;
+        at = own_position_now(&mut p, p_char_id).await;
+    }
+    beat(&mut [&mut a, &mut w]);
+    p.send_board(vid, ANY_SEAT);
+    let (p_msgs, a_msgs) = tokio::join!(
+        until_says(&mut p, "You board the Rowboat."),
+        collect_system(&mut a, Duration::from_millis(1_000)),
+    );
+    assert_eq!(aboard_of(&p_msgs, p_char_id), vec![(Some(vid), 1)]);
+    assert_eq!(aboard_of(&a_msgs, p_char_id), vec![(Some(vid), 1)]);
+
+    // A climb in the helm's Moves lifts no boat.
+    let mut aseq: u32 = 1;
+    steer(&mut a, &mut aseq, UP, 10).await;
+    let (still, _) = vehicle_position_now(&mut a, vid).await;
+    assert!(
+        (still.y - berth.y).abs() < 0.01
+            && (still.x - berth.x).abs() < 0.05
+            && (still.z - berth.z).abs() < 0.05,
+        "a boat has no up: {still:?} from {berth:?}"
+    );
+    // A pull east rows it out over the deep water: 6 m/s for forty ticks is 12 m.
+    beat(&mut [&mut p, &mut w]);
+    steer(&mut a, &mut aseq, EAST, 40).await;
+    let (out, _) = vehicle_position_now(&mut a, vid).await;
+    assert!(
+        out.x > berth.x + 9.0 && out.x < berth.x + 12.5,
+        "rowed east at the boat's speed: {out:?} from {berth:?}"
+    );
+    assert!(
+        (out.y - berth.y).abs() < 0.01,
+        "at the height of the water: {out:?}"
+    );
+
+    // The passenger climbs out: into the water where the boat is, afloat and unhurt.
+    beat(&mut [&mut w]);
+    p.send_disembark();
+    let (p_msgs, a_msgs) = tokio::join!(
+        until_says(&mut p, "You climb out into the water."),
+        collect_system(&mut a, Duration::from_millis(1_000)),
+    );
+    assert!(says(&p_msgs, "You climb out into the water."), "{p_msgs:?}");
+    assert_eq!(aboard_of(&p_msgs, p_char_id), vec![(None, 0)]);
+    assert_eq!(aboard_of(&a_msgs, p_char_id), vec![(None, 0)]);
+    let put = teleports(&p_msgs);
+    assert!(
+        put.len() == 1
+            && (put[0].y - afloat).abs() < 0.02
+            && (put[0].x - out.x).abs() < 0.5
+            && (put[0].z - out.z).abs() < 0.5,
+        "put in the water where the boat is: {put:?} by {out:?}"
+    );
+    assert!(!says(&p_msgs, "You hit the ground hard"), "{p_msgs:?}");
+    p.pump_for(Duration::from_millis(400)).await;
+    let swimming = own_position_now(&mut p, p_char_id).await;
+    assert!(
+        (swimming.y - afloat).abs() < 0.05,
+        "afloat beside the boat: {swimming:?}"
+    );
+
+    // The oar again: the boat is put away, its owner left afloat where it lay, and the
+    // others see it go.
+    beat(&mut [&mut p]);
+    a.send_use_consumable_base(0);
+    let (a_msgs, w_msgs) = tokio::join!(
+        until_says(&mut a, "You put your Rowboat away."),
+        collect_system(&mut w, Duration::from_millis(1_000)),
+    );
+    assert_eq!(aboard_of(&a_msgs, a_char_id), vec![(None, 0)]);
+    assert!(
+        despawned(&a_msgs, vid) && despawned(&w_msgs, vid),
+        "the boat goes: {a_msgs:?} {w_msgs:?}"
+    );
+    let put = teleports(&a_msgs);
+    assert!(
+        put.len() == 1 && (put[0].y - afloat).abs() < 0.02 && (put[0].x - out.x).abs() < 0.5,
+        "left afloat where the boat lay: {put:?}"
+    );
+    assert!(!says(&a_msgs, "You hit the ground hard"), "{a_msgs:?}");
+
+    // Afloat, the owner launches it again (a moment later: the wait between changes),
+    // and it comes up round them.
+    pump_all_for(&mut [&mut a, &mut p, &mut w], Duration::from_millis(2_300)).await;
+    let _ = tokio::join!(
+        collect_system(&mut a, Duration::from_millis(100)),
+        collect_system(&mut w, Duration::from_millis(100)),
+    );
+    // The passenger, still afloat, uses their griffon's feather: nothing but a boat is
+    // boarded from the water, and they are told so.
+    beat(&mut [&mut a, &mut w]);
+    p.send_use_consumable_base(0);
+    let p_msgs = until_says(&mut p, "You cannot board from the water.").await;
+    assert!(
+        says(&p_msgs, "You cannot board from the water."),
+        "a swimmer's flier is refused for the water: {p_msgs:?}"
+    );
+    assert!(vehicle_spawns(&p_msgs).is_empty(), "{p_msgs:?}");
+    assert!(aboard_of(&p_msgs, p_char_id).is_empty(), "{p_msgs:?}");
+    beat(&mut [&mut p]);
+    a.send_use_consumable_base(0);
+    let (a_msgs, w_msgs) = tokio::join!(
+        until_says(&mut a, "You take the helm of your Rowboat"),
+        collect_system(&mut w, Duration::from_millis(1_000)),
+    );
+    let again = vehicle_spawns(&a_msgs);
+    assert_eq!(again.len(), 1, "launched from the water: {a_msgs:?}");
+    let vid2 = again[0].0;
+    assert_ne!(vid2, vid, "a new boat");
+    assert_eq!(vehicle_spawns(&w_msgs), again);
+    let (round, _) = vehicle_position_now(&mut a, vid2).await;
+    assert!(
+        (round.x - out.x).abs() < 2.0 && (round.y - berth.y).abs() < 0.01,
+        "round the swimmer: {round:?} by {out:?}"
+    );
+
+    // The owner quits at the helm: saved in the water where the boat lay, and the boat
+    // is gone with them.
+    beat(&mut [&mut p]);
+    a.send_disconnect();
+    let (w_msgs, ()) = tokio::join!(
+        collect_system(&mut w, Duration::from_millis(1_500)),
+        a.pump_for(Duration::from_millis(300)),
+    );
+    assert!(
+        despawned(&w_msgs, vid2),
+        "the boat goes with its owner: {w_msgs:?}"
+    );
+    let (x, y, z) = saved_char_pos(&h.db_url, a_char_id).await;
+    assert!(
+        (y - afloat).abs() < 0.05 && (x - round.x).abs() < 0.5 && (z - round.z).abs() < 0.5,
+        "saved afloat where the boat lay: ({x}, {y}, {z}) by {round:?}"
     );
 }

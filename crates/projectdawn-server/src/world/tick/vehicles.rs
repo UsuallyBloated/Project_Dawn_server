@@ -1,5 +1,5 @@
-//! Vehicles in the world (the client repo's docs/design/vehicles.md, slice
-//! 1a: seats only). Three steps of the tick:
+//! Vehicles in the world (the client repo's docs/design/vehicles.md, slices
+//! 1a and 1b: seats, in the air and on the water). Three steps of the tick:
 //!
 //! - `apply_requests` (step 4hh-vehicle, after the consumables, where a
 //!   deed's use is queued): a deed summons its vehicle or puts it away, a
@@ -7,22 +7,24 @@
 //! - `run_vehicles` (step 4z, just before the movement step): seats and
 //!   bodies are made to agree, a vehicle whose owner or deed is gone or that
 //!   stood empty too long ends, each driven vehicle takes its step
-//!   (`world/vehicles.rs`, `step_air`), and everyone aboard is put where
-//!   their seat is;
+//!   (`world/vehicles.rs`, `step`), and everyone aboard is put where their
+//!   seat is;
 //! - `fan_out_vehicles` (step 5m, after the pose relay): who is aboard what
 //!   is told when it changes, and each vehicle's position is fanned.
 //!
 //! What keeps it honest (the design's sections 3.7 and 5):
 //!
-//! - Nobody takes a seat in a fight, from the air, from the water, while
-//!   held, from out of reach or through a wall, and taking one settles the
-//!   world round them as a takeoff does (every mob forgets them, what they
-//!   left ticking ends, their pet stands down).
+//! - Nobody takes a seat in a fight, from the air, while held, from out of
+//!   reach or through a wall (nor from the water, except a boat's), and
+//!   taking one settles the world round them as a takeoff does (every mob
+//!   forgets them, what they left ticking ends, their pet stands down).
 //! - Nobody leaves a vehicle to wherever their seat happens to be. A body is
-//!   set down only on a spot `landing_spot` answered for: under the vehicle
-//!   when it is low over one (`Disembark`), else the vehicle's set-down spot,
-//!   the last such spot its middle passed over. `Obstacles::place` is never
-//!   used for it.
+//!   set down only on a spot its vehicle's medium answered for
+//!   (`set_down_spot`: bare ground a foot reaches under an air vehicle, water
+//!   a swimmer reaches under a boat): under the vehicle when it is over one
+//!   (`Disembark`; an air vehicle low over it), else the vehicle's set-down
+//!   spot, the last such spot its middle passed over. `Obstacles::place` is
+//!   never used for it.
 //! - Every server move of a body takes it off its vehicle first
 //!   (`PerConnection::teleport_to`), a death sets it down before the corpse
 //!   is made (`set_down_the_dying`), and a save writes the set-down spot.
@@ -33,7 +35,7 @@
 use super::*;
 use crate::world::connection::Aboard;
 use crate::world::terrain::Terrain;
-use crate::world::vehicles::{self as rules, Pose, Vehicle, VehicleKind, HELM};
+use crate::world::vehicles::{self as rules, Medium, Pose, Vehicle, VehicleKind, HELM};
 use crate::world::{fall, VEHICLE_CHANGE_COOLDOWN, VEHICLE_COMBAT_LOCKOUT, VEHICLE_LAND_HEIGHT};
 use protocol::world::ANY_SEAT;
 
@@ -43,6 +45,8 @@ pub(crate) const IN_COMBAT: &str = "You cannot board in the middle of a fight.";
 pub(crate) const TOO_HIGH: &str = "You are too high to get off. Fly lower first.";
 pub(crate) const NO_LANDING: &str = "You cannot get off here.";
 const WAIT: &str = "You must wait a moment.";
+/// The refusal for taking a seat from swimming depth in anything but a boat.
+pub(crate) const FROM_WATER: &str = "You cannot board from the water.";
 /// The one answer to a `Board` for a vehicle that is not there and for one
 /// that is out of reach (`board`).
 pub(crate) const NOTHING_IN_REACH: &str = "There is nothing in reach to board.";
@@ -181,11 +185,13 @@ fn is_hunted(enemies: &HashMap<EntityId, Entity>, cid: ClientId) -> bool {
     })
 }
 
-/// Why this player may not take a seat (or summon a vehicle) now, if they
-/// may not: dead, flying, in a fight (a blow dealt or taken, or a hostile
-/// spell cast, inside `VEHICLE_COMBAT_LOCKOUT`, or a mob that hunts them,
-/// `hunted`), falling, swimming, unable to move, or inside the
-/// `VEHICLE_CHANGE_COOLDOWN` of their last seat change.
+/// Why this player may not take a seat (or summon a vehicle) now, whatever
+/// the vehicle, if they may not: dead, flying, in a fight (a blow dealt or
+/// taken, or a hostile spell cast, inside `VEHICLE_COMBAT_LOCKOUT`, or a mob
+/// that hunts them, `hunted`), falling, unable to move, or inside the
+/// `VEHICLE_CHANGE_COOLDOWN` of their last seat change. (A swimmer is refused
+/// by everything but a boat: `water_refusal`, asked once the vehicle is
+/// known.)
 pub(in crate::world) fn board_refusal(
     conn: &PerConnection,
     hunted: bool,
@@ -206,8 +212,6 @@ pub(in crate::world) fn board_refusal(
         Some(IN_COMBAT)
     } else if conn.vertical.airborne {
         Some("You cannot board while falling.")
-    } else if conn.swimming {
-        Some("You cannot board from the water.")
     } else if buffs::is_rooted(&conn.active_buffs)
         || buffs::is_stunned(&conn.active_buffs)
         || buffs::is_mezzed(&conn.active_buffs)
@@ -220,19 +224,32 @@ pub(in crate::world) fn board_refusal(
     }
 }
 
-/// `spot` if a body may still be set down on it (`landing_spot`, asked again
-/// at the moment of use), else the town's arrival point with an error in the
-/// log: the ground does not change, so a spot that answered once answers
-/// again, and this is a guard against a bug, not a path a player can take.
+/// A swimmer takes a seat in a boat and in nothing else. Asked only of a
+/// vehicle in reach (or of the swimmer's own deed), so the answer tells
+/// nothing about a vehicle that is not.
+pub(in crate::world) fn water_refusal(
+    conn: &PerConnection,
+    kind: &VehicleKind,
+) -> Option<&'static str> {
+    (conn.swimming && kind.medium != Medium::Water).then_some(FROM_WATER)
+}
+
+/// `spot` if a body may still be set down on it (a landing spot on the
+/// ground or a spot in the water, asked again at the moment of use), else
+/// the town's arrival point with an error in the log: the ground and the
+/// water do not change, so a spot that answered once answers again, and this
+/// is a guard against a bug, not a path a player can take.
 fn checked_set_down(terrain: &Terrain, spot: Vec3f) -> Vec3f {
-    rules::landing_spot(terrain, spot.x, spot.z).unwrap_or_else(|| {
-        tracing::error!(
-            x = spot.x,
-            z = spot.z,
-            "a vehicle's set-down spot is no landing spot; the starter spawn is used"
-        );
-        terrain.ground_vec(crate::world::STARTER_SPAWN)
-    })
+    rules::landing_spot(terrain, spot.x, spot.z)
+        .or_else(|| rules::water_spot(terrain, spot.x, spot.z))
+        .unwrap_or_else(|| {
+            tracing::error!(
+                x = spot.x,
+                z = spot.z,
+                "a vehicle's set-down spot is no spot to set a body down; the starter spawn is used"
+            );
+            terrain.ground_vec(crate::world::STARTER_SPAWN)
+        })
 }
 
 /// Put a body that is aboard a vehicle on the ground at `spot`: off the
@@ -389,35 +406,49 @@ fn summon(
     let refusal = if conn.aboard.is_some() {
         Some(handlers::ABOARD_REFUSAL)
     } else {
-        board_refusal(conn, hunted, now)
+        board_refusal(conn, hunted, now).or_else(|| water_refusal(conn, kind))
     };
     if let Some(why) = refusal {
         handlers::send_refusal(&mut *parts.server, cid, why);
         return;
     }
-    // It appears where its owner stands: on a spot a body may be set down on
-    // (which is also where everyone aboard goes if it ends before it has
-    // flown anywhere), resting on the floor under its hull, with every part
-    // of the hull clear and where an air vehicle may be.
-    let pose = rules::landing_spot(parts.terrain, conn.pos.x, conn.pos.z).and_then(|spot| {
-        let at_ground = Pose {
-            pos: spot,
-            yaw: conn.yaw,
-        };
-        let pose = Pose {
-            pos: Vec3f {
-                y: rules::hull_floor(parts.terrain, kind, at_ground),
-                ..spot
-            },
-            yaw: conn.yaw,
-        };
-        rules::air_pose_ok(parts.terrain, kind, pose).then_some((pose, spot))
-    });
+    let pose = match kind.medium {
+        // It appears where its owner stands: on a spot a body may be set
+        // down on (which is also where everyone aboard goes if it ends
+        // before it has flown anywhere), resting on the floor under its
+        // hull, with every part of the hull clear and where an air vehicle
+        // may be.
+        Medium::Air => {
+            rules::landing_spot(parts.terrain, conn.pos.x, conn.pos.z).and_then(|spot| {
+                let at_ground = Pose {
+                    pos: spot,
+                    yaw: conn.yaw,
+                };
+                let pose = Pose {
+                    pos: Vec3f {
+                        y: rules::hull_floor(parts.terrain, kind, at_ground),
+                        ..spot
+                    },
+                    yaw: conn.yaw,
+                };
+                rules::air_pose_ok(parts.terrain, kind, pose).then_some((pose, spot))
+            })
+        }
+        // A boat appears on the water its owner is in or beside
+        // (`boat_berth`): afloat, in the owner's reach.
+        Medium::Water => rules::boat_berth(parts.terrain, kind, conn.pos, conn.yaw),
+    };
     let Some((pose, spot)) = pose else {
         handlers::send_refusal(
             &mut *parts.server,
             cid,
-            &format!("There is no room for your {} here.", kind.name),
+            &match kind.medium {
+                Medium::Air => format!("There is no room for your {} here.", kind.name),
+                Medium::Water => format!(
+                    "There is no water here to float your {}. Stand at the water's edge.",
+                    kind.name
+                ),
+            },
         );
         return;
     };
@@ -464,10 +495,16 @@ fn summon(
     handlers::send_system_line(
         &mut *parts.server,
         cid,
-        &format!(
-            "You take the helm of your {}. Fly low and use the {} again (or /disembark) to land.",
-            kind.name, item.name
-        ),
+        &match kind.medium {
+            Medium::Air => format!(
+                "You take the helm of your {}. Fly low and use the {} again (or /disembark) to land.",
+                kind.name, item.name
+            ),
+            Medium::Water => format!(
+                "You take the helm of your {}. Use the {} again to put it away, or /disembark to climb out.",
+                kind.name, item.name
+            ),
+        },
     );
     parts.vehicles.insert(vehicle.id, vehicle);
 }
@@ -500,7 +537,8 @@ pub(in crate::world) fn summon_kind(
     }
 }
 
-/// Whether the owner must land their vehicle before their deed puts it away:
+/// Whether the owner must land their air vehicle before their deed puts it
+/// away (a boat needs no landing: its set-down is the water it floats on):
 /// whenever it is theirs to fly, which is aboard it with the helm their own
 /// or empty. (At the helm only, an owner alone would step to another seat in
 /// the air and put it away from there: a way down from any height with no
@@ -535,7 +573,7 @@ fn put_away(
         return;
     }
     let aboard_it = conn.aboard.is_some_and(|a| a.vehicle == vid);
-    if owner_lands_first(aboard_it, vehicle.helm(), cid) {
+    if vehicle.kind.medium == Medium::Air && owner_lands_first(aboard_it, vehicle.helm(), cid) {
         if let Some(why) = landing_refusal(parts.terrain, vehicle) {
             handlers::send_refusal(&mut *parts.server, cid, why);
             return;
@@ -663,28 +701,22 @@ fn board(
     // a review finding, 2026-12-15). In reach means within the kind's reach
     // of the hull along a path a body could walk: distance alone would let
     // a hand through a wall.
-    let at = conn.pos;
-    let obstacles = parts.terrain.obstacles();
-    let in_reach = |vehicle: &Vehicle| {
-        let (kind, pose) = (vehicle.kind, vehicle.pose);
-        kind.hull.iter().any(|c| {
-            let (x, z) = pose.to_world(c.x, c.z);
-            let flat = (((at.x - x).powi(2) + (at.z - z).powi(2)).sqrt() - c.r).max(0.0);
-            let up = at.y - pose.pos.y;
-            (flat * flat + up * up).sqrt() <= kind.boarding_reach
-                && obstacles.run_clear_at(
-                    crate::world::obstacles::P2::of(at),
-                    crate::world::obstacles::P2::new(x, z),
-                    crate::world::obstacles::BODY_RADIUS,
-                    crate::world::obstacles::Span::on_foot(at.y),
-                )
-        })
-    };
-    let Some(vehicle) = parts.vehicles.get_mut(&vid).filter(|v| in_reach(v)) else {
+    let (at, terrain) = (conn.pos, parts.terrain);
+    let Some(vehicle) = parts
+        .vehicles
+        .get_mut(&vid)
+        .filter(|v| rules::in_boarding_reach(terrain, v.kind, v.pose, at))
+    else {
         refuse(&mut *parts.server, NOTHING_IN_REACH);
         return;
     };
     let kind = vehicle.kind;
+    // (Asked of a vehicle in reach only: the answer tells nothing of one
+    // that is not.)
+    if let Some(why) = water_refusal(conn, kind) {
+        refuse(&mut *parts.server, why);
+        return;
+    }
     if !(vehicle.speed_now <= rules::VEHICLE_BOARD_MAX_SPEED) {
         refuse(&mut *parts.server, "It is moving too fast to board.");
         return;
@@ -718,9 +750,12 @@ fn board(
     );
 }
 
-/// `Disembark`: let only where the vehicle is low over a spot a body may be
-/// set down on, and then the body is put on that spot: no drop a body could
-/// steer onto a top. A vehicle left by its driver comes to rest on its floor.
+/// `Disembark`. From an air vehicle: let only where the vehicle is low over
+/// a spot a body may be set down on, and then the body is put on that spot:
+/// no drop a body could steer onto a top. A vehicle left by its driver comes
+/// to rest on its floor. From a boat: always let, into the water under the
+/// boat's middle (or, where a body cannot be put there, at the boat's
+/// set-down spot, the last water its middle was over where one could).
 fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
     let Some(conn) = parts.connections.get_mut(&cid) else {
         return;
@@ -741,13 +776,21 @@ fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
         handlers::send_refusal(&mut *parts.server, cid, WAIT);
         return;
     }
-    if let Some(why) = landing_refusal(parts.terrain, vehicle) {
-        handlers::send_refusal(&mut *parts.server, cid, why);
-        return;
-    }
-    let Some(spot) = rules::landing_spot(parts.terrain, vehicle.pose.pos.x, vehicle.pose.pos.z)
-    else {
-        return;
+    let spot = match vehicle.kind.medium {
+        Medium::Air => {
+            if let Some(why) = landing_refusal(parts.terrain, vehicle) {
+                handlers::send_refusal(&mut *parts.server, cid, why);
+                return;
+            }
+            let Some(spot) =
+                rules::landing_spot(parts.terrain, vehicle.pose.pos.x, vehicle.pose.pos.z)
+            else {
+                return;
+            };
+            spot
+        }
+        Medium::Water => rules::water_spot(parts.terrain, vehicle.pose.pos.x, vehicle.pose.pos.z)
+            .unwrap_or_else(|| checked_set_down(parts.terrain, vehicle.set_down)),
     };
     set_down(&mut *parts.server, cid, conn, spot);
     conn.vehicle_changed_at = Some(now);
@@ -757,9 +800,10 @@ fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
     if vehicle.is_empty() {
         vehicle.empty_since = Some(now);
     }
-    if a.seat == HELM {
+    if a.seat == HELM && vehicle.kind.medium == Medium::Air {
         // Nobody flies it now: it settles onto the floor under it, when the
-        // hull fits there (else it hangs where it was left).
+        // hull fits there (else it hangs where it was left). (A boat left by
+        // its driver lies where it is.)
         let rest = Pose {
             pos: Vec3f {
                 y: rules::hull_floor(parts.terrain, vehicle.kind, vehicle.pose),
@@ -771,18 +815,28 @@ fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
             vehicle.pose = rest;
             vehicle.sequence = vehicle.sequence.wrapping_add(1);
         }
+    }
+    if a.seat == HELM {
         vehicle.speed_now = 0.0;
     }
     tracing::info!(char_id = cid, vehicle = vehicle.id, "vehicle left");
-    handlers::send_system_line(&mut *parts.server, cid, "You step down.");
+    handlers::send_system_line(
+        &mut *parts.server,
+        cid,
+        match vehicle.kind.medium {
+            Medium::Air => "You step down.",
+            Medium::Water => "You climb out into the water.",
+        },
+    );
 }
 
 /// End a vehicle: everyone aboard is set down at its set-down spot (asked
 /// again as it is used), the players who could see it are told it is gone,
-/// and it leaves the world. An owner whose deed went while they rode pays
-/// what a fall from the vehicle's height costs (nothing over water deep
-/// enough to catch one): they had it under them and let it go. Nobody else
-/// pays: a passenger lost nothing and could have ridden down.
+/// and it leaves the world. An owner whose deed went while they rode in the
+/// air pays what a fall from the vehicle's height costs (nothing over water
+/// deep enough to catch one): they had it under them and let it go. Nobody
+/// else pays: a passenger lost nothing and could have ridden down, and a
+/// boat is no height over anything.
 fn end_vehicle(
     parts: &mut VehicleParts<'_>,
     vid: EntityId,
@@ -797,7 +851,12 @@ fn end_vehicle(
     let spot = checked_set_down(terrain, vehicle.set_down);
     let name = &vehicle.kind.name;
     let middle = vehicle.pose.pos;
-    let height = vehicle.height_over_floor(terrain).max(0.0);
+    let in_the_air = vehicle.kind.medium == Medium::Air;
+    let height = if in_the_air {
+        vehicle.height_over_floor(terrain).max(0.0)
+    } else {
+        0.0
+    };
     let cushioned = terrain
         .water_level(middle.x, middle.z)
         .is_some_and(|level| {
@@ -817,7 +876,10 @@ fn end_vehicle(
             (Ending::PutAway, false) => {
                 Some(format!("The {name} is put away, and you are set down."))
             }
-            (Ending::DeedLost, true) => Some(format!("Your {name} is gone, and you fall!")),
+            (Ending::DeedLost, true) if in_the_air => {
+                Some(format!("Your {name} is gone, and you fall!"))
+            }
+            (Ending::DeedLost, true) => Some(format!("Your {name} is gone.")),
             (Ending::DeedLost, false) => Some(format!("The {name} is gone, and you are set down.")),
             (Ending::OwnerGone, _) => Some(format!(
                 "The {name}'s owner has left, and you are set down."
@@ -826,7 +888,7 @@ fn end_vehicle(
         if let Some(line) = line {
             handlers::send_system_line(&mut *parts.server, cid, &line);
         }
-        if why == Ending::DeedLost && cid == vehicle.owner {
+        if why == Ending::DeedLost && cid == vehicle.owner && in_the_air {
             movement::land(
                 &mut *parts.server,
                 cid,
@@ -962,7 +1024,7 @@ pub(in crate::world) fn step_vehicles(
             (Vec3f::ZERO, vehicle.pose.yaw)
         };
         let before = vehicle.pose;
-        vehicle.pose = rules::step_air(parts.terrain, vehicle.kind, before, dir, want_yaw, dt);
+        vehicle.pose = rules::step(parts.terrain, vehicle.kind, before, dir, want_yaw, dt);
         vehicle.sequence = vehicle.sequence.wrapping_add(1);
         vehicle.driver_ack = driver.last_move_seq;
         vehicle.speed_now = if dt > 0.0 {
@@ -970,11 +1032,15 @@ pub(in crate::world) fn step_vehicles(
         } else {
             0.0
         };
-        // The set-down spot follows the vehicle over ground a body may be
-        // put on, and stays where it was over anything else.
-        if let Some(spot) =
-            rules::landing_spot(parts.terrain, vehicle.pose.pos.x, vehicle.pose.pos.z)
-        {
+        // The set-down spot follows the vehicle over ground (under a boat,
+        // water) a body may be put on, and stays where it was over anything
+        // else.
+        if let Some(spot) = rules::set_down_spot(
+            parts.terrain,
+            vehicle.kind.medium,
+            vehicle.pose.pos.x,
+            vehicle.pose.pos.z,
+        ) {
             vehicle.set_down = spot;
         }
         // A vehicle that crossed into another AOI cell comes into view of
@@ -1094,8 +1160,8 @@ mod tests {
         });
     }
 
-    /// The boarding rule, in order: dead, flying, a fight, falling, swimming,
-    /// held, too soon.
+    /// The boarding rule, in order: dead, flying, a fight, falling, held,
+    /// too soon; and from the water, a boat alone.
     #[test]
     fn a_seat_is_refused_in_a_fight_and_taken_after_it() {
         let now = Instant::now();
@@ -1129,11 +1195,20 @@ mod tests {
         );
         conn.last_hostile_cast_at = None;
         conn.swimming = true;
-        assert!(
-            board_refusal(&conn, false, later).is_some(),
-            "no boarding from the water"
+        assert_eq!(
+            board_refusal(&conn, false, later),
+            None,
+            "a swimmer is refused by the kind, not by the rule for everyone"
         );
+        let kind = |id: &str| rules::kind(id).expect("a shipped kind");
+        assert_eq!(
+            water_refusal(&conn, kind("griffon")),
+            Some(FROM_WATER),
+            "nothing that flies is boarded from the water"
+        );
+        assert_eq!(water_refusal(&conn, kind("rowboat")), None, "a boat is");
         conn.swimming = false;
+        assert_eq!(water_refusal(&conn, kind("griffon")), None);
         conn.vertical = fall::harmless_drop(10.0);
         assert!(
             board_refusal(&conn, false, later).is_some(),

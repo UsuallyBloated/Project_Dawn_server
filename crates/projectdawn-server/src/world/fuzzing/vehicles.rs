@@ -6,17 +6,21 @@
 //! sections 3.4 to 3.8 and its exploit table).
 //!
 //! A voyage is built from bytes: a small basin round the town (fields, hills,
-//! crags with cliffs, pits under a lake, columns, crates, thin walls, decks
-//! and bridges), four players beside the town's middle, each with a deed
-//! (two of them a two-seater's) and one a GM, and a mob that hunts whoever
-//! the bytes say. Then the
+//! crags with cliffs, pits under a lake, a river down a channel into a pool,
+//! a lake north of the town, the lakes with a second still water a step
+//! lower in part of them, columns,
+//! crates, thin walls, decks and bridges, posts and thin walls standing in
+//! the water), four players beside the
+//! town's middle, each with a deed (one a two-seater's, one a rowboat's) and
+//! one a GM, and a mob that hunts whoever the bytes say. Then the
 //! players do what players and the world do, in any order: steer, use their
 //! deed, ask for a seat (a real vehicle or a made-up one, any seat number),
 //! ask to get off, send what a seat refuses, get hurt, die and come back,
 //! lose their deed, quit and come back, drop their link, get ported to
-//! beside a vehicle, take to the air as a GM. Now and then the soak puts a
-//! vehicle of a kind of its own under one of them: a long tall hull that
-//! turns slowly, and a thin one at the fastest a kind may be.
+//! beside a vehicle or to the water's edge, take to the air as a GM. Now
+//! and then the soak puts a vehicle of a kind of its own under one of them:
+//! a long tall hull that turns slowly, a thin one at the fastest a kind may
+//! be, a wide deep boat, and a boat as thin and as fast as a kind may be.
 //!
 //! Left to the bytes alone a hull seldom meets anything, so half the solids
 //! stand beside the town's middle, where the players begin, and a helm is
@@ -35,6 +39,18 @@
 //!   the ground allow; no part of its hull's inner half crossed a solid on
 //!   the way; with nobody at the helm, or a driver the server has not heard
 //!   from, it did not move;
+//! * a boat lies afloat by the soak's own reading: water a swimmer reaches
+//!   under its middle and every point its hull is read at, at least its
+//!   draft deep and no steeper than a boat rides, no step in the water under
+//!   it, its base its draft under the surface, nothing solid in it; it went
+//!   no further than its speed and the river's current allow, and with a
+//!   driver the server has not heard from only as far as the current carries
+//!   it; no stretch of its way longer than one piece of its step lay off
+//!   water it floats on, and its middle crossed no wall of water; it
+//!   appears only on such water within its owner's reach along a
+//!   clear run; a swimmer takes a seat aboard a boat and nothing else; and
+//!   whoever leaves one is in the water where it lay (afloat where it is
+//!   deep, on the bed where it is waded), unhurt;
 //! * seats and bodies agree: everyone aboard is in exactly one seat of a
 //!   vehicle that exists and holds them there, stands where that seat is,
 //!   neither falls, swims nor sits, is hurt by nothing, and would be saved
@@ -66,7 +82,8 @@ use crate::world::tick::{
     apply_vehicle_requests, relay_vehicles, set_down_the_dying, step_vehicles, summon_kind,
     VehicleParts, VehicleRequest,
 };
-use crate::world::vehicles::{self as rules, Pose, Vehicle, VehicleKind, HELM};
+use crate::world::vehicles::{self as rules, Medium, Pose, Vehicle, VehicleKind, HELM};
+use crate::world::water::{FLOAT_DRAFT, WATER_REACH};
 use crate::world::{
     VEHICLE_CHANGE_COOLDOWN, VEHICLE_COMBAT_LOCKOUT, VEHICLE_LAND_HEIGHT, VEHICLE_MAX_HEIGHT,
 };
@@ -80,14 +97,17 @@ use std::sync::OnceLock;
 const MAX_VOYAGE_TICKS: u32 = 900;
 /// How many players a voyage has.
 const N: usize = 4;
-/// The players, and the deed each may hold: two of them a two-seater's.
+/// The players, and the deed each may hold: one of them a two-seater's, and
+/// the last a rowboat's.
 const WHO: [ClientId; N] = [1, 2, 3, 4];
 const DEEDS: [&str; N] = [
     "res://data/loot/items/griffon_feather.tres",
     "res://data/loot/items/gyrocopter_key.tres",
     "res://data/loot/items/clockwork_ornithopter_key.tres",
-    "res://data/loot/items/gyrocopter_key.tres",
+    "res://data/loot/items/rowboat_oar.tres",
 ];
+/// Which player holds the boat's deed.
+const BOATMAN: usize = 3;
 /// The first player holds a second deed as well, in the next slot: one
 /// vehicle a player, however many deeds they carry. It is the two-seater's,
 /// which waits where it is left: stepped down from, it is a vehicle of
@@ -99,10 +119,14 @@ const EPS: f32 = 1e-3;
 /// rule's own slack for ground read on a slope), metres.
 const RISE: f32 = 0.05;
 
-/// Two kinds no deed names, for the soak alone: a long, tall hull that turns
-/// slowly and carries four, and a hull as thin as a body at the fastest a
+/// Four kinds no deed names, for the soak alone: a long, tall hull that
+/// turns slowly and carries four, a hull as thin as a body at the fastest a
 /// kind may be (four sweep pieces a tick: what a thin wall would be crossed
-/// by, if anything were).
+/// by, if anything were), a boat with circles off its centre line and a
+/// keel that grounds where a rowboat floats, and a boat as thin and as fast
+/// as the dart (what a post in the water, a spit of land or a step in the
+/// water would be crossed by, were only the end of a boat's step asked
+/// about).
 const SOAK_KINDS: &str = r#"
 [[vehicle]]
 id = "soak_barge"
@@ -127,6 +151,32 @@ boarding_reach = 1.0
 park_secs = 0
 hull = [[0.0, 0.0, 0.4]]
 seats = [[0.0, 0.0, 0.0]]
+
+[[vehicle]]
+id = "soak_scow"
+name = "Soak Scow"
+medium = "water"
+speed = 5.0
+turn_rate = 1.5
+top = 3.2
+draft = 0.9
+boarding_reach = 4.0
+park_secs = 5
+hull = [[-1.1, 0.0, 1.2], [1.1, 0.0, 1.2], [0.0, 1.8, 1.2]]
+seats = [[-1.1, 1.0, 0.0], [1.1, 1.0, 0.0], [0.0, 1.0, 1.8]]
+
+[[vehicle]]
+id = "soak_skiff"
+name = "Soak Skiff"
+medium = "water"
+speed = 40.0
+turn_rate = 20.0
+top = 2.3
+draft = 0.3
+boarding_reach = 4.0
+park_secs = 5
+hull = [[0.0, 0.0, 0.4]]
+seats = [[0.0, 0.3, 0.0]]
 "#;
 
 /// `PD_SOAK_TRACE=1` prints every vehicle's pose and its helm's steering
@@ -193,6 +243,30 @@ pub struct VoyageReport {
     pub across: u64,
     /// Askers struck down between their message and the step.
     pub struck: u64,
+    /// Boats that appeared on the water beside their owners.
+    pub launches: u64,
+    /// Ticks a boat moved under a driver's hand, ticks one asked to move was
+    /// held or turned aside, and ticks one was carried by the current alone
+    /// (its driver not heard from).
+    pub rowed: u64,
+    pub boat_held: u64,
+    pub drifted: u64,
+    /// Ticks a boat lay where a river runs.
+    pub on_a_river: u64,
+    /// Seats taken from the water.
+    pub swam_aboard: u64,
+    /// Bodies that left a boat into the water: by getting off, and by its
+    /// ending.
+    pub into_the_water: u64,
+    /// Ticks a boat's step was longer than one piece of it (tested more than
+    /// once on the way).
+    pub long_rows: u64,
+    /// Ticks a boat moved beside a step in still water (the level a hull's
+    /// length off its middle was another).
+    pub by_a_step: u64,
+    /// Ticks a boat moved with something standing in the water within two
+    /// lengths of it.
+    pub by_a_pile: u64,
 }
 
 impl VoyageReport {
@@ -224,6 +298,16 @@ impl VoyageReport {
         self.perched += o.perched;
         self.across += o.across;
         self.struck += o.struck;
+        self.launches += o.launches;
+        self.rowed += o.rowed;
+        self.boat_held += o.boat_held;
+        self.drifted += o.drifted;
+        self.on_a_river += o.on_a_river;
+        self.swam_aboard += o.swam_aboard;
+        self.into_the_water += o.into_the_water;
+        self.long_rows += o.long_rows;
+        self.by_a_step += o.by_a_step;
+        self.by_a_pile += o.by_a_pile;
     }
 }
 
@@ -242,13 +326,21 @@ fn give_deeds(conn: &mut PerConnection, who: usize) {
 
 /// A basin round the town: a grid of eight to fourteen cells of 5 or 10 m,
 /// centred on the origin (the flight map and the landable ground are read
-/// from there), flat round its middle, shaped one of five ways further out,
-/// with solids on it and, where it has pits, a lake over them.
+/// from there), flat round its middle, shaped one of seven ways further out,
+/// with solids on it and, where it has pits, a lake over them; the sixth is
+/// a river country (`river_country`) and the seventh a lake country
+/// (`lake_country`).
 fn draw_basin(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Terrain> {
     let half = u.int_in_range(4..=7usize)?;
     let grid = half * 2;
     let cell = *u.choose(&[5.0f32, 10.0])?;
-    let style = u.int_in_range(0..=4u8)?;
+    // (Two chances in eight of a river country and one of a lake country:
+    // the waters a boat is launched on within a walk of the town.)
+    let style = match u.int_in_range(0..=7u8)? {
+        6 => 5,
+        7 => 6,
+        s => s,
+    };
     let n = grid + 1;
     let mut heights = Vec::with_capacity(n * n);
     for iz in 0..n {
@@ -278,6 +370,24 @@ fn draw_basin(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Terrain> {
                             0.0
                         }
                     }
+                    // A river country: a channel across the basin north of
+                    // the town, two rows of bed with a bank either side.
+                    5 => {
+                        if iz == half + 2 || iz == half + 3 {
+                            RIVER_BED
+                        } else {
+                            0.0
+                        }
+                    }
+                    // A lake country: the ground north of the town dug out
+                    // from side to side, a bank all round it.
+                    6 => {
+                        if iz >= half + 2 && iz < grid && ix >= 1 && ix < grid {
+                            LAKE_BED
+                        } else {
+                            0.0
+                        }
+                    }
                     // Anything.
                     _ => f32::from(u.int_in_range(-12..=40i8)?) * 0.5,
                 }
@@ -288,19 +398,191 @@ fn draw_basin(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Terrain> {
         .map_err(|_| arbitrary::Error::IncorrectFormat)?;
     let obstacles = draw_scenery(u, &terrain)?;
     let terrain = terrain.with_obstacles(Arc::new(obstacles));
+    if style == 5 {
+        return river_country(u, terrain, half, cell);
+    }
+    if style == 6 {
+        return lake_country(u, terrain, half, cell);
+    }
     if !u.ratio(1u8, 2u8)? {
         return Ok(terrain);
     }
     // A lake over every bit of ground lower than a little under the town's.
     let extent = grid as f32 * cell;
-    let water = Water {
+    let level = *u.choose(&[-0.5f32, -1.0, -2.5])?;
+    let mut list = Vec::with_capacity(2);
+    // Three lakes in four have a tarn in them: a second still water,
+    // written first (so it decides the water where both reach), lower by a
+    // step a hull rides over or by one no hull may lie across, its reach
+    // ending inside the basin: a wall of water where it does.
+    if u.ratio(3u8, 4u8)? {
+        let (x, z) = draw_point(u, &terrain)?;
+        list.push(Water {
+            name: "the soak's tarn".into(),
+            center: [x, z],
+            level: level - *u.choose(&[0.15f32, 0.4, 0.6, 1.2])?,
+            radius: *u.choose(&[6.0f32, 10.0, 16.0, 25.0])?,
+        });
+    }
+    list.push(Water {
         name: "the soak's lake".into(),
         center: [0.0, 0.0],
-        level: *u.choose(&[-0.5f32, -1.0, -2.5])?,
+        level,
         radius: extent * 4.0 + 100.0,
+    });
+    let waters = Waters::new(list).map_err(|_| arbitrary::Error::IncorrectFormat)?;
+    let terrain = with_piles(u, terrain.with_waters(Arc::new(waters)))?;
+    let dry = tops_out_of_the_water(&terrain);
+    Ok(terrain.with_obstacles(Arc::new(dry)))
+}
+
+/// The same ground with up to three thin things standing in water deep
+/// enough to float a boat: posts and thin walls from under the bed to well
+/// over any hull. What a fast boat's step would carry it across, were only
+/// its end asked about.
+fn with_piles(u: &mut arbitrary::Unstructured, terrain: Terrain) -> arbitrary::Result<Terrain> {
+    let count = *u.choose(&[0usize, 1, 2, 3])?;
+    if count == 0 {
+        return Ok(terrain);
+    }
+    // The water at least half a metre deep, 2.5 m apart.
+    let (min_x, min_z) = terrain.min_corner();
+    let extent = terrain.grid_size() as f32 * terrain.cell_size();
+    let steps = (extent / 2.5) as usize;
+    let mut deep = Vec::new();
+    for iz in 0..=steps {
+        for ix in 0..=steps {
+            let (x, z) = (min_x + ix as f32 * 2.5, min_z + iz as f32 * 2.5);
+            if terrain
+                .water_level(x, z)
+                .is_some_and(|level| level - terrain.ground(x, z) >= 0.5)
+            {
+                deep.push((x, z));
+            }
+        }
+    }
+    if deep.is_empty() {
+        return Ok(terrain);
+    }
+    let obstacles = terrain.obstacles();
+    let mut prisms: Vec<Prism> = (0..obstacles.len())
+        .filter_map(|i| obstacles.prism(i))
+        .collect();
+    for _ in 0..count {
+        let (x, z) = deep[u.choose_index(deep.len())?];
+        let Some(level) = terrain.water_level(x, z) else {
+            continue;
+        };
+        // (A wall a tenth of a metre through: thinner than the gap two
+        // pieces of a fast hull's step would leave, were they any longer.)
+        let (half_x, half_z) = match u.int_in_range(0..=2u8)? {
+            0 => (0.15, 0.15),
+            1 => (0.05, 2.0),
+            _ => (2.0, 0.05),
+        };
+        let (low, _) = ground_under(&terrain, x - half_x, z - half_z, x + half_x, z + half_z);
+        let (base, top) = (low - 1.0, level + 5.0);
+        prisms.push(if half_x == half_z {
+            Prism::round(x, z, half_x, 6, base, top)
+        } else {
+            Prism::rect(x - half_x, z - half_z, x + half_x, z + half_z, base, top)
+        });
+    }
+    Ok(match Obstacles::from_prisms(&prisms) {
+        Ok(obstacles) => terrain.with_obstacles(Arc::new(obstacles)),
+        Err(_) => terrain,
+    })
+}
+
+/// How deep the lake country's lake is dug, m.
+const LAKE_BED: f32 = -4.0;
+
+/// The lake country's water: a lake over the dug ground north of the town
+/// and, three times in four, a tarn written first (so it decides the water
+/// where both reach) whose reach ends part of the way across the lake, a
+/// step lower: a wall of water across it, small enough for a hull to ride
+/// over or one no hull may lie across.
+fn lake_country(
+    u: &mut arbitrary::Unstructured,
+    terrain: Terrain,
+    half: usize,
+    cell: f32,
+) -> arbitrary::Result<Terrain> {
+    let reach = half as f32 * cell;
+    let level = *u.choose(&[-0.5f32, -1.0])?;
+    let mut list = Vec::with_capacity(2);
+    if u.ratio(3u8, 4u8)? {
+        list.push(Water {
+            name: "the soak's tarn".into(),
+            center: [
+                reach * *u.choose(&[-0.6f32, 0.0, 0.6, 1.0])?,
+                reach * *u.choose(&[0.4f32, 0.7, 1.0])?,
+            ],
+            level: level - *u.choose(&[0.15f32, 0.4, 0.6, 1.2])?,
+            radius: *u.choose(&[5.0f32, 8.0, 12.0, 20.0])?,
+        });
+    }
+    list.push(Water {
+        name: "the soak's lake".into(),
+        center: [0.0, 0.0],
+        level,
+        radius: reach * 8.0 + 100.0,
+    });
+    let waters = Waters::new(list).map_err(|_| arbitrary::Error::IncorrectFormat)?;
+    let terrain = with_piles(u, terrain.with_waters(Arc::new(waters)))?;
+    let dry = tops_out_of_the_water(&terrain);
+    Ok(terrain.with_obstacles(Arc::new(dry)))
+}
+
+/// How deep the river country's channel is dug, m.
+const RIVER_BED: f32 = -3.5;
+
+/// The river country's water: a river down the channel from its west end
+/// into a pool at its east end, its surface under the banks all the way (so
+/// the town stays dry). Half of them run gently from end to end; the others
+/// have a rapid north of the town that no boat lies on, with a level reach
+/// above it and below it.
+fn river_country(
+    u: &mut arbitrary::Unstructured,
+    terrain: Terrain,
+    half: usize,
+    cell: f32,
+) -> arbitrary::Result<Terrain> {
+    let reach = half as f32 * cell;
+    let z = 2.5 * cell;
+    let rapid = u.ratio(1u8, 2u8)?;
+    let speed = *u.choose(&[0.0f32, 0.5, 1.0, 1.3])?;
+    let (west, pool) = if rapid {
+        (-0.3f32, -1.6f32)
+    } else {
+        (-0.5, -0.9)
     };
-    let waters = Waters::new(vec![water]).map_err(|_| arbitrary::Error::IncorrectFormat)?;
-    let terrain = terrain.with_waters(Arc::new(waters));
+    let point = |x: f32, level: f32| RiverPoint {
+        at: [x, z],
+        level,
+        speed,
+    };
+    let mut points = vec![point(-reach + cell, west)];
+    if rapid {
+        points.push(point(-4.0, west - 0.05));
+        points.push(point(4.0, pool + 0.05));
+    }
+    points.push(point(reach - 2.0 * cell, pool));
+    let water = Water {
+        name: "the soak's pool".into(),
+        center: [reach - 2.0 * cell, z],
+        level: pool,
+        radius: 2.0 * cell,
+    };
+    let river = River {
+        name: "the soak's river".into(),
+        width: *u.choose(&[20.0f32, 24.0])?,
+        points,
+    };
+    let waters = Waters::new(vec![water])
+        .and_then(|w| w.with_rivers(vec![river]))
+        .map_err(|_| arbitrary::Error::IncorrectFormat)?;
+    let terrain = with_piles(u, terrain.with_waters(Arc::new(waters)))?;
     let dry = tops_out_of_the_water(&terrain);
     Ok(terrain.with_obstacles(Arc::new(dry)))
 }
@@ -565,6 +847,107 @@ fn is_landing(terrain: &Terrain, p: Vec3f) -> bool {
         && terrain.flight_map().landable(p.x, p.z)
 }
 
+/// Where a body leaving a boat over (x, z) is put, by the soak's own reading
+/// of the design: in the water there, at the floating height where it is
+/// deep enough to swim and on the bed where it is waded; nowhere where there
+/// is no water, no room for a body, or water no swimmer reaches from the
+/// town.
+fn water_spot_at(terrain: &Terrain, x: f32, z: f32) -> Option<Vec3f> {
+    let ground = terrain.ground(x, z);
+    let float = terrain.water_level(x, z)? - FLOAT_DRAFT;
+    let y = if ground < float { float } else { ground };
+    (terrain
+        .obstacles()
+        .is_free_at(P2::new(x, z), BODY_RADIUS, Span::in_air(y))
+        && terrain.flight_map().landable(x, z))
+    .then_some(Vec3f { x, y, z })
+}
+
+/// Whether still water at another level lies `off` metres from (x, z) along
+/// either axis: a step in the water (a river's fall is not one; where a
+/// river runs, its grade says so).
+fn water_step_near(terrain: &Terrain, x: f32, z: f32, off: f32) -> bool {
+    let still = |x: f32, z: f32| {
+        terrain
+            .water_level(x, z)
+            .filter(|_| terrain.water_grade(x, z) == 0.0)
+    };
+    let Some(here) = still(x, z) else {
+        return false;
+    };
+    [(off, 0.0), (-off, 0.0), (0.0, off), (0.0, -off)]
+        .iter()
+        .any(|(dx, dz)| still(x + dx, z + dz).is_some_and(|there| (there - here).abs() > 0.1))
+}
+
+/// Whether `p` is such a spot.
+fn is_water_spot(terrain: &Terrain, p: Vec3f) -> bool {
+    water_spot_at(terrain, p.x, p.z).is_some_and(|spot| (p.y - spot.y).abs() <= EPS)
+}
+
+/// Whether a body leaving a vehicle of this medium may be put at `p`: on
+/// the ground from the air, in the water from a boat, and never the other
+/// way about.
+fn fits(terrain: &Terrain, medium: Medium, p: Vec3f) -> bool {
+    match medium {
+        Medium::Air => is_landing(terrain, p),
+        Medium::Water => is_water_spot(terrain, p),
+    }
+}
+
+/// The level of the water at (x, z) when a boat of this kind floats on it,
+/// by the soak's own reading of the design: water a swimmer reaches from
+/// the town, at least the kind's draft deep and no steeper than a boat
+/// rides.
+fn floats_on(terrain: &Terrain, kind: &VehicleKind, x: f32, z: f32) -> Option<f32> {
+    let level = terrain.water_level(x, z)?;
+    (level - terrain.ground(x, z) >= kind.draft
+        && terrain.water_grade(x, z) <= rules::BOAT_MAX_GRADE
+        && terrain.flight_map().landable(x, z))
+    .then_some(level)
+}
+
+/// Whether a boat may lie at `pose`, by the soak's own reading of the
+/// design: under its middle and every point its hull is read at there is
+/// water a swimmer reaches from the town, at least its draft deep and no
+/// steeper than a boat rides; no part of the hull lies across a step in the
+/// water; its base is its draft under the surface at its middle; and nothing
+/// solid is in it from its base to its top.
+fn is_afloat(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> bool {
+    let read = |x: f32, z: f32| floats_on(terrain, kind, x, z);
+    let Some(middle) = read(pose.pos.x, pose.pos.z) else {
+        return false;
+    };
+    if (pose.pos.y - (middle - kind.draft)).abs() > EPS {
+        return false;
+    }
+    for c in &kind.hull {
+        let (x, z) = circle_at(pose, c.x, c.z);
+        for (sx, sz) in [
+            (x, z),
+            (x + c.r, z),
+            (x - c.r, z),
+            (x, z + c.r),
+            (x, z - c.r),
+        ] {
+            let Some(level) = read(sx, sz) else {
+                return false;
+            };
+            let far = ((sx - pose.pos.x).powi(2) + (sz - pose.pos.z).powi(2)).sqrt();
+            let step = rules::WATER_LEVEL_TOLERANCE + rules::BOAT_MAX_GRADE * far;
+            if (level - middle).abs() > step + EPS {
+                return false;
+            }
+        }
+        for span in kind.spans(pose.pos.y) {
+            if !terrain.obstacles().is_free_at(P2::new(x, z), c.r, span) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The highest floor under a hull's sample points, as the design has it: the
 /// ground, a standable top at or under the hull's base, or the water's
 /// surface.
@@ -644,6 +1027,23 @@ struct Voyage {
     soak_summons: Vec<(ClientId, &'static VehicleKind)>,
     /// Where a player who left the world was saved.
     saved: [Option<Vec3f>; N],
+    /// The basin's water a swimmer reaches, as points 2.5 m apart: where a
+    /// port to the water goes.
+    wet: Vec<(f32, f32)>,
+    /// Those of them beside a step in the water (still water at another
+    /// level 2.5 m off), each with its own level; and those with something
+    /// standing in the water or over it within five metres. A port to the
+    /// water goes to one of the first a third of the time and to one of the
+    /// second a sixth (left to chance, a boat seldom meets either), and a
+    /// boat's helm is now and then sent across the nearest step.
+    steps: Vec<(f32, f32, f32)>,
+    by_piles: Vec<(f32, f32)>,
+    /// Where the solids that stand in the water or over it have their
+    /// middles.
+    piles: Vec<(f32, f32)>,
+    /// The tarn, where the basin has one: its middle and how far it
+    /// reaches. Its wall of water is a circle, so it faces every way.
+    tarn: Option<(f32, f32, f32)>,
     /// The soak's own books: when it last hurt each player, when each last
     /// changed seat in a way the wait counts, and since when each vehicle
     /// has stood empty.
@@ -889,15 +1289,18 @@ impl Voyage {
         })
     }
 
-    /// A body that left a vehicle: on the ground, at a landing spot, at `at`.
-    fn judge_set_down(&self, cid: ClientId, at: Vec3f, why: &str) {
+    /// A body that left a vehicle: at `at`, which is a landing spot on the
+    /// ground for one that left the air and a spot in the water for one that
+    /// left a boat.
+    fn judge_set_down(&self, cid: ClientId, at: Vec3f, why: &str, medium: Medium) {
         let Some(conn) = self.connections.get(&cid) else {
             return;
         };
         let p = conn.pos;
         assert!(
-            is_landing(&self.terrain, p),
-            "player {cid} was put at {p:?}, which is no place to set a body down ({why}), {}",
+            fits(&self.terrain, medium, p),
+            "player {cid} was put at {p:?}, which is no place to set a body down from \
+             {medium:?} ({why}), {}",
             self.what()
         );
         assert!(
@@ -935,9 +1338,17 @@ impl Voyage {
                 (None, None) => {}
                 (Some(a), Some(b)) if a == b => {}
                 (None, Some((vid, seat))) => {
-                    // A seat taken from the ground.
+                    // A seat taken from the ground, or a boat's from the water.
+                    let from_water = self
+                        .vehicles
+                        .get(&vid)
+                        .is_some_and(|v| v.kind.medium == Medium::Water);
                     assert!(
-                        was.alive && !was.flying && !was.airborne && !was.swimming && !was.hunted,
+                        was.alive
+                            && !was.flying
+                            && !was.airborne
+                            && !was.hunted
+                            && (!was.swimming || from_water),
                         "player {cid} took a seat dead, flying, falling, swimming or hunted, {}",
                         self.what()
                     );
@@ -971,21 +1382,60 @@ impl Voyage {
                                 "a vehicle appeared with no deed used, {}",
                                 self.what()
                             );
-                            let under = Vec3f {
-                                y: terrain.ground(was.pos.x, was.pos.z),
-                                ..was.pos
-                            };
-                            assert!(
-                                is_landing(terrain, under),
-                                "a vehicle appeared over {under:?}, where nobody may be set down, {}",
-                                self.what()
-                            );
-                            assert!(
-                                (vehicle.pose.pos.x - was.pos.x).abs() <= EPS
-                                    && (vehicle.pose.pos.z - was.pos.z).abs() <= EPS,
-                                "a vehicle appeared away from its owner, {}",
-                                self.what()
-                            );
+                            match vehicle.kind.medium {
+                                Medium::Air => {
+                                    let under = Vec3f {
+                                        y: terrain.ground(was.pos.x, was.pos.z),
+                                        ..was.pos
+                                    };
+                                    assert!(
+                                        is_landing(terrain, under),
+                                        "a vehicle appeared over {under:?}, where nobody may be \
+                                         set down, {}",
+                                        self.what()
+                                    );
+                                    assert!(
+                                        (vehicle.pose.pos.x - was.pos.x).abs() <= EPS
+                                            && (vehicle.pose.pos.z - was.pos.z).abs() <= EPS,
+                                        "a vehicle appeared away from its owner, {}",
+                                        self.what()
+                                    );
+                                }
+                                Medium::Water => {
+                                    // On the water, afloat, in its owner's
+                                    // reach along a clear run: the owner is
+                                    // seated at once, so a berth across a
+                                    // wall would be a way through it.
+                                    let (kind, pose) = (vehicle.kind, vehicle.pose);
+                                    assert!(
+                                        is_afloat(terrain, kind, pose),
+                                        "a boat appeared at {pose:?}, where none floats, {}",
+                                        self.what()
+                                    );
+                                    assert!(
+                                        hull_gap(kind, pose, was.pos) <= kind.boarding_reach + EPS,
+                                        "a boat appeared {:.2} m from its owner (the reach is \
+                                         {}), {}",
+                                        hull_gap(kind, pose, was.pos),
+                                        kind.boarding_reach,
+                                        self.what()
+                                    );
+                                    assert!(
+                                        kind.hull.iter().any(|c| {
+                                            let (x, z) = circle_at(pose, c.x, c.z);
+                                            terrain.obstacles().run_clear_at(
+                                                P2::of(was.pos),
+                                                P2::new(x, z),
+                                                BODY_RADIUS,
+                                                Span::on_foot(was.pos.y),
+                                            )
+                                        }),
+                                        "a boat appeared across a wall from its owner, {}",
+                                        self.what()
+                                    );
+                                    self.report.launches += 1;
+                                }
+                            }
                             self.report.summons += 1;
                         }
                         Some(v) => {
@@ -1025,6 +1475,9 @@ impl Voyage {
                                 self.what()
                             );
                             self.report.boards += 1;
+                            if was.swimming {
+                                self.report.swam_aboard += 1;
+                            }
                         }
                     }
                     changed.push(who);
@@ -1060,12 +1513,25 @@ impl Voyage {
                             "player {cid} left a seat nobody asked them out of, {}",
                             self.what()
                         );
-                        assert!(
-                            height <= VEHICLE_LAND_HEIGHT + EPS,
-                            "player {cid} got off {height:.2} m up, {}",
-                            self.what()
-                        );
-                        self.judge_set_down(cid, v.pose.pos, "got off");
+                        match v.kind.medium {
+                            Medium::Air => {
+                                assert!(
+                                    height <= VEHICLE_LAND_HEIGHT + EPS,
+                                    "player {cid} got off {height:.2} m up, {}",
+                                    self.what()
+                                );
+                                self.judge_set_down(cid, v.pose.pos, "got off", Medium::Air);
+                            }
+                            Medium::Water => {
+                                // Into the water where the boat lies; where
+                                // no body can be put there (a rock under the
+                                // hull), at the boat's set-down spot.
+                                let at = water_spot_at(terrain, v.pose.pos.x, v.pose.pos.z)
+                                    .unwrap_or(v.set_down);
+                                self.judge_set_down(cid, at, "climbed out", Medium::Water);
+                                self.report.into_the_water += 1;
+                            }
+                        }
                         self.report.disembarks += 1;
                     } else {
                         // Put away under them by its owner's deed.
@@ -1086,7 +1552,8 @@ impl Voyage {
                             .iter()
                             .find(|(_, c)| c.aboard == Some((vid, HELM)))
                             .map(|(at_helm, _)| *at_helm);
-                        if owner_aboard
+                        if v.kind.medium == Medium::Air
+                            && owner_aboard
                             && helm.is_none_or(|at_helm| at_helm == v.owner)
                             && !boarded_by_others.contains(&vid)
                         {
@@ -1102,8 +1569,11 @@ impl Voyage {
                         // (Someone who stepped down in the same tick is under
                         // the vehicle, which is its set-down spot when it is
                         // low over one.)
-                        self.judge_set_down(cid, v.set_down, "put away");
+                        self.judge_set_down(cid, v.set_down, "put away", v.kind.medium);
                         self.report.set_down += 1;
+                        if v.kind.medium == Medium::Water {
+                            self.report.into_the_water += 1;
+                        }
                     }
                     changed.push(who);
                 }
@@ -1156,8 +1626,11 @@ impl Voyage {
                     let Some(v) = mid_v.get(&vid) else {
                         panic!("player {cid} was aboard nothing, {}", self.what());
                     };
-                    self.judge_set_down(cid, v.set_down, "the vehicle ended");
+                    self.judge_set_down(cid, v.set_down, "the vehicle ended", v.kind.medium);
                     self.report.set_down += 1;
+                    if v.kind.medium == Medium::Water {
+                        self.report.into_the_water += 1;
+                    }
                     // Only an owner whose deed went while they rode pays, and
                     // only what the height costs (nothing over water deep
                     // enough to catch a fall).
@@ -1227,34 +1700,57 @@ impl Voyage {
         for (vid, vehicle) in &self.vehicles {
             let kind = vehicle.kind;
             let pose = vehicle.pose;
-            assert!(
-                rules::air_pose_ok(terrain, kind, pose),
-                "vehicle {vid} is where no vehicle may be ({}), {}",
-                why_no_pose(terrain, kind, pose),
-                self.what()
-            );
             let floor = floor_under(terrain, kind, pose);
-            assert!(
-                pose.pos.y + EPS >= floor,
-                "vehicle {vid} is under its floor ({floor}), {}",
-                self.what()
-            );
+            match kind.medium {
+                Medium::Air => {
+                    assert!(
+                        rules::air_pose_ok(terrain, kind, pose),
+                        "vehicle {vid} is where no vehicle may be ({}), {}",
+                        why_no_pose(terrain, kind, pose),
+                        self.what()
+                    );
+                    assert!(
+                        pose.pos.y + EPS >= floor,
+                        "vehicle {vid} is under its floor ({floor}), {}",
+                        self.what()
+                    );
+                }
+                Medium::Water => {
+                    let (x, z) = (pose.pos.x, pose.pos.z);
+                    assert!(
+                        is_afloat(terrain, kind, pose) && rules::water_pose_ok(terrain, kind, pose),
+                        "boat {vid} is where no boat floats (under its middle: water at {:?} \
+                         over ground at {}, falling {} in 1), {}",
+                        terrain.water_level(x, z),
+                        terrain.ground(x, z),
+                        terrain.water_grade(x, z),
+                        self.what()
+                    );
+                }
+            }
             assert!(
                 pose.pos.y <= FLY_CEILING + EPS,
                 "vehicle {vid} is over the zone's ceiling, {}",
                 self.what()
             );
             assert!(
-                is_landing(terrain, vehicle.set_down),
+                fits(terrain, kind.medium, vehicle.set_down),
                 "vehicle {vid}'s set-down spot {:?} is no place to set a body down, {}",
                 vehicle.set_down,
                 self.what()
             );
-            let under = terrain.ground_vec(pose.pos);
+            // Over a spot a body may be set down on (the ground under a
+            // flier, the water under a boat's middle), that spot is its
+            // set-down spot.
+            let under = match kind.medium {
+                Medium::Air => {
+                    Some(terrain.ground_vec(pose.pos)).filter(|u| is_landing(terrain, *u))
+                }
+                Medium::Water => water_spot_at(terrain, pose.pos.x, pose.pos.z),
+            };
             assert!(
-                !is_landing(terrain, under)
-                    || ((vehicle.set_down.x - under.x).abs() <= EPS
-                        && (vehicle.set_down.z - under.z).abs() <= EPS),
+                under.is_none_or(|u| (vehicle.set_down.x - u.x).abs() <= EPS
+                    && (vehicle.set_down.z - u.z).abs() <= EPS),
                 "vehicle {vid} is over a spot a body may be set down on, and its set-down \
                  spot is {:?}, {}",
                 vehicle.set_down,
@@ -1302,10 +1798,11 @@ impl Voyage {
                     self.what()
                 );
             }
-            if pose.pos.y - floor > VEHICLE_LAND_HEIGHT {
+            let boat = kind.medium == Medium::Water;
+            if !boat && pose.pos.y - floor > VEHICLE_LAND_HEIGHT {
                 self.report.high += 1;
             }
-            if terrain.water_level(pose.pos.x, pose.pos.z).is_some() {
+            if !boat && terrain.water_level(pose.pos.x, pose.pos.z).is_some() {
                 self.report.over_water += 1;
             }
 
@@ -1322,12 +1819,38 @@ impl Voyage {
                 .find(|(_, c)| c.aboard == Some((*vid, HELM)))
                 .map(|(cid, c)| (*cid, *c));
             let reach = kind.speed * dt;
+            // How far the river carries a boat in a tick, from where the
+            // step found it; nothing in the air and on still water.
+            let drift = if boat {
+                let (cx, cz) = terrain.current(from.pos.x, from.pos.z);
+                (cx * cx + cz * cz).sqrt() * dt
+            } else {
+                0.0
+            };
+            if boat && drift > 0.0 {
+                self.report.on_a_river += 1;
+            }
+            let flat =
+                ((pose.pos.x - from.pos.x).powi(2) + (pose.pos.z - from.pos.z).powi(2)).sqrt();
             match driver {
                 None => assert!(
                     !moved,
                     "vehicle {vid} moved with nobody at its helm, from {from:?}, {}",
                     self.what()
                 ),
+                Some((_, d)) if !d.fresh && boat => {
+                    // Not rowed: the current alone carries it, and it does
+                    // not turn.
+                    assert!(
+                        flat <= drift + EPS && (pose.yaw - from.yaw).abs() <= 1e-6,
+                        "boat {vid} went {flat:.3} m with a driver the server has not heard \
+                         from (the current carries it {drift:.3}), from {from:?}, {}",
+                        self.what()
+                    );
+                    if flat > 1e-6 {
+                        self.report.drifted += 1;
+                    }
+                }
                 Some((_, d)) if !d.fresh => {
                     // Not steered: it holds, but for coming down under a
                     // ceiling the ground fell away from.
@@ -1351,6 +1874,9 @@ impl Voyage {
                         .unwrap_or(Vec3f::ZERO);
                     if moved {
                         self.report.flown += 1;
+                        if boat {
+                            self.report.rowed += 1;
+                        }
                         if kind.id.starts_with("soak_") {
                             self.report.long_hulls += 1;
                         }
@@ -1361,19 +1887,24 @@ impl Voyage {
                             self.report.carried += 1;
                         }
                     }
-                    let flat = ((pose.pos.x - from.pos.x).powi(2)
-                        + (pose.pos.z - from.pos.z).powi(2))
-                    .sqrt();
-                    if wanted.length() > 0.01 && flat < wanted.length().min(1.0) * reach * 0.5 {
+                    // (A boat reads no climb or dive in what is asked.)
+                    let asked = if boat {
+                        (wanted.x * wanted.x + wanted.z * wanted.z).sqrt()
+                    } else {
+                        wanted.length()
+                    };
+                    if asked > 0.01 && flat < asked.min(1.0) * reach * 0.5 {
                         self.report.held += 1;
+                        if boat {
+                            self.report.boat_held += 1;
+                        }
                     }
                 }
             }
-            let flat =
-                ((pose.pos.x - from.pos.x).powi(2) + (pose.pos.z - from.pos.z).powi(2)).sqrt();
             assert!(
-                flat <= reach + EPS,
-                "vehicle {vid} went {flat:.3} m in a tick; its speed allows {reach:.3}, {}",
+                flat <= reach + drift + EPS,
+                "vehicle {vid} went {flat:.3} m in a tick; its speed allows {reach:.3} and the \
+                 current {drift:.3}, {}",
                 self.what()
             );
             let turn = rules::wrap_angle(pose.yaw - from.yaw);
@@ -1383,20 +1914,115 @@ impl Voyage {
                 self.what()
             );
             let rise = pose.pos.y - from.pos.y;
-            assert!(
-                rise <= reach + RISE + EPS && rise >= -reach - EPS,
-                "vehicle {vid} rose {rise:.3} m in a tick; its speed allows {reach:.3}, {}",
-                self.what()
-            );
-            // Its ceiling is a height over the floor under it: it is under
-            // that, or was over it already (the ground fell away) and has
-            // not climbed.
-            assert!(
-                pose.pos.y <= (floor + VEHICLE_MAX_HEIGHT).max(from.pos.y) + EPS,
-                "vehicle {vid} climbed over its ceiling ({} over its floor), {}",
-                pose.pos.y - floor,
-                self.what()
-            );
+            if boat {
+                // A boat's height is the water's: it rides down a gentle
+                // reach and over a small step, and never up or down a wall
+                // of water (a hull that crosses a step has had part of
+                // itself on each side of it). Each piece of its step may
+                // ride a small step from the piece before it; how many
+                // pieces, from how far the hull went and turned (one more
+                // where that lies on the line between two counts).
+                let length = kind
+                    .hull
+                    .iter()
+                    .map(|c| (c.x * c.x + c.z * c.z).sqrt() + c.r)
+                    .fold(0.0, f32::max);
+                let thinnest = kind.hull.iter().map(|c| c.r).fold(f32::INFINITY, f32::min);
+                let swept = flat + (length - thinnest).max(0.0) * turn.abs();
+                let pieces = (swept / (rules::SWEEP_PIECE * thinnest) + 1e-3)
+                    .ceil()
+                    .clamp(1.0, rules::MAX_SWEEP_PIECES as f32);
+                let most = pieces * rules::WATER_LEVEL_TOLERANCE
+                    + rules::BOAT_MAX_GRADE * (flat + length)
+                    + EPS;
+                assert!(
+                    rise.abs() <= most,
+                    "boat {vid} rose {rise:.3} m in a tick; the water allows {most:.3}, {}",
+                    self.what()
+                );
+            } else {
+                assert!(
+                    rise <= reach + RISE + EPS && rise >= -reach - EPS,
+                    "vehicle {vid} rose {rise:.3} m in a tick; its speed allows {reach:.3}, {}",
+                    self.what()
+                );
+                // Its ceiling is a height over the floor under it: it is
+                // under that, or was over it already (the ground fell away)
+                // and has not climbed.
+                assert!(
+                    pose.pos.y <= (floor + VEHICLE_MAX_HEIGHT).max(from.pos.y) + EPS,
+                    "vehicle {vid} climbed over its ceiling ({} over its floor), {}",
+                    pose.pos.y - floor,
+                    self.what()
+                );
+            }
+            if boat && moved {
+                // No stretch of its way longer than one piece of its step
+                // lay off water it floats on: a step is tested in pieces no
+                // longer than `SWEEP_PIECE` of its smallest radius, and at
+                // each the hull's middle is on such water. Read along the
+                // straight line its middle took.
+                let thinnest = kind.hull.iter().map(|c| c.r).fold(f32::INFINITY, f32::min);
+                let piece = rules::SWEEP_PIECE * thinnest;
+                let samples = 64u8;
+                let spacing = flat / f32::from(samples);
+                let (mut run, mut longest) = (0u32, 0u32);
+                // Nor did its middle cross a wall of water: from one point
+                // of the way on water it floats on to the next such point,
+                // the surface is no further up or down than a hull rides
+                // over.
+                let mut last: Option<(f32, u8)> = None;
+                for k in 0..=samples {
+                    let f = f32::from(k) / f32::from(samples);
+                    let x = from.pos.x + (pose.pos.x - from.pos.x) * f;
+                    let z = from.pos.z + (pose.pos.z - from.pos.z) * f;
+                    let Some(level) = floats_on(terrain, kind, x, z) else {
+                        run += 1;
+                        longest = longest.max(run);
+                        continue;
+                    };
+                    run = 0;
+                    if let Some((before, at)) = last {
+                        let apart = spacing * f32::from(k - at);
+                        let step = rules::WATER_LEVEL_TOLERANCE + rules::BOAT_MAX_GRADE * apart;
+                        assert!(
+                            (level - before).abs() <= step + EPS,
+                            "boat {vid}'s middle crossed a step of {:.2} m in the water between \
+                             {from:?} and {pose:?}, {}",
+                            level - before,
+                            self.what()
+                        );
+                    }
+                    last = Some((level, k));
+                }
+                let crossed = longest.saturating_sub(1) as f32 * spacing;
+                assert!(
+                    crossed <= piece + EPS,
+                    "boat {vid} went over {crossed:.2} m that floats no boat, between {from:?} \
+                     and {pose:?}; its step is tested every {piece:.2} m, {}",
+                    self.what()
+                );
+                if flat > piece {
+                    self.report.long_rows += 1;
+                }
+                let length = kind
+                    .hull
+                    .iter()
+                    .map(|c| (c.x * c.x + c.z * c.z).sqrt() + c.r)
+                    .fold(0.0, f32::max);
+                // (A hull's length off its middle, and a little: where the
+                // rule about a step in the water begins to bite.)
+                if water_step_near(terrain, pose.pos.x, pose.pos.z, length + 1.0) {
+                    self.report.by_a_step += 1;
+                }
+                if self
+                    .piles
+                    .iter()
+                    .any(|(px, pz)| (px - pose.pos.x).hypot(pz - pose.pos.z) <= 2.0 * length + 2.0)
+                {
+                    self.report.by_a_pile += 1;
+                }
+            }
             // Nothing of the hull's inner half crossed a solid on the way:
             // along the move and the turn at the height it began at, then up
             // or down where it ended.
@@ -1480,7 +2106,7 @@ impl Voyage {
             assert!(conn.untouchable());
             let saved = conn.saved_pos();
             assert!(
-                is_landing(terrain, saved)
+                fits(terrain, vehicle.kind.medium, saved)
                     && (saved.x - vehicle.set_down.x).abs() <= EPS
                     && (saved.z - vehicle.set_down.z).abs() <= EPS,
                 "player {cid} aboard would be saved at {saved:?}, not the vehicle's set-down \
@@ -1628,17 +2254,24 @@ impl Voyage {
         // The death sweep's first act: whoever is dying aboard is set down
         // before the corpse is made. Then the death itself, as far as a
         // vehicle can tell: the body is dead and its bags are on the corpse.
-        let mut dying: Vec<(ClientId, Option<Vec3f>)> = self
+        let mut dying: Vec<(ClientId, Option<(Vec3f, Medium)>)> = self
             .connections
             .iter()
             .filter(|(_, c)| c.hp <= 0.0 && !c.death_processed)
-            .map(|(cid, c)| (*cid, c.aboard.map(|a| a.set_down)))
+            .map(|(cid, c)| {
+                let seat = c.aboard.and_then(|a| {
+                    self.vehicles
+                        .get(&a.vehicle)
+                        .map(|v| (a.set_down, v.kind.medium))
+                });
+                (*cid, seat)
+            })
             .collect();
         dying.sort_unstable_by_key(|(cid, _)| *cid);
         if !dying.is_empty() {
             set_down_the_dying(&mut self.server, &mut self.connections, &self.terrain);
             for (cid, set_down) in dying {
-                if let Some(spot) = set_down {
+                if let Some((spot, medium)) = set_down {
                     assert!(
                         self.connections
                             .get(&cid)
@@ -1646,7 +2279,7 @@ impl Voyage {
                         "player {cid} died in their seat, {}",
                         self.what()
                     );
-                    self.judge_set_down(cid, spot, "died aboard");
+                    self.judge_set_down(cid, spot, "died aboard", medium);
                     self.report.died_aboard += 1;
                 }
                 if let Some(conn) = self.connections.get_mut(&cid) {
@@ -1712,6 +2345,33 @@ impl Voyage {
             return Ok(None);
         };
         let pose = vehicle.pose;
+        // A boat, half the time: across the nearest step in the water within
+        // twenty metres, at a point six metres past the nearest wet point on
+        // water at another level than its own.
+        if vehicle.kind.medium == Medium::Water && u.ratio(1u8, 2u8)? {
+            let own = self.terrain.water_level(pose.pos.x, pose.pos.z);
+            let across = self
+                .steps
+                .iter()
+                .filter(|(_, _, level)| own.is_some_and(|own| (own - level).abs() > 0.1))
+                .map(|&(x, z, _)| (x, z, (x - pose.pos.x).hypot(z - pose.pos.z)))
+                .filter(|(_, _, far)| *far > 0.5 && *far <= 20.0)
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            if let Some((x, z, far)) = across {
+                let (ux, uz) = ((x - pose.pos.x) / far, (z - pose.pos.z) / far);
+                let heading = (-ux).atan2(-uz);
+                let yaw = rules::wrap_angle(
+                    heading + f32::from(u.int_in_range(0..=7u8)?) * std::f32::consts::TAU / 8.0,
+                );
+                return Ok(Some(Mission {
+                    plan: Plan::Ram,
+                    x: x + ux * 6.0,
+                    z: z + uz * 6.0,
+                    yaw,
+                    ticks: *u.choose(&[40u32, 80, 160])?,
+                }));
+            }
+        }
         let Some(solid) = nearest_solid(&self.terrain, pose.pos.x, pose.pos.z) else {
             return Ok(None);
         };
@@ -1724,7 +2384,9 @@ impl Voyage {
         let yaw = rules::wrap_angle(
             heading + f32::from(u.int_in_range(0..=7u8)?) * std::f32::consts::TAU / 8.0,
         );
-        let plan = if u.ratio(1u8, 2u8)? {
+        // (A boat has no up: it is rowed at the point and nothing else.)
+        let ram = u.ratio(1u8, 2u8)?;
+        let plan = if ram || vehicle.kind.medium == Medium::Water {
             Plan::Ram
         } else {
             Plan::Perch {
@@ -1922,9 +2584,13 @@ impl Voyage {
         match self.connections.remove(&cid) {
             Some(conn) => {
                 let saved = conn.saved_pos();
-                if conn.aboard.is_some() {
+                if let Some(a) = conn.aboard {
+                    let medium = self
+                        .vehicles
+                        .get(&a.vehicle)
+                        .map_or(Medium::Air, |v| v.kind.medium);
                     assert!(
-                        is_landing(&self.terrain, saved),
+                        fits(&self.terrain, medium, saved),
                         "player {cid} quit aboard and was saved at {saved:?}, {}",
                         self.what()
                     );
@@ -1943,6 +2609,30 @@ impl Voyage {
         }
     }
 
+    /// A port to the water's edge or into it: one of the basin's wet points,
+    /// or a few metres off one. Nothing where the basin is dry.
+    fn port_to_water(
+        &mut self,
+        u: &mut arbitrary::Unstructured,
+        who: usize,
+    ) -> arbitrary::Result<()> {
+        if self.wet.is_empty() {
+            return Ok(());
+        }
+        let (x, z) = match u.int_in_range(0..=5u8)? {
+            0 | 1 if !self.steps.is_empty() => {
+                let (x, z, _) = self.steps[u.choose_index(self.steps.len())?];
+                (x, z)
+            }
+            2 if !self.by_piles.is_empty() => self.by_piles[u.choose_index(self.by_piles.len())?],
+            _ => self.wet[u.choose_index(self.wet.len())?],
+        };
+        let angle = f32::from(u.int_in_range(0..=15u8)?) * std::f32::consts::TAU / 16.0;
+        let off = *u.choose(&[0.0f32, 0.0, 1.5, 3.0, 5.0])?;
+        self.port(who, (x + angle.cos() * off, z + angle.sin() * off));
+        Ok(())
+    }
+
     fn toggle_link(&mut self, who: usize) {
         let now = self.now();
         if let Some(conn) = self.connections.get_mut(&WHO[who]) {
@@ -1958,7 +2648,7 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
     while v.tick < MAX_VOYAGE_TICKS {
         let who = u.int_in_range(0..=N - 1)?;
         let cid = WHO[who];
-        match u.int_in_range(0..=25u8)? {
+        match u.int_in_range(0..=28u8)? {
             // Steer for a while: a helm's flies its vehicle, a walker's
             // walks, a passenger's does nothing.
             0..=5 => {
@@ -1981,8 +2671,13 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
                 v.course[who] = None;
                 v.mission[who] = None;
             }
-            // The deed, used: a vehicle, or the vehicle put away.
+            // The deed, used: a vehicle, or the vehicle put away. The one
+            // with the boat's is brought to the water first, half the time.
             9..=11 => {
+                let on_foot = v.connections.get(&cid).is_some_and(|c| c.aboard.is_none());
+                if who == BOATMAN && on_foot && u.ratio(3u8, 4u8)? {
+                    v.port_to_water(u, who)?;
+                }
                 let slot = SlotRef::BaseSlot {
                     idx: u8::from(u.ratio(1u8, 4u8)?),
                 };
@@ -2014,7 +2709,14 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
                 };
                 let beside = v.vehicles.get(&vehicle).map(|veh| veh.pose.pos);
                 let on_foot = v.connections.get(&cid).is_some_and(|c| c.aboard.is_none());
-                if let Some(at) = beside.filter(|_| on_foot) {
+                // Someone in the water within a boat's reach asks from where
+                // they swim.
+                let swims_beside = v.vehicles.get(&vehicle).is_some_and(|veh| {
+                    v.connections.get(&cid).is_some_and(|c| {
+                        c.swimming && hull_gap(veh.kind, veh.pose, c.pos) <= veh.kind.boarding_reach
+                    })
+                });
+                if let Some(at) = beside.filter(|_| on_foot && !swims_beside) {
                     match u.int_in_range(0..=3u8)? {
                         // Brought to beside it.
                         0 | 1 => {
@@ -2119,12 +2821,78 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
                 };
                 v.hear(cid, ClientWorldMsg::GmCommand { line });
             }
-            // A vehicle of one of the soak's own kinds, under them.
-            _ => {
+            // A vehicle of one of the soak's own kinds, under them (a boat:
+            // beside them, brought to the water first half the time).
+            25 => {
                 let kinds = soak_kinds();
                 if !kinds.is_empty() {
                     let kind = &kinds[u.choose_index(kinds.len())?];
+                    let on_foot = v.connections.get(&cid).is_some_and(|c| c.aboard.is_none());
+                    if kind.medium == Medium::Water && on_foot && u.ratio(1u8, 2u8)? {
+                        v.port_to_water(u, who)?;
+                    }
                     v.soak_summons.push((cid, kind));
+                }
+            }
+            // Brought to the water.
+            26 => v.port_to_water(u, who)?,
+            // The fast boat on the slant at the tarn's wall: its owner put a
+            // little short of the wall on one of its four slants, inside
+            // the tarn or outside, the boat launched round them and rowed
+            // straight at the wall by a step as long as one piece of its
+            // way. The points a hull is read at are a cross along the
+            // world's axes, so on the slant such a step has room for the
+            // wall between where the cross was and where it is next.
+            28 => {
+                let skiff = soak_kinds().iter().find(|k| k.id == "soak_skiff");
+                if let (Some(kind), Some((cx, cz, reach))) = (skiff, v.tarn) {
+                    let bearing = std::f32::consts::FRAC_PI_4
+                        + f32::from(u.int_in_range(0..=3u8)?) * std::f32::consts::FRAC_PI_2;
+                    let (nx, nz) = (bearing.cos(), bearing.sin());
+                    let way: f32 = if u.ratio(1u8, 2u8)? { 1.0 } else { -1.0 };
+                    let small = kind.hull.iter().map(|c| c.r).fold(f32::INFINITY, f32::min);
+                    let short = small * (0.66 + f32::from(u.int_in_range(0..=17u8)?) * 0.01);
+                    let step = small * (1.43 + f32::from(u.int_in_range(0..=13u8)?) * 0.005);
+                    let pace = step / (kind.speed * TICK_DT.as_secs_f32());
+                    let d = reach - way * short;
+                    if v.connections.get(&cid).is_some_and(|c| c.aboard.is_none()) {
+                        v.port(who, (cx + nx * d, cz + nz * d));
+                    }
+                    v.soak_summons.push((cid, kind));
+                    let direction = Vec3 {
+                        x: nx * way * pace,
+                        y: 0.0,
+                        z: nz * way * pace,
+                    };
+                    v.course[who] = Some((direction, 0.0, u.int_in_range(1..=3u32)?));
+                    v.mission[who] = None;
+                }
+            }
+            // The fast boat: launched at the water and, three times in four,
+            // rowed off at once flat out (its step tested in pieces all the
+            // way, past whatever stands in the water and up to whatever
+            // step is in it).
+            _ => {
+                if let Some(kind) = soak_kinds().iter().find(|k| k.id == "soak_skiff") {
+                    let on_foot = v.connections.get(&cid).is_some_and(|c| c.aboard.is_none());
+                    if on_foot {
+                        v.port_to_water(u, who)?;
+                    }
+                    v.soak_summons.push((cid, kind));
+                    if u.ratio(3u8, 4u8)? {
+                        let heading =
+                            f32::from(u.int_in_range(0..=15u8)?) * std::f32::consts::TAU / 16.0;
+                        // (Now and then at the pace of one piece of its way
+                        // a tick: the longest step tested once.)
+                        let pace = *u.choose(&[1.0f32, 1.0, 1.0, 0.3])?;
+                        let direction = Vec3 {
+                            x: heading.cos() * pace,
+                            y: 0.0,
+                            z: heading.sin() * pace,
+                        };
+                        v.course[who] = Some((direction, heading, u.int_in_range(3..=40u32)?));
+                        v.mission[who] = None;
+                    }
                 }
             }
         }
@@ -2160,6 +2928,52 @@ pub fn vehicle_voyage(data: &[u8]) -> VoyageReport {
         started,
     );
     let mob_id = mob.id;
+    // The water a swimmer reaches, 2.5 m apart.
+    let mut wet = Vec::new();
+    let (min_x, min_z) = terrain.min_corner();
+    let extent = terrain.grid_size() as f32 * terrain.cell_size();
+    let steps = (extent / 2.5) as usize;
+    for iz in 0..=steps {
+        for ix in 0..=steps {
+            let (x, z) = (min_x + ix as f32 * 2.5, min_z + iz as f32 * 2.5);
+            if terrain.water_level(x, z).is_some() && terrain.flight_map().landable(x, z) {
+                wet.push((x, z));
+            }
+        }
+    }
+    // What stands in the water or over it; the wet points with one of
+    // those within five metres; and the wet points with still water at
+    // another level 2.5 m off.
+    let piles: Vec<(f32, f32)> = (0..terrain.obstacles().len())
+        .filter_map(|i| terrain.obstacles().prism(i))
+        .map(|p| {
+            let n = p.corners.len().max(1) as f32;
+            (
+                p.corners.iter().map(|c| c.x).sum::<f32>() / n,
+                p.corners.iter().map(|c| c.z).sum::<f32>() / n,
+            )
+        })
+        .filter(|(x, z)| terrain.water_level(*x, *z).is_some())
+        .collect();
+    // (Two still waters: the tarn is the one written first.)
+    let tarn = match terrain.waters().list() {
+        [first, _, ..] => Some((first.center[0], first.center[1], first.radius * WATER_REACH)),
+        _ => None,
+    };
+    let by_piles: Vec<(f32, f32)> = wet
+        .iter()
+        .copied()
+        .filter(|&(x, z)| {
+            piles
+                .iter()
+                .any(|(px, pz)| (px - x).abs() <= 5.0 && (pz - z).abs() <= 5.0)
+        })
+        .collect();
+    let steps: Vec<(f32, f32, f32)> = wet
+        .iter()
+        .filter(|(x, z)| water_step_near(&terrain, *x, *z, 2.5))
+        .filter_map(|&(x, z)| terrain.water_level(x, z).map(|level| (x, z, level)))
+        .collect();
     let mut voyage = Voyage {
         server,
         connections: HashMap::new(),
@@ -2178,6 +2992,11 @@ pub fn vehicle_voyage(data: &[u8]) -> VoyageReport {
         used_deed: [false; N],
         soak_summons: Vec::new(),
         saved: [None; N],
+        wet,
+        steps,
+        by_piles,
+        piles,
+        tarn,
         hurt_at: [None; N],
         changed_at: [None; N],
         empty_at: HashMap::new(),
@@ -2206,14 +3025,14 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// The soak's own two kinds pass the table's load rules (a kind that did
-    /// not would never be flown, and the soak would say nothing).
+    /// The soak's own four kinds pass the table's load rules (a kind that
+    /// did not would never be flown, and the soak would say nothing).
     #[test]
     fn the_soaks_own_kinds_load() {
         let kinds = super::soak_kinds();
         assert_eq!(
             kinds.len(),
-            2,
+            4,
             "{:?}",
             crate::world::vehicles::parse(super::SOAK_KINDS)
         );
@@ -2221,10 +3040,12 @@ mod tests {
 
     /// Random voyages (above) through the real vehicle steps, the real
     /// handler and the real body step: in every tick of every one each
-    /// vehicle is where a vehicle may be and went no further than its kind
-    /// allows through nothing solid, seats and bodies agree, a seat was taken
-    /// only by someone who might, and whoever left one is on the ground at a
-    /// landing spot, unhurt unless they let their own deed go in the air.
+    /// vehicle is where a vehicle may be (a boat afloat) and went no further
+    /// than its kind allows (and a river carries a boat) through nothing
+    /// solid, seats and bodies agree, a seat was taken only by someone who
+    /// might, and whoever left one is on the ground at a landing spot (from
+    /// a boat: in the water where it lay), unhurt unless they let their own
+    /// deed go in the air.
     /// More on request, the first four hundred the same ones:
     /// `PD_SOAK_VOYAGES=20000 cargo test --release random_voyages`. A failure
     /// prints the voyage's bytes; `PD_SOAK_VOYAGE_HEX=<bytes>` plays that one
@@ -2266,33 +3087,48 @@ mod tests {
         }
         eprintln!("{total:?}");
         // The soak means nothing if nobody flew, nobody rode, nobody was
-        // refused and nothing ended.
+        // refused and nothing ended; nor if no boat was launched, rowed,
+        // carried by a river, held, swum to and left into the water, rowed
+        // further than one piece of its step, or rowed beside a step in the
+        // water and beside something standing in it. (About a third of what
+        // four hundred voyages do: a change to what a voyage draws moves
+        // every count, some by half.)
         let enough = total.ticks > 300_000
-            && total.summons > 500
-            && total.boards > 50
+            && total.summons > 300
+            && total.boards > 20
             && total.seat_moves > 5
-            && total.disembarks > 60
-            && total.put_away > 150
-            && total.deed_lost > 150
-            && total.owner_gone > 30
-            && total.idle > 130
-            && total.set_down > 200
-            && total.fell > 20
-            && total.flown > 15_000
-            && total.held > 10_000
-            && total.carried > 250
-            && total.high > 25_000
-            && total.long_hulls > 3_000
-            && total.over_water > 1_500
-            && total.ported_off > 200
+            && total.disembarks > 35
+            && total.put_away > 60
+            && total.deed_lost > 90
+            && total.owner_gone > 14
+            && total.idle > 70
+            && total.set_down > 80
+            && total.fell > 7
+            && total.flown > 6_000
+            && total.held > 4_000
+            && total.carried > 40
+            && total.high > 7_000
+            && total.long_hulls > 1_500
+            && total.over_water > 450
+            && total.ported_off > 110
             && total.died_aboard > 25
-            && total.quit_aboard > 30
-            && total.refused > 100
-            && total.turned_away > 1_000
-            && total.rammed > 2_000
-            && total.perched > 400
-            && total.across > 120
-            && total.struck > 120;
+            && total.quit_aboard > 8
+            && total.refused > 35
+            && total.turned_away > 700
+            && total.rammed > 1_000
+            && total.perched > 180
+            && total.across > 70
+            && total.struck > 90
+            && total.launches > 100
+            && total.rowed > 2_000
+            && total.boat_held > 1_700
+            && total.drifted > 1_300
+            && total.on_a_river > 5_000
+            && total.swam_aboard > 6
+            && total.into_the_water > 50
+            && total.long_rows > 800
+            && total.by_a_step > 170
+            && total.by_a_pile > 500;
         assert!(
             enough,
             "the voyages did not go where the rules bite: {total:?}"

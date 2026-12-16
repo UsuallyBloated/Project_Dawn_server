@@ -1199,6 +1199,16 @@ vendor_price = 100
 weight = 0.1
 
 [[item]]
+path = "res://data/loot/items/rowboat_oar.tres"
+name = "Rowboat Oar"
+item_type = "misc"
+rarity = 2
+stack_size = 1
+vendor_price = 600
+weight = 1.0
+vehicle_kind = "rowboat"
+
+[[item]]
 path = "res://data/loot/items/ruined_metal_scraps.tres"
 name = "Ruined Metal Scraps"
 item_type = "misc"

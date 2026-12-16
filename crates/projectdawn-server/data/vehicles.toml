@@ -6,11 +6,14 @@
 # Everything is in the vehicle's own frame: +x to its right, -z ahead, y up
 # from the base of its hull. `world/vehicles.rs` checks every row at load.
 #
-#   medium          what it moves through: "air" (boats and carts come later)
+#   medium          what it moves through: "air" or "water" (carts come later)
 #   speed           m/s; the server's, no buff changes it
 #   turn_rate       rad/s its heading follows the driver's facing at
 #   top             its tallest point over the hull's base, m: what must fit
 #                   under a bridge or a lintel
+#   draft           a boat only: how far under the water's surface its base
+#                   rides, m. It floats only where the water is at least this
+#                   deep under the whole of its hull
 #   boarding_reach  how near a body must stand to take a seat, m
 #   park_secs       how long it waits with nobody aboard before it goes back
 #                   into its deed; 0 puts it away the moment it is empty
@@ -62,3 +65,20 @@ boarding_reach = 4.0
 park_secs = 300
 hull = [[0.0, -0.6, 0.8], [0.0, 0.6, 0.8]]
 seats = [[0.0, 0.4, -0.6], [0.0, 0.4, 0.6]]
+
+# A long open boat for six: the helm at the stern, two benches of two and a
+# seat in the bow. It lies on one stretch of water at a time (a lake, a
+# gentle river reach) and is held at the head of every rapid; the river's
+# current carries it. Its seats ride just over the waterline.
+[[vehicle]]
+id = "rowboat"
+name = "Rowboat"
+medium = "water"
+speed = 6.0
+turn_rate = 2.0
+top = 2.4
+draft = 0.3
+boarding_reach = 4.0
+park_secs = 300
+hull = [[0.0, -1.8, 1.0], [0.0, -0.6, 1.0], [0.0, 0.6, 1.0], [0.0, 1.8, 1.0]]
+seats = [[0.0, 0.35, 1.9], [-0.45, 0.35, 0.6], [0.45, 0.35, 0.6], [-0.45, 0.35, -0.6], [0.45, 0.35, -0.6], [0.0, 0.35, -1.9]]

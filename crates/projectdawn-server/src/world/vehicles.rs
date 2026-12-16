@@ -1,9 +1,10 @@
-//! Vehicles (the client repo's docs/design/vehicles.md, slice 1a): things
-//! with seats that carry players. This module is the data and the pure
-//! rules: the kinds table (`data/vehicles.toml`) and its load checks, a
+//! Vehicles (the client repo's docs/design/vehicles.md, slices 1a and 1b):
+//! things with seats that carry players. This module is the data and the
+//! pure rules: the kinds table (`data/vehicles.toml`) and its load checks, a
 //! vehicle's pose (where its hull circles and seats are in the world), the
-//! step an air vehicle takes in a tick, and where a body may be set down.
-//! `tick/vehicles.rs` holds the vehicles themselves and runs them.
+//! step a vehicle takes in a tick (`step_air` through the air, `step_water`
+//! on the water), and where a body may be set down. `tick/vehicles.rs` holds
+//! the vehicles themselves and runs them.
 //!
 //! A vehicle is the server's. Its speed is its kind's, its position and
 //! heading are worked out here from the driver's Move (a direction and a
@@ -12,7 +13,13 @@
 //!
 //! Only the hull meets the world: a few circles in the vehicle's own frame,
 //! each as tall as the kind's `top`. A step moves all of them together or
-//! none of them (`step_air`), so a hull never comes apart on a wall.
+//! none of them, so a hull never comes apart on a wall.
+//!
+//! A boat's hull lies on one stretch of water: every point it is read at
+//! over water a swimmer reaches from the town, at least the kind's draft
+//! deep, the levels under all of them within a hand of each other
+//! (`water_under`). So a boat is held by the shallows, by a bank, by the
+//! head of a rapid and by the lip of a fall, and it never leaves the water.
 //!
 //! The vehicle's frame is Godot's: -z ahead, +x to its right, turned about
 //! the vertical by `yaw` exactly as a body's `rotation.y` turns it.
@@ -76,13 +83,32 @@ const RISE_SLACK: f32 = 0.05;
 /// look for what is overhead would not see the solid at all, so a climb
 /// would go on through it (the vehicle soak's first find, 2026-12-14).
 pub const CEILING_GAP: f32 = 0.01;
+/// How deep a boat's hull may sit, m: every water kind's `draft` is in here.
+pub const MIN_DRAFT: f32 = 0.1;
+pub const MAX_DRAFT: f32 = 3.0;
+/// How far the water's level under any part of a boat's hull may be from the
+/// level under its middle, m, over and above what a navigable surface falls
+/// in between (`BOAT_MAX_GRADE`). Where two waters of different levels meet,
+/// and at the inside of a river's bend (where the nearest point of its line
+/// jumps), the surface steps: a small step is ridden over, and a hull never
+/// lies across a large one.
+pub const WATER_LEVEL_TOLERANCE: f32 = 0.3;
+/// The steepest water a boat lies on, metres the surface falls for each
+/// metre along: the gentle reaches of a river are rowed (the zone's fall
+/// three in a hundred at most) and a rapid, a chute or a fall is a wall to a
+/// boat from above and from below, whichever way the boat is turned. A
+/// swimmer rides them down; a boat is put away and carried round.
+pub const BOAT_MAX_GRADE: f32 = 0.05;
+/// A height a boat's base is held to its water within, m (float rounding).
+const WATERLINE_SLACK: f32 = 1e-3;
 
-/// What a vehicle moves through. Boats and carts come with their slices; a
-/// table that names one before then does not load.
+/// What a vehicle moves through. Carts come with their slice; a table that
+/// names one before then does not load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Medium {
     Air,
+    Water,
 }
 
 /// One circle of a hull, in the vehicle's frame.
@@ -113,6 +139,9 @@ pub struct VehicleKind {
     pub speed: f32,
     pub turn_rate: f32,
     pub top: f32,
+    /// How far under the water's surface a boat's base rides, m; 0 for
+    /// anything that is not a boat.
+    pub draft: f32,
     pub boarding_reach: f32,
     pub park_secs: u32,
     pub hull: Vec<HullCircle>,
@@ -128,6 +157,8 @@ struct RawKind {
     speed: f32,
     turn_rate: f32,
     top: f32,
+    #[serde(default)]
+    draft: f32,
     boarding_reach: f32,
     park_secs: u32,
     hull: Vec<[f32; 3]>,
@@ -161,10 +192,14 @@ impl VehicleKind {
     }
 
     /// How far a hull circle can travel in one tick at most: the kind's speed
-    /// and its turn together.
+    /// and its turn together, and for a boat the fastest current carrying it.
     pub fn max_travel_per_tick(&self) -> f32 {
         let dt = TICK_DT.as_secs_f32();
-        self.speed * dt + self.max_offset() * self.turn_rate * dt
+        let carried = match self.medium {
+            Medium::Air => 0.0,
+            Medium::Water => super::water::MAX_CURRENT,
+        };
+        (self.speed + carried) * dt + self.max_offset() * self.turn_rate * dt
     }
 
     /// The heights the hull fills with its base at `base`, as the spans the
@@ -264,6 +299,24 @@ impl VehicleKind {
             highest_seat = highest_seat.max(s.y);
         }
         within("top", self.top, highest_seat + BODY_HEIGHT, MAX_VEHICLE_TOP)?;
+        match self.medium {
+            // Only a boat sits in anything.
+            Medium::Air if self.draft != 0.0 => {
+                return Err(format!(
+                    "{id}: draft {} on a vehicle that is not a boat",
+                    self.draft
+                ));
+            }
+            Medium::Air => {}
+            Medium::Water => {
+                within("draft", self.draft, MIN_DRAFT, MAX_DRAFT)?;
+                // Nobody sits under the water: a seat is no lower than the
+                // waterline (the base rides `draft` under the surface).
+                if let Some(n) = self.seats.iter().position(|s| s.y < self.draft) {
+                    return Err(format!("{id}: seat {n} is under the waterline"));
+                }
+            }
+        }
         let pieces = (self.max_travel_per_tick() / (SWEEP_PIECE * self.min_radius())).ceil();
         if !(pieces <= MAX_SWEEP_PIECES as f32) {
             return Err(format!(
@@ -287,6 +340,7 @@ pub fn parse(text: &str) -> Result<Vec<VehicleKind>, String> {
             speed: raw.speed,
             turn_rate: raw.turn_rate,
             top: raw.top,
+            draft: raw.draft,
             boarding_reach: raw.boarding_reach,
             park_secs: raw.park_secs,
             hull: raw
@@ -581,6 +635,193 @@ pub fn step_air(
     from
 }
 
+/// The level of water a boat of `kind` may lie on at (x, z), or `None`:
+/// water the flight map counts as landable (water a swimmer reaches from the
+/// town, so no boat is ever on a pond past the zone's edge), at least the
+/// kind's draft deep, its surface falling no more steeply than
+/// `BOAT_MAX_GRADE`.
+fn navigable(terrain: &Terrain, kind: &VehicleKind, x: f32, z: f32) -> Option<f32> {
+    let level = terrain.water_level(x, z)?;
+    // Keep-only-when-deep-and-gentle: a number that is none is no water.
+    (terrain.flight_map().landable(x, z)
+        && level - terrain.ground(x, z) >= kind.draft
+        && terrain.water_grade(x, z) <= BOAT_MAX_GRADE)
+        .then_some(level)
+}
+
+/// The water a boat's hull lies on at `pose` (whose height is not read),
+/// when all of it does: the level under its middle. Every point the hull is
+/// read at (its middle, and the middle and four rim points of each of its
+/// circles) is over navigable water, and the level under each is the level
+/// under the middle, give or take `WATER_LEVEL_TOLERANCE` and the most a
+/// navigable surface falls over the distance between them: a hull never
+/// lies across a step in the water.
+pub fn water_under(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<f32> {
+    if !(pose.pos.x.is_finite() && pose.pos.z.is_finite() && pose.yaw.is_finite()) {
+        return None;
+    }
+    let middle = navigable(terrain, kind, pose.pos.x, pose.pos.z)?;
+    for c in &kind.hull {
+        let (x, z) = pose.to_world(c.x, c.z);
+        for (sx, sz) in samples(x, z, c.r) {
+            let level = navigable(terrain, kind, sx, sz)?;
+            let far = ((sx - pose.pos.x).powi(2) + (sz - pose.pos.z).powi(2)).sqrt();
+            // Keep-only-when-near: a level that is no number is no water.
+            if !((level - middle).abs() <= WATER_LEVEL_TOLERANCE + BOAT_MAX_GRADE * far) {
+                return None;
+            }
+        }
+    }
+    Some(middle)
+}
+
+/// Where a boat rides at `pose`'s place and heading, when it may be there:
+/// the whole hull on one stretch of water (`water_under`), its base the
+/// kind's draft under the surface, and no solid in it from its base to its
+/// top (a pier, a rock that breaks the surface, a bridge it does not fit
+/// under).
+pub fn afloat_at(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<Pose> {
+    let level = water_under(terrain, kind, pose)?;
+    let riding = pose.at_height(level - kind.draft);
+    hull_clear_of_solids(terrain, kind, riding).then_some(riding)
+}
+
+/// Whether a boat may be at `pose`: afloat there (`afloat_at`), at the
+/// height its water puts it. What a summon asks of the berth, and what the
+/// soak holds every boat to after every step.
+pub fn water_pose_ok(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> bool {
+    pose.pos.y.is_finite()
+        && afloat_at(terrain, kind, pose)
+            .is_some_and(|riding| (riding.pos.y - pose.pos.y).abs() <= WATERLINE_SLACK)
+}
+
+/// One candidate of a boat's step: the hull moved by `(dx, dz)` and turned
+/// by `turn` from `from`. `None` when at any piece of the way, or where it
+/// ends, the hull would not be afloat (`afloat_at`): off the water, into the
+/// shallows, across the head of a rapid, into a solid. `None` too when any
+/// piece rides a step in the water from the piece before it (the first:
+/// from where the hull began, which rides its draft under its own water):
+/// the points a hull is read at leave room between two pieces for a wall of
+/// water to stand unseen, when a small hull is rowed at one slantwise.
+fn try_water_pose(
+    terrain: &Terrain,
+    kind: &VehicleKind,
+    from: Pose,
+    (dx, dz): (f32, f32),
+    turn: f32,
+) -> Option<Pose> {
+    let flat = (dx * dx + dz * dz).sqrt();
+    let travel = flat + kind.max_offset() * turn.abs();
+    let pieces =
+        ((travel / (SWEEP_PIECE * kind.min_radius())).ceil() as usize).clamp(1, MAX_SWEEP_PIECES);
+    let most = WATER_LEVEL_TOLERANCE + BOAT_MAX_GRADE * (flat / pieces as f32);
+    let mut riding = from;
+    for k in 1..=pieces {
+        // The last piece is where the step ends (its share is exactly 1).
+        let f = k as f32 / pieces as f32;
+        let piece = Pose {
+            pos: Vec3f {
+                x: from.pos.x + dx * f,
+                y: from.pos.y,
+                z: from.pos.z + dz * f,
+            },
+            yaw: wrap_angle(from.yaw + turn * f),
+        };
+        let next = afloat_at(terrain, kind, piece)?;
+        // Keep-only-when-near: a height that is no number is no water.
+        if !((next.pos.y - riding.pos.y).abs() <= most) {
+            return None;
+        }
+        riding = next;
+    }
+    Some(riding)
+}
+
+/// One tick of a boat (the design's section 3.4): from `from`, along `dir`
+/// (the driver's direction in the world, its length at most 1; a boat has no
+/// up or down, so the vertical is not read) at the kind's speed, its heading
+/// following `want_yaw` (the driver's facing) at the kind's turn rate, and
+/// carried by the river's current where it floats (read under its middle,
+/// as a swimmer's is read where the swimmer is).
+///
+/// The hull moves whole or not at all, by the order `step_air` tries: the
+/// move and the turn together, the move along x alone and along z alone (so
+/// a hull slides along a bank instead of stopping dead), the turn in place,
+/// then the same moves without the turn, then it holds. Wherever it ends it
+/// rides at the level of the water under its middle, its base the kind's
+/// draft under the surface.
+pub fn step_water(
+    terrain: &Terrain,
+    kind: &VehicleKind,
+    from: Pose,
+    dir: Vec3f,
+    want_yaw: f32,
+    dt: f32,
+) -> Pose {
+    let dir = if dir.x.is_finite() && dir.z.is_finite() {
+        Vec3f {
+            x: dir.x,
+            y: 0.0,
+            z: dir.z,
+        }
+        .clamp_length(1.0)
+    } else {
+        Vec3f::ZERO
+    };
+    let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+    let reach = kind.speed * dt;
+    let max_turn = kind.turn_rate * dt;
+    let turn = if want_yaw.is_finite() {
+        wrap_angle(want_yaw - from.yaw).clamp(-max_turn, max_turn)
+    } else {
+        0.0
+    };
+    let (cx, cz) = terrain.current(from.pos.x, from.pos.z);
+    let (mx, mz) = (dir.x * reach + cx * dt, dir.z * reach + cz * dt);
+    let moves = [(mx, mz), (mx, 0.0), (0.0, mz), (0.0, 0.0)];
+    let turns = [turn, 0.0];
+    let turns = if turn != 0.0 && kind.turn_sweeps() {
+        &turns[..]
+    } else {
+        &turns[..1]
+    };
+    for &t in turns {
+        for (i, &m) in moves.iter().enumerate() {
+            if moves[..i].contains(&m) {
+                continue;
+            }
+            if let Some(pose) = try_water_pose(terrain, kind, from, m, t) {
+                return pose;
+            }
+        }
+    }
+    from
+}
+
+/// One tick of a vehicle of any kind: the step its medium takes.
+pub fn step(
+    terrain: &Terrain,
+    kind: &VehicleKind,
+    from: Pose,
+    dir: Vec3f,
+    want_yaw: f32,
+    dt: f32,
+) -> Pose {
+    match kind.medium {
+        Medium::Air => step_air(terrain, kind, from, dir, want_yaw, dt),
+        Medium::Water => step_water(terrain, kind, from, dir, want_yaw, dt),
+    }
+}
+
+/// Whether a vehicle of this kind may be at `pose`: the rule of its medium
+/// (`air_pose_ok`, `water_pose_ok`).
+pub fn pose_ok(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> bool {
+    match kind.medium {
+        Medium::Air => air_pose_ok(terrain, kind, pose),
+        Medium::Water => water_pose_ok(terrain, kind, pose),
+    }
+}
+
 /// Where a body over `(x, z)` may be set down, when it may: landable ground
 /// (`FlightMap::landable`, ground a foot reaches from the town), dry, bare
 /// (no top of a standable solid there: a crag, a roof or a tor's tier may be
@@ -606,6 +847,104 @@ pub fn landing_spot(terrain: &Terrain, x: f32, z: f32) -> Option<Vec3f> {
             .obstacles()
             .is_free_at(P2::new(x, z), BODY_RADIUS, Span::on_foot(ground)))
     .then_some(Vec3f { x, y: ground, z })
+}
+
+/// Where a body leaving a boat over `(x, z)` may be put in the water, when
+/// it may: water a swimmer reaches from the town (`FlightMap::landable`),
+/// with room for a body where it would float there (its feet `FLOAT_DRAFT`
+/// under the surface) or, where the water is waded, stand on the bed. Water
+/// is a road: from there the body swims or wades ashore like anyone.
+pub fn water_spot(terrain: &Terrain, x: f32, z: f32) -> Option<Vec3f> {
+    if !(x.is_finite() && z.is_finite()) {
+        return None;
+    }
+    terrain.water_level(x, z)?;
+    let y = terrain
+        .float_height(x, z)
+        .unwrap_or_else(|| terrain.ground(x, z));
+    (terrain.flight_map().landable(x, z)
+        && terrain
+            .obstacles()
+            .is_free_at(P2::new(x, z), BODY_RADIUS, Span::in_air(y)))
+    .then_some(Vec3f { x, y, z })
+}
+
+/// Where a body leaving a vehicle of this medium over `(x, z)` may be set
+/// down: an air vehicle's on the ground (`landing_spot`), a boat's in the
+/// water (`water_spot`).
+pub fn set_down_spot(terrain: &Terrain, medium: Medium, x: f32, z: f32) -> Option<Vec3f> {
+    match medium {
+        Medium::Air => landing_spot(terrain, x, z),
+        Medium::Water => water_spot(terrain, x, z),
+    }
+}
+
+/// Whether a body at `at` is near enough to a vehicle at `pose` to take a
+/// seat: within the kind's reach of the hull (the nearest point of any hull
+/// circle's rim, and the height between them), along a run a body could make
+/// to that circle (distance alone would let a hand through a wall).
+pub fn in_boarding_reach(terrain: &Terrain, kind: &VehicleKind, pose: Pose, at: Vec3f) -> bool {
+    let obstacles = terrain.obstacles();
+    kind.hull.iter().any(|c| {
+        let (x, z) = pose.to_world(c.x, c.z);
+        let flat = (((at.x - x).powi(2) + (at.z - z).powi(2)).sqrt() - c.r).max(0.0);
+        let up = at.y - pose.pos.y;
+        (flat * flat + up * up).sqrt() <= kind.boarding_reach
+            && obstacles.run_clear_at(P2::of(at), P2::new(x, z), BODY_RADIUS, Span::on_foot(at.y))
+    })
+}
+
+/// How far out from its owner a boat's berth is looked for, m, and round how
+/// many headings from the way the owner faces.
+const BERTH_DISTANCES: [f32; 5] = [0.0, 1.5, 3.0, 4.5, 6.0];
+const BERTH_BEARINGS: usize = 8;
+
+/// Where a boat summoned by a body at `at` facing `yaw` is put: the nearest
+/// place round the body, looked for ahead of it first, where the whole hull
+/// floats clear (`afloat_at`), a body could be put in the water under its
+/// middle (`water_spot`, where everyone aboard goes if it ends before it has
+/// gone anywhere), and the body is in reach of it (`in_boarding_reach`: the
+/// owner is seated at its helm at once, so the boat is no way through a
+/// wall). Lying the way its owner faces, or across that when it does not
+/// fit so (along a bank). `None` where there is no such place: the owner is
+/// not in the water or beside it.
+pub fn boat_berth(
+    terrain: &Terrain,
+    kind: &VehicleKind,
+    at: Vec3f,
+    yaw: f32,
+) -> Option<(Pose, Vec3f)> {
+    if !(at.x.is_finite() && at.y.is_finite() && at.z.is_finite() && yaw.is_finite()) {
+        return None;
+    }
+    for distance in BERTH_DISTANCES {
+        for bearing in 0..BERTH_BEARINGS {
+            // Ahead first, then round: a body faces -z turned by its yaw.
+            let around = yaw + bearing as f32 * std::f32::consts::TAU / BERTH_BEARINGS as f32;
+            let (x, z) = (
+                at.x - around.sin() * distance,
+                at.z - around.cos() * distance,
+            );
+            let Some(spot) = water_spot(terrain, x, z) else {
+                continue;
+            };
+            for heading in [yaw, yaw + std::f32::consts::FRAC_PI_2] {
+                let lying = Pose {
+                    pos: Vec3f { x, y: at.y, z },
+                    yaw: wrap_angle(heading),
+                };
+                if let Some(pose) = afloat_at(terrain, kind, lying)
+                    .filter(|pose| in_boarding_reach(terrain, kind, *pose, at))
+                {
+                    return Some((pose, spot));
+                }
+            }
+            if distance == 0.0 {
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// A vehicle in the world (slice 1a: seats only).
@@ -689,6 +1028,10 @@ pub(crate) mod tests {
         kind("gyrocopter").expect("the gyrocopter is in the table")
     }
 
+    pub(crate) fn rowboat() -> &'static VehicleKind {
+        kind("rowboat").expect("the rowboat is in the table")
+    }
+
     /// A long, tall test hull: three circles in a row (the bow 3 m ahead of
     /// the middle), 6 m tall, slow to turn.
     pub(crate) fn barge() -> VehicleKind {
@@ -699,6 +1042,7 @@ pub(crate) mod tests {
             speed: 10.0,
             turn_rate: 1.0,
             top: 6.0,
+            draft: 0.0,
             boarding_reach: 4.0,
             park_secs: 300,
             hull: vec![
@@ -775,16 +1119,20 @@ pub(crate) mod tests {
 
     // ── The table ────────────────────────────────────────────────────────
 
-    /// The shipped table loads, and holds the three kinds of slice 1a: two
-    /// single seats and one that carries a passenger.
+    /// The shipped table loads, and holds the three air kinds of slice 1a
+    /// (two single seats and one that carries a passenger) and slice 1b's
+    /// boat for six.
     #[test]
     fn the_shipped_table_loads() {
         assert_eq!(griffon().seats.len(), 1);
         assert_eq!(kind("ornithopter").map(|k| k.seats.len()), Some(1));
         assert_eq!(gyrocopter().seats.len(), 2);
         assert!(kind("zeppelin").is_none());
-        for k in kinds() {
-            assert_eq!(k.medium, Medium::Air);
+        let boat = rowboat();
+        assert_eq!((boat.medium, boat.seats.len()), (Medium::Water, 6));
+        assert!(boat.draft > 0.0);
+        for k in kinds().iter().filter(|k| k.id != "rowboat") {
+            assert_eq!((k.medium, k.draft), (Medium::Air, 0.0), "{}", k.id);
         }
     }
 
@@ -853,6 +1201,26 @@ seats = [[0.0, 0.0, 0.0]]
             "a head over the kind's top",
         );
         bad("medium = \"air\"", "medium = \"lava\"", "an unknown medium");
+        // Only a boat has a draft, and a boat has one.
+        bad("top = 2.0", "top = 2.0\ndraft = 0.3", "a draft in the air");
+        bad(
+            "medium = \"air\"",
+            "medium = \"water\"",
+            "a boat with no draft",
+        );
+        let boat = GOOD
+            .replace("medium = \"air\"", "medium = \"water\"")
+            .replace("top = 2.0", "top = 2.5\ndraft = 0.3")
+            .replace("seats = [[0.0, 0.0, 0.0]]", "seats = [[0.0, 0.4, 0.0]]");
+        assert!(parse(&boat).is_ok(), "{:?}", parse(&boat));
+        assert!(
+            parse(&boat.replace("draft = 0.3", "draft = 30.0")).is_err(),
+            "a keel 30 m deep loaded"
+        );
+        assert!(
+            parse(&boat.replace("seats = [[0.0, 0.4, 0.0]]", "seats = [[0.0, 0.1, 0.0]]")).is_err(),
+            "a seat under the waterline loaded"
+        );
         bad(
             "park_secs = 0",
             "park_secs = 0\narmor = 5",
@@ -1295,6 +1663,620 @@ seats = [[0.0, 0.0, 0.0]]
         assert!((p.pos.y - 3.0).abs() < 1e-3, "sank past the shelf: {p:?}");
     }
 
+    // ── The step: a boat ─────────────────────────────────────────────────
+
+    const WATER_LEVEL: f32 = 9.0;
+
+    /// A plate of 40 cells of 2 m (x and z from -40 to 40) whose height
+    /// depends on x alone: dry banks at 10 m, then on each side a shelf a
+    /// hand deep, a bed that falls to 4 m and a broad deep middle.
+    #[rustfmt::skip]
+    const CHANNEL: [f32; 41] = [
+        10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0,
+        // x = -16: the bank; -14: a hand of water; -12: half a metre
+        9.6, 8.9, 8.5, 7.0, 5.0,
+        // x = -6 to 6
+        4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0,
+        5.0, 7.0, 8.5, 8.9, 9.6,
+        10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0,
+    ];
+
+    fn channel_ground() -> Terrain {
+        let mut heights = Vec::with_capacity(41 * 41);
+        for _ in 0..41 {
+            heights.extend_from_slice(&CHANNEL);
+        }
+        Terrain::from_heights(40, 2.0, [0.0; 3], 0.0, heights).expect("a valid ground")
+    }
+
+    fn still(level: f32) -> crate::world::water::Water {
+        crate::world::water::Water {
+            name: "the test water".into(),
+            center: [0.0, 0.0],
+            level,
+            radius: 30.0,
+        }
+    }
+
+    /// The channel under still water at `WATER_LEVEL`, with `prisms` on it.
+    fn lake_with(prisms: &[Prism]) -> Terrain {
+        let waters = crate::world::water::Waters::new(vec![still(WATER_LEVEL)]).expect("water");
+        channel_ground()
+            .with_waters(std::sync::Arc::new(waters))
+            .with_obstacles(std::sync::Arc::new(
+                Obstacles::from_prisms(prisms).expect("valid prisms"),
+            ))
+    }
+
+    /// The channel as a river: from z = 38 down to a pool at z = -30, its
+    /// surface at each of `levels` (z, level), running at `speed` mid-stream.
+    fn river_with(levels: &[(f32, f32)], speed: f32) -> Terrain {
+        let mouth = levels.last().expect("a river has points");
+        let pool = crate::world::water::Water {
+            name: "the test pool".into(),
+            center: [0.0, mouth.0],
+            level: mouth.1,
+            radius: 6.0,
+        };
+        let river = crate::world::water::River {
+            name: "the test river".into(),
+            width: 24.0,
+            points: levels
+                .iter()
+                .map(|&(z, level)| crate::world::water::RiverPoint {
+                    at: [0.0, z],
+                    level,
+                    speed,
+                })
+                .collect(),
+        };
+        let waters = crate::world::water::Waters::new(vec![pool])
+            .and_then(|w| w.with_rivers(vec![river]))
+            .expect("valid waters");
+        channel_ground().with_waters(std::sync::Arc::new(waters))
+    }
+
+    /// A spot as plain numbers, to compare.
+    fn xyz(spot: Option<Vec3f>) -> Option<(f32, f32, f32)> {
+        spot.map(|v| (v.x, v.y, v.z))
+    }
+
+    /// A boat afloat at (x, z), heading `yaw`.
+    fn launched(t: &Terrain, k: &VehicleKind, x: f32, z: f32, yaw: f32) -> Pose {
+        afloat_at(t, k, at(x, 0.0, z, yaw)).expect("the boat floats there")
+    }
+
+    fn row(t: &Terrain, k: &VehicleKind, p: Pose, dir: Vec3f) -> Pose {
+        step_water(t, k, p, dir, p.yaw, DT)
+    }
+
+    /// The least water under any point a boat's hull is read at.
+    fn least_depth(t: &Terrain, k: &VehicleKind, p: Pose) -> f32 {
+        let mut least = f32::INFINITY;
+        for c in &k.hull {
+            let (x, z) = p.to_world(c.x, c.z);
+            for (sx, sz) in samples(x, z, c.r) {
+                let depth = t.water_level(sx, sz).map_or(0.0, |l| l - t.ground(sx, sz));
+                least = least.min(depth);
+            }
+        }
+        least
+    }
+
+    /// A boat rides with its base its draft under the surface, goes where it
+    /// is rowed at its kind's speed, and is held where the water under any
+    /// part of its hull is shallower than its draft: it never leaves the
+    /// water and never grounds. Its driver's climb and dive are not read.
+    #[test]
+    fn a_boat_rides_at_the_waterline_and_is_held_by_the_shallows() {
+        let t = lake_with(&[]);
+        let boat = rowboat();
+        let mut p = launched(&t, boat, 0.0, 0.0, 0.0);
+        assert!((p.pos.y - (WATER_LEVEL - boat.draft)).abs() < 1e-4, "{p:?}");
+        assert!(water_pose_ok(&t, boat, p));
+        // Rowed west, with the helm held hard up as well: one tick's reach,
+        // and no rise.
+        let next = row(&t, boat, p, V(-1.0, 1.0, 0.0));
+        assert!((next.pos.x + boat.speed * DT).abs() < 1e-4, "{next:?}");
+        assert_eq!(next.pos.y, p.pos.y, "a boat neither climbs nor dives");
+        // On to the western shallows: held with water under all of it.
+        for _ in 0..200 {
+            p = row(&t, boat, p, V(-1.0, 0.0, 0.0));
+            assert!(water_pose_ok(&t, boat, p), "{p:?}");
+            assert!(least_depth(&t, boat, p) >= boat.draft, "{p:?}");
+        }
+        // The shelf a hand deep is at x = -14 and half a metre at -12: the
+        // hull's west rim stopped between them, where the water is its draft.
+        let rim = p.pos.x - boat.hull[0].r;
+        assert!((-13.5..-12.0).contains(&rim), "held with its rim at {rim}");
+        let held = row(&t, boat, p, V(-1.0, 0.0, 0.0));
+        assert!(same_pose(held, p), "{held:?} from {p:?}");
+        // The shallows hold a boat, they do not catch it: it rows off again.
+        let off = row(&t, boat, p, V(1.0, 0.0, 0.0));
+        assert!(off.pos.x > p.pos.x + 0.2, "{off:?}");
+    }
+
+    /// Rowed at a slant into the shallows, a boat slides along them: the
+    /// move along the bank is taken when the move into it is not.
+    #[test]
+    fn a_boat_slides_along_a_bank() {
+        let t = lake_with(&[]);
+        let boat = rowboat();
+        let mut p = launched(&t, boat, 0.0, 0.0, 0.0);
+        for _ in 0..200 {
+            p = row(&t, boat, p, V(-1.0, 0.0, 0.0));
+        }
+        // A slanted pull is a shorter one toward the bank, so it may close a
+        // little more of the last step's gap first; then it is all slide.
+        for _ in 0..20 {
+            p = row(&t, boat, p, V(-0.7, 0.0, -0.7));
+            assert!(water_pose_ok(&t, boat, p), "{p:?}");
+            assert!(least_depth(&t, boat, p) >= boat.draft, "{p:?}");
+        }
+        let before = p;
+        for _ in 0..20 {
+            p = row(&t, boat, p, V(-0.7, 0.0, -0.7));
+            assert!(water_pose_ok(&t, boat, p), "{p:?}");
+        }
+        assert!(
+            (p.pos.x - before.pos.x).abs() < 1e-3,
+            "it went into the bank: {p:?}"
+        );
+        assert!(p.pos.z < before.pos.z - 3.0, "it did not slide: {p:?}");
+    }
+
+    /// A river's current carries a boat as it carries a swimmer: with the
+    /// helm still it drifts down the stream at the current's speed, rowed
+    /// with it it goes faster than its kind, and against it slower. Still
+    /// water carries nothing.
+    #[test]
+    fn a_rivers_current_carries_a_boat() {
+        let boat = rowboat();
+        let t = river_with(&[(38.0, WATER_LEVEL), (-30.0, WATER_LEVEL)], 1.2);
+        // Mid-stream the current is the river's speed, down -z.
+        let p = launched(&t, boat, 0.0, 10.0, 0.0);
+        let drifted = row(&t, boat, p, Vec3f::ZERO);
+        assert!(
+            (drifted.pos.z - (10.0 - 1.2 * DT)).abs() < 1e-4,
+            "{drifted:?}"
+        );
+        assert_eq!(drifted.pos.x, 0.0);
+        let with = row(&t, boat, p, V(0.0, 0.0, -1.0));
+        assert!(
+            (p.pos.z - with.pos.z - (boat.speed + 1.2) * DT).abs() < 1e-4,
+            "{with:?}"
+        );
+        let against = row(&t, boat, p, V(0.0, 0.0, 1.0));
+        assert!(
+            (against.pos.z - p.pos.z - (boat.speed - 1.2) * DT).abs() < 1e-4,
+            "{against:?}"
+        );
+        // On a lake nothing drifts.
+        let lake = lake_with(&[]);
+        let q = launched(&lake, boat, 0.0, 10.0, 0.0);
+        assert!(same_pose(row(&lake, boat, q, Vec3f::ZERO), q));
+    }
+
+    /// A boat lies on gentle water. Where a river's surface falls more
+    /// steeply than `BOAT_MAX_GRADE` (a rapid, a chute, the lip of a fall)
+    /// no part of the hull goes: the boat is held at the rapid's head with
+    /// the current pressing on it, and held at its foot from below. It is
+    /// the steepness that holds it, not the drop under the hull: a boat
+    /// turned across the stream (a 2 m beam, a hand of fall) is held the
+    /// same.
+    #[test]
+    fn a_boat_is_held_at_the_head_of_a_rapid() {
+        let boat = rowboat();
+        let low = WATER_LEVEL - 0.8;
+        // Level water from z = 38 to 10, a rapid of 8 in 100 down to z = 0,
+        // then level to a pool.
+        let t = river_with(
+            &[
+                (38.0, WATER_LEVEL),
+                (10.0, WATER_LEVEL),
+                (0.0, low),
+                (-30.0, low),
+            ],
+            1.2,
+        );
+        // Lying along the stream its bow is 2.8 m ahead of its middle; lying
+        // across it, its side is 1 m ahead.
+        for (yaw, ahead) in [(0.0, 2.8), (std::f32::consts::FRAC_PI_2, 1.0)] {
+            let mut p = launched(&t, boat, 0.0, 25.0, yaw);
+            for _ in 0..400 {
+                p = row(&t, boat, p, V(0.0, 0.0, -1.0));
+                assert!(water_pose_ok(&t, boat, p), "{p:?}");
+            }
+            // Then the current alone, which closes what the last stroke left.
+            for _ in 0..100 {
+                p = row(&t, boat, p, Vec3f::ZERO);
+                assert!(water_pose_ok(&t, boat, p), "{p:?}");
+            }
+            let lead = p.pos.z - ahead;
+            assert!(
+                (10.0..10.07).contains(&lead),
+                "yaw {yaw}: held with its lead at z = {lead}"
+            );
+            assert!((p.pos.y - (WATER_LEVEL - boat.draft)).abs() < 1e-3, "{p:?}");
+            let held = row(&t, boat, p, Vec3f::ZERO);
+            assert!(same_pose(held, p), "{held:?} from {p:?}");
+            // From the pool below it is held at the rapid's foot.
+            let mut q = launched(&t, boat, 0.0, -15.0, yaw);
+            assert!((q.pos.y - (low - boat.draft)).abs() < 1e-3, "{q:?}");
+            for _ in 0..400 {
+                q = row(&t, boat, q, V(0.0, 0.0, 1.0));
+                assert!(water_pose_ok(&t, boat, q), "{q:?}");
+            }
+            let lead = q.pos.z + ahead;
+            assert!(
+                (-0.3..0.001).contains(&lead),
+                "yaw {yaw}: held with its lead at z = {lead}"
+            );
+        }
+        // A gentle reach (3 in 100) is rowed down, the boat riding down with
+        // the water, and up again against the current.
+        let gentle = river_with(&[(38.0, WATER_LEVEL), (-30.0, 7.0)], 0.5);
+        let mut r = launched(&gentle, boat, 0.0, 30.0, 0.0);
+        for _ in 0..200 {
+            r = row(&gentle, boat, r, V(0.0, 0.0, -1.0));
+            assert!(water_pose_ok(&gentle, boat, r), "{r:?}");
+        }
+        assert!(
+            r.pos.z < -20.0,
+            "it did not come down the gentle reach: {r:?}"
+        );
+        assert!(
+            r.pos.y < WATER_LEVEL - 1.2,
+            "nor ride down with the water: {r:?}"
+        );
+        for _ in 0..300 {
+            r = row(&gentle, boat, r, V(0.0, 0.0, 1.0));
+            assert!(water_pose_ok(&gentle, boat, r), "{r:?}");
+        }
+        assert!(r.pos.z > 25.0, "it did not come back up: {r:?}");
+    }
+
+    /// Where two waters of different levels meet, the surface steps. A hull
+    /// rides over a small step and never lies across a large one: a boat is
+    /// no way up or down a wall of water.
+    #[test]
+    fn a_hull_never_lies_across_a_step_in_the_water() {
+        let boat = rowboat();
+        let two_lakes = |lower: f32| {
+            let lake = |z: f32, level: f32| crate::world::water::Water {
+                name: "a test lake".into(),
+                center: [0.0, z],
+                level,
+                radius: 8.0,
+            };
+            // The first claims the ground both reach: the surface steps down
+            // at z = -0.2, where the upper lake's reach ends.
+            let waters =
+                crate::world::water::Waters::new(vec![lake(15.0, WATER_LEVEL), lake(-15.0, lower)])
+                    .expect("water");
+            channel_ground().with_waters(std::sync::Arc::new(waters))
+        };
+        // A step of 0.6 m: held with its bow at it.
+        let t = two_lakes(WATER_LEVEL - 0.6);
+        let mut p = launched(&t, boat, 0.0, 15.0, 0.0);
+        for _ in 0..200 {
+            p = row(&t, boat, p, V(0.0, 0.0, -1.0));
+            assert!(water_pose_ok(&t, boat, p), "{p:?}");
+        }
+        let bow = p.pos.z - 2.8;
+        assert!(
+            (-0.2..0.11).contains(&bow),
+            "held with its bow at z = {bow}"
+        );
+        assert!((p.pos.y - (WATER_LEVEL - boat.draft)).abs() < 1e-3, "{p:?}");
+        // And from below.
+        let mut q = launched(&t, boat, 0.0, -15.0, 0.0);
+        for _ in 0..200 {
+            q = row(&t, boat, q, V(0.0, 0.0, 1.0));
+            assert!(water_pose_ok(&t, boat, q), "{q:?}");
+        }
+        assert!(q.pos.z + 2.8 < -0.19, "it climbed the step: {q:?}");
+        // A step of a hand is ridden over, the boat on the water its middle
+        // is over.
+        let t = two_lakes(WATER_LEVEL - 0.2);
+        let mut p = launched(&t, boat, 0.0, 15.0, 0.0);
+        for _ in 0..200 {
+            p = row(&t, boat, p, V(0.0, 0.0, -1.0));
+            assert!(water_pose_ok(&t, boat, p), "{p:?}");
+        }
+        assert!(p.pos.z < -15.0, "it was held at a step of a hand: {p:?}");
+        assert!(
+            (p.pos.y - (WATER_LEVEL - 0.2 - boat.draft)).abs() < 1e-3,
+            "{p:?}"
+        );
+    }
+
+    /// A small hull rowed slantwise at a wall of water never comes out on
+    /// the other side of it. The points a hull is read at are a cross along
+    /// the world's axes, so on the slant a step as long as one piece of the
+    /// way has room for the wall between where the cross was and where it
+    /// is next; each piece must also ride within a hand of the piece before
+    /// it. Held from above and from below, on all four slants.
+    #[test]
+    fn a_small_hull_rowed_slantwise_never_hops_a_step_in_the_water() {
+        use std::f32::consts::PI;
+        let boat = skiff();
+        let r = boat.hull[0].r;
+        // A round water 4 m in reach in the deep middle of the channel, 0.6 m
+        // under the lake round it; written first, it decides the water where
+        // both reach.
+        let (cx, cz, reach) = (0.0f32, 4.0f32, 4.0f32);
+        let low = WATER_LEVEL - 0.6;
+        let pot = crate::world::water::Water {
+            name: "the test pot".into(),
+            center: [cx, cz],
+            level: low,
+            radius: reach / crate::world::water::WATER_REACH,
+        };
+        let waters =
+            crate::world::water::Waters::new(vec![pot, still(WATER_LEVEL)]).expect("water");
+        let t = channel_ground().with_waters(std::sync::Arc::new(waters));
+        let (mut rowed, mut room) = (0, 0);
+        for quarter in 0..4 {
+            let bearing = PI / 4.0 + quarter as f32 * PI / 2.0;
+            let (nx, nz) = (bearing.cos(), bearing.sin());
+            for outward in [true, false] {
+                let way: f32 = if outward { 1.0 } else { -1.0 };
+                for a in 0..=60 {
+                    // The hull's middle from 0.20 to 0.50 m short of the wall.
+                    let short = 0.20 + a as f32 * 0.005;
+                    let d = reach - way * short;
+                    let Some(from) = afloat_at(&t, &boat, at(cx + nx * d, 0.0, cz + nz * d, 0.0))
+                    else {
+                        continue;
+                    };
+                    for s in 0..=8 {
+                        // A step of 0.56 to 0.60 m: one piece of the way
+                        // (1.5 radii), and more than the cross is wide on
+                        // the slant (1.41 radii).
+                        let step = 0.56 + s as f32 * 0.005;
+                        let pace = step / (boat.speed * DT);
+                        let dir = V(nx * way * pace, 0.0, nz * way * pace);
+                        let got = step_water(&t, &boat, from, dir, from.yaw, DT);
+                        rowed += 1;
+                        assert!(water_pose_ok(&t, &boat, got), "{got:?} from {from:?}");
+                        assert!(
+                            (got.pos.y - from.pos.y).abs() < 1e-3,
+                            "it hopped the step: {got:?} from {from:?} by {step} m"
+                        );
+                        // What the hull's own reading has room for: the end
+                        // of the step afloat on the other water.
+                        let end = at(
+                            from.pos.x + nx * way * step,
+                            0.0,
+                            from.pos.z + nz * way * step,
+                            0.0,
+                        );
+                        if afloat_at(&t, &boat, end)
+                            .is_some_and(|e| (e.pos.y - from.pos.y).abs() > 0.5)
+                        {
+                            room += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(rowed > 1_000, "too few of the steps began afloat ({rowed})");
+        assert!(
+            room >= 8,
+            "the test holds nothing: no step's end lay afloat past the wall ({room}, r = {r})"
+        );
+        // Straight at it along an axis it is held too, with its rim at the
+        // wall (the reading alone sees that one).
+        let mut p = launched(&t, &boat, cx, cz, 0.0);
+        for _ in 0..40 {
+            p = row(&t, &boat, p, V(0.0, 0.0, -0.3));
+            assert!(water_pose_ok(&t, &boat, p), "{p:?}");
+        }
+        assert!((p.pos.y - (low - boat.draft)).abs() < 1e-3, "{p:?}");
+        assert!(p.pos.z - r > cz - reach - 1e-3, "{p:?}");
+    }
+
+    /// A boat fast enough for its tick to be tested in pieces is held by a
+    /// thin wall standing in the water wherever it starts from: never on the
+    /// far side of it, though the end of its step alone would be clear.
+    #[test]
+    fn a_fast_boat_is_tested_all_the_way() {
+        let boat = skiff();
+        let r = boat.hull[0].r;
+        // A wall a tenth of a metre through across the channel at z = 0.
+        let wall = Prism::rect(-20.0, 0.0, 20.0, 0.1, 0.0, 20.0);
+        let t = lake_with(&[wall]);
+        let reach = boat.speed * DT;
+        let mut cleared = 0;
+        for k in 0..=110 {
+            let z = 0.1 + r + 0.005 + k as f32 * 0.01;
+            let from = launched(&t, &boat, 0.0, z, 0.0);
+            let got = row(&t, &boat, from, V(0.0, 0.0, -1.0));
+            assert!(water_pose_ok(&t, &boat, got), "{got:?}");
+            assert!(
+                got.pos.z - r >= 0.1 - 1e-3,
+                "it went through the wall: {got:?} from {from:?}"
+            );
+            // Its step's end alone is clear of the wall on the far side.
+            if z - reach + r < 0.0 {
+                cleared += 1;
+            }
+        }
+        assert!(cleared >= 40, "the test holds nothing ({cleared})");
+        // Off the wall it goes its whole reach.
+        let from = launched(&t, &boat, 0.0, 10.0, 0.0);
+        let got = row(&t, &boat, from, V(0.0, 0.0, 1.0));
+        assert!((got.pos.z - (10.0 + reach)).abs() < 1e-3, "{got:?}");
+    }
+
+    /// A boat passes under a bridge its top clears and is stopped by one it
+    /// does not fit under; a pier standing in the water stops it whole.
+    #[test]
+    fn a_boat_fits_under_a_bridge_or_does_not() {
+        let boat = rowboat();
+        let waterline = WATER_LEVEL - boat.draft;
+        // A deck across the channel at z = -10 to -8, a hand over the boat's
+        // top; another at z = -22 to -20 a hand under it.
+        let high = floor_prism(
+            -20.0,
+            -10.0,
+            20.0,
+            -8.0,
+            waterline + boat.top + 0.1,
+            waterline + boat.top + 0.5,
+        );
+        let low = floor_prism(
+            -20.0,
+            -22.0,
+            20.0,
+            -20.0,
+            waterline + boat.top - 0.1,
+            waterline + boat.top + 0.5,
+        );
+        let t = lake_with(&[high, low]);
+        let mut p = launched(&t, boat, 0.0, 0.0, 0.0);
+        for _ in 0..200 {
+            p = row(&t, boat, p, V(0.0, 0.0, -1.0));
+            assert!(water_pose_ok(&t, boat, p), "{p:?}");
+        }
+        // Under the first and up to the second: its bow circle's rim is at
+        // the low deck's edge.
+        let bow = p.pos.z - 2.8;
+        assert!(
+            (-20.0..-19.5).contains(&bow),
+            "held with its bow at z = {bow}"
+        );
+        // A pier in mid-channel: the hull stops whole, short of it.
+        let pier = Prism::rect(-0.5, -10.0, 0.5, -9.0, 0.0, 20.0);
+        let t = lake_with(&[pier]);
+        let mut p = launched(&t, boat, 0.0, 0.0, 0.0);
+        for _ in 0..200 {
+            p = row(&t, boat, p, V(0.0, 0.0, -1.0));
+            assert!(water_pose_ok(&t, boat, p), "{p:?}");
+        }
+        let bow = p.pos.z - 2.8;
+        assert!(
+            (-9.0..-8.5).contains(&bow),
+            "held with its bow at z = {bow}"
+        );
+        // And it is rowed round the pier: the hull's edge is a metre off its
+        // middle, the pier's half a metre.
+        let mut p = launched(&t, boat, 3.0, 0.0, 0.0);
+        for _ in 0..200 {
+            p = row(&t, boat, p, V(0.0, 0.0, -1.0));
+        }
+        assert!(p.pos.z < -20.0, "it did not pass beside the pier: {p:?}");
+    }
+
+    /// A boat is put on the water its owner is in or beside, in the owner's
+    /// reach and never through a wall; with no water near there is no berth.
+    #[test]
+    fn a_boat_is_berthed_on_the_water_beside_its_owner() {
+        let boat = rowboat();
+        let t = lake_with(&[]);
+        // Standing on the west bank, facing the water (east: a body faces -z
+        // turned by its yaw, so -90 degrees).
+        let east = -std::f32::consts::FRAC_PI_2;
+        let on_the_bank = V(-16.0, t.ground(-16.0, 5.0), 5.0);
+        let (pose, spot) = boat_berth(&t, boat, on_the_bank, east).expect("a berth off the bank");
+        assert!(water_pose_ok(&t, boat, pose), "{pose:?}");
+        assert!(in_boarding_reach(&t, boat, pose, on_the_bank), "{pose:?}");
+        assert_eq!(xyz(water_spot(&t, pose.pos.x, pose.pos.z)), xyz(Some(spot)));
+        // Facing away from the water it is still found: behind them.
+        assert!(boat_berth(&t, boat, on_the_bank, -east).is_some());
+        // Swimming in the middle: the boat comes up under them.
+        let swimming = V(0.0, WATER_LEVEL - crate::world::water::FLOAT_DRAFT, 3.0);
+        let (pose, _) = boat_berth(&t, boat, swimming, 0.0).expect("a berth round a swimmer");
+        assert!((pose.pos.x, pose.pos.z) == (0.0, 3.0), "{pose:?}");
+        // Far up the bank there is no water in reach.
+        let inland = V(-30.0, 10.0, 5.0);
+        assert!(boat_berth(&t, boat, inland, east).is_none());
+        // A wall along the bank between the owner and the water: no berth,
+        // though the water is as near (the owner is seated at once, so the
+        // boat would be a way through the wall).
+        let wall = Prism::rect(-15.4, -30.0, -15.2, 30.0, 0.0, 30.0);
+        let walled = lake_with(&[wall]);
+        assert!(boat_berth(&walled, boat, on_the_bank, east).is_none());
+        // A position that is no number is no berth.
+        assert!(boat_berth(&t, boat, V(f32::NAN, 0.0, 0.0), 0.0).is_none());
+    }
+
+    /// Whoever leaves a boat is put in the water under it: afloat where it is
+    /// deep, standing on the bed where it is waded, and never on dry ground,
+    /// in a pier, or in water no swimmer reaches.
+    #[test]
+    fn a_body_leaves_a_boat_into_the_water() {
+        let pier = Prism::rect(-0.5, -10.0, 0.5, -9.0, 0.0, 20.0);
+        let t = lake_with(&[pier]);
+        let float = WATER_LEVEL - crate::world::water::FLOAT_DRAFT;
+        assert_eq!(xyz(water_spot(&t, 0.0, 0.0)), Some((0.0, float, 0.0)));
+        // Half a metre of water at x = -12: waded.
+        assert_eq!(xyz(water_spot(&t, -12.0, 0.0)), Some((-12.0, 8.5, 0.0)));
+        assert!(water_spot(&t, -20.0, 0.0).is_none(), "dry ground");
+        assert!(water_spot(&t, 0.0, -9.5).is_none(), "inside the pier");
+        assert!(water_spot(&t, f32::NAN, 0.0).is_none());
+        // Each medium sets down in its own element.
+        assert_eq!(
+            xyz(set_down_spot(&t, Medium::Water, 0.0, 0.0)),
+            xyz(water_spot(&t, 0.0, 0.0))
+        );
+        assert!(
+            set_down_spot(&t, Medium::Air, 0.0, 0.0).is_none(),
+            "no landing on a lake"
+        );
+        assert!(set_down_spot(&t, Medium::Air, -20.0, 0.0).is_some());
+        assert!(set_down_spot(&t, Medium::Water, -20.0, 0.0).is_none());
+        // A pond the flood from the town never reaches: a hollow walled in by
+        // faces. Nothing is put in it and no boat floats on it.
+        let n = 21;
+        let mut h = vec![0.0; n * n];
+        for iz in 0..n {
+            for ix in 0..n {
+                let (dx, dz) = (ix as i64 - 15, iz as i64 - 10);
+                // A crater's rim 60 m up round a floor 20 m down.
+                if dx.abs() <= 3 && dz.abs() <= 3 {
+                    h[iz * n + ix] = if dx.abs() <= 1 && dz.abs() <= 1 {
+                        -20.0
+                    } else {
+                        60.0
+                    };
+                }
+            }
+        }
+        let crater = crate::world::water::Water {
+            name: "the crater".into(),
+            center: [50.0, 0.0],
+            level: 50.0,
+            radius: 12.0,
+        };
+        let lost = Terrain::from_heights(20, 10.0, [0.0; 3], -30.0, h)
+            .expect("a valid ground")
+            .with_waters(std::sync::Arc::new(
+                crate::world::water::Waters::new(vec![crater]).expect("water"),
+            ));
+        assert!(
+            lost.water_level(50.0, 0.0).is_some(),
+            "the crater holds water"
+        );
+        assert!(water_spot(&lost, 50.0, 0.0).is_none());
+        let punt = VehicleKind {
+            hull: vec![HullCircle {
+                x: 0.0,
+                z: 0.0,
+                r: 0.5,
+            }],
+            seats: vec![Seat {
+                x: 0.0,
+                y: 0.35,
+                z: 0.0,
+            }],
+            ..rowboat().clone()
+        };
+        punt.check().expect("a valid punt");
+        assert!(afloat_at(&lost, &punt, at(50.0, 0.0, 0.0, 0.0)).is_none());
+    }
+
     // ── The step's fixtures: what holds the client's copy of the step ───
 
     /// The fixtures' ground: a plate of 32 cells of 5 m (x and z from -80 to
@@ -1325,11 +2307,68 @@ seats = [[0.0, 0.0, 0.0]]
         // 55 to 80
         0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     ];
-    /// The lake in the trench: its level, its centre and its radius.
-    const FIXTURE_WATER: (f32, [f32; 2], f32) = (-1.0, [-40.0, 0.0], 20.0);
-    /// How many cases of each kind the file holds.
+    /// The still waters, each one's level, centre and radius. The first
+    /// listed claims the ground two reach. First a pot: a small round water
+    /// (4.75 m in reach) in the third of the others, 0.6 m under it, so its
+    /// wall faces every way and a hull can be rowed at it slantwise. Then
+    /// the waters down the trench, north to south, each taking over where
+    /// the reach of the one before it ends, a step lower: the mere the river
+    /// runs into; 0.15 m down, a step a hull rides over; 0.4 m down, one
+    /// only the far end of a long hull may lie across; 0.6 m down, one no
+    /// hull lies across. (Down the trench's middle the steps are at
+    /// z = -8.5, where the reach of the river's mouth ends, -19.7 and
+    /// -31.7.)
+    const FIXTURE_WATERS: [(f32, [f32; 2], f32); 5] = [
+        (FIXTURE_POT.0, [FIXTURE_POT.1, FIXTURE_POT.2], FIXTURE_POT.3),
+        (-1.0, [-40.0, 8.0], 7.0),
+        (-1.15, [-40.0, 5.0], 13.0),
+        (-1.55, [-40.0, -7.0], 13.0),
+        (-2.15, [-40.0, -44.0], 8.0),
+    ];
+    /// The pot: its level, its centre's x and z, and its radius.
+    const FIXTURE_POT: (f32, f32, f32, f32) = (-2.15, -40.0, -25.7, 2.5);
+    /// Where the steps in the still water cross the trench's middle, and
+    /// how many of the boats' steps must begin within a hull's length of
+    /// each for the file to hold the rule about them.
+    const FIXTURE_WATER_STEPS: [f32; 3] = [-8.5, -19.7, -31.7];
+    const FIXTURE_STEPS_AT_A_STEP: usize = 12;
+    /// The thin walls standing in the water (weirs), a tenth of a metre
+    /// through, as boxes: least x and z, greatest x and z. Two across the
+    /// trench and two along it, on the mere, on the second and the fourth
+    /// still water and on the river's lower reach.
+    const FIXTURE_WEIRS: [(f32, f32, f32, f32); 4] = [
+        (-42.5, 4.0, -38.5, 4.1),
+        (-38.0, -16.0, -37.9, -12.0),
+        (-42.0, -36.5, -38.0, -36.4),
+        (-41.6, 18.0, -41.5, 22.0),
+    ];
+    /// How many of the boats' steps must be ones whose end alone would be
+    /// afloat while the way to it is not (a weir, a step in the water, a
+    /// shoal crossed between two pieces of a fast boat's step), and how many
+    /// of those must be the pot's wall taken slantwise: the file holds the
+    /// rule that a boat's step is tested all the way only by these.
+    const FIXTURE_STEPS_PAST: usize = 24;
+    const FIXTURE_STEPS_SLANTED: usize = 6;
+    /// How many steps slantwise at the pot's wall the file keeps at most.
+    const FIXTURE_SLANT_CASES: usize = 48;
+    /// The river that runs down the trench into the lake's north end: its
+    /// width, and each point of its line from the source down (x, z, the
+    /// level of its surface there, the current mid-stream). A gentle reach, a
+    /// rapid no boat lies on, and a gentle reach again to the mouth; the line
+    /// wanders, so its bends and the way it runs are part of the answers.
+    const FIXTURE_RIVER_WIDTH: f32 = 20.0;
+    const FIXTURE_RIVER: [(f32, f32, f32, f32); 4] = [
+        (-41.0, 38.0, -0.2, 1.2),
+        (-39.0, 30.0, -0.3, 1.0),
+        (-40.5, 24.0, -0.9, 1.3),
+        (-40.0, 14.0, -1.0, 0.6),
+    ];
+    /// How many cases of each kind the file holds: steps in the air, steps on
+    /// the water, floors under a hull, and where a boat rides or does not.
     const FIXTURE_STEPS: usize = 800;
+    const FIXTURE_BOAT_STEPS: usize = 400;
     const FIXTURE_FLOORS: usize = 150;
+    const FIXTURE_FLOATS: usize = 120;
     /// How far a replayed answer may be from the held one, metres and
     /// radians: the sums are the same on every build, their last bit (a
     /// sine's, a cosine's) is not.
@@ -1343,17 +2382,21 @@ seats = [[0.0, 0.0, 0.0]]
     const FIXTURE_HEADER: &str = "\
 # Written by `cargo test` (world/vehicles.rs, step_fixtures); do not edit.
 # Regenerate with PD_WRITE_FIXTURES=1 after a deliberate change to the step.
-# What one tick (0.05 s) of an air vehicle's step answers over a small scenery,
-# for the client's tools/check_vehicle_step.gd to replay through its copy.
+# What one tick (0.05 s) of a vehicle's step answers over a small scenery, for
+# the client's tools/check_vehicle_step.gd to replay through its copy.
 # ground cells cell_size floor h0 .. hn  (a plate centred on the origin; the
 #   height depends on x alone: a line through these heights, the first at
 #   x = -cells * cell_size / 2; never under the floor)
-# water level centre_x centre_z reach  (over ground lower than the level,
-#   within reach of the centre)
+# water level centre_x centre_z radius  (over ground lower than the level,
+#   within a still water's reach of the centre: WATER_REACH radii; where two
+#   reach, the one written first)
+# river width n x z level speed ...  (its line from the source down; within
+#   its reach the river decides the water)
 # prism flags base top sight_scale n x z ...
-# kind id speed turn_rate top n x z r ...
+# kind id medium speed turn_rate top draft n x z r ...
 # step kind x y z yaw dir_x dir_y dir_z want_yaw -> x y z yaw
 # floor kind x y z yaw -> the floor under the hull
+# afloat kind x z yaw -> the height a boat's base rides at there, or none
 ";
 
     /// A wide test hull: two circles abreast and one behind them, so the
@@ -1367,6 +2410,7 @@ seats = [[0.0, 0.0, 0.0]]
             speed: 12.0,
             turn_rate: 4.0,
             top: 2.5,
+            draft: 0.0,
             boarding_reach: 4.0,
             park_secs: 300,
             hull: vec![
@@ -1405,6 +2449,84 @@ seats = [[0.0, 0.0, 0.0]]
             ],
         };
         kind.check().expect("the test raft is a valid kind");
+        kind
+    }
+
+    /// A small test boat: one circle on its middle (a turn sweeps nothing),
+    /// quick, a shallow draft.
+    fn punt() -> VehicleKind {
+        let kind = VehicleKind {
+            id: "punt".into(),
+            name: "Test Punt".into(),
+            medium: Medium::Water,
+            speed: 8.0,
+            turn_rate: 5.0,
+            top: 2.3,
+            draft: 0.15,
+            boarding_reach: 4.0,
+            park_secs: 300,
+            hull: vec![HullCircle {
+                x: 0.0,
+                z: 0.0,
+                r: 0.7,
+            }],
+            seats: vec![Seat {
+                x: 0.0,
+                y: 0.3,
+                z: 0.0,
+            }],
+        };
+        kind.check().expect("the test punt is a valid kind");
+        kind
+    }
+
+    /// A test boat as thin and as fast as a kind may be: one circle of
+    /// 0.4 m at 40 m/s, so a tick's step is tested in four pieces.
+    fn skiff() -> VehicleKind {
+        let kind = VehicleKind {
+            id: "skiff".into(),
+            name: "Test Skiff".into(),
+            medium: Medium::Water,
+            speed: 40.0,
+            turn_rate: 20.0,
+            top: 2.3,
+            draft: 0.3,
+            boarding_reach: 4.0,
+            park_secs: 300,
+            hull: vec![HullCircle {
+                x: 0.0,
+                z: 0.0,
+                r: 0.4,
+            }],
+            seats: vec![Seat {
+                x: 0.0,
+                y: 0.3,
+                z: 0.0,
+            }],
+        };
+        kind.check().expect("the test skiff is a valid kind");
+        kind
+    }
+
+    /// A wide, deep test boat: two circles abreast and one astern, a keel
+    /// that grounds where the others float, tall enough to meet a low deck.
+    fn scow() -> VehicleKind {
+        let circle = |x: f32, z: f32| HullCircle { x, z, r: 1.2 };
+        let seat = |x: f32, z: f32| Seat { x, y: 1.0, z };
+        let kind = VehicleKind {
+            id: "scow".into(),
+            name: "Test Scow".into(),
+            medium: Medium::Water,
+            speed: 5.0,
+            turn_rate: 1.5,
+            top: 3.2,
+            draft: 0.9,
+            boarding_reach: 4.0,
+            park_secs: 300,
+            hull: vec![circle(-1.1, 0.0), circle(1.1, 0.0), circle(0.0, 1.8)],
+            seats: vec![seat(-1.1, 0.0), seat(1.1, 0.0), seat(0.0, 1.8)],
+        };
+        kind.check().expect("the test scow is a valid kind");
         kind
     }
 
@@ -1528,12 +2650,21 @@ seats = [[0.0, 0.0, 0.0]]
             deck.top = snap3(deck.base + 0.4);
             prisms.push(deck);
         }
+        // Weirs: thin walls standing in the water from under the bed to over
+        // any boat's top. What a fast boat's step must not carry it across
+        // between two tests.
+        for (x0, z0, x1, z1) in FIXTURE_WEIRS {
+            prisms.push(Prism::rect(x0, z0, x1, z1, -7.0, 4.0));
+        }
         (prisms, walls)
     }
 
     /// The scenery the fixtures' answers are made on, and the kinds they are
-    /// made for: the shipped three, the barge (long and tall) and the raft
-    /// (wide).
+    /// made for: the shipped ones, and test hulls for what no shipped kind
+    /// has (in the air the barge, long and tall, and the raft, wide; on the
+    /// water the punt, one small circle, the scow, wide and deep, and the
+    /// skiff, thin and fast enough for a tick's step to be tested in
+    /// pieces).
     struct FixtureWorld {
         terrain: Terrain,
         prisms: Vec<Prism>,
@@ -1549,14 +2680,32 @@ seats = [[0.0, 0.0, 0.0]]
             for _ in 0..n {
                 heights.extend_from_slice(&FIXTURE_PROFILE);
             }
-            let (level, center, radius) = FIXTURE_WATER;
-            let waters = crate::world::water::Waters::new(vec![crate::world::water::Water {
-                name: "Fixture Mere".into(),
-                center,
-                level,
-                radius,
-            }])
-            .expect("a valid water");
+            let river = crate::world::water::River {
+                name: "Fixture Run".into(),
+                width: FIXTURE_RIVER_WIDTH,
+                points: FIXTURE_RIVER
+                    .iter()
+                    .map(|&(x, z, level, speed)| crate::world::water::RiverPoint {
+                        at: [x, z],
+                        level,
+                        speed,
+                    })
+                    .collect(),
+            };
+            let waters = crate::world::water::Waters::new(
+                FIXTURE_WATERS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(level, center, radius))| crate::world::water::Water {
+                        name: format!("Fixture Water {}", i + 1),
+                        center,
+                        level,
+                        radius,
+                    })
+                    .collect(),
+            )
+            .and_then(|w| w.with_rivers(vec![river]))
+            .expect("valid waters");
             let ground = Terrain::from_heights(
                 FIXTURE_CELLS,
                 FIXTURE_CELL,
@@ -1573,6 +2722,9 @@ seats = [[0.0, 0.0, 0.0]]
             let mut kinds = kinds().to_vec();
             kinds.push(barge());
             kinds.push(raft());
+            kinds.push(punt());
+            kinds.push(scow());
+            kinds.push(skiff());
             Self {
                 terrain,
                 prisms,
@@ -1594,16 +2746,19 @@ seats = [[0.0, 0.0, 0.0]]
                 write!(out, " {h:?}").unwrap();
             }
             out.push('\n');
-            let (level, center, radius) = FIXTURE_WATER;
-            writeln!(
-                out,
-                "water {:?} {:?} {:?} {:?}",
-                level,
-                center[0],
-                center[1],
-                radius * crate::world::water::WATER_REACH
-            )
-            .unwrap();
+            for (level, center, radius) in FIXTURE_WATERS {
+                writeln!(
+                    out,
+                    "water {:?} {:?} {:?} {:?}",
+                    level, center[0], center[1], radius
+                )
+                .unwrap();
+            }
+            write!(out, "river {FIXTURE_RIVER_WIDTH:?} {}", FIXTURE_RIVER.len()).unwrap();
+            for (x, z, level, speed) in FIXTURE_RIVER {
+                write!(out, " {x:?} {z:?} {level:?} {speed:?}").unwrap();
+            }
+            out.push('\n');
             for q in &self.prisms {
                 write!(
                     out,
@@ -1623,11 +2778,16 @@ seats = [[0.0, 0.0, 0.0]]
             for k in &self.kinds {
                 write!(
                     out,
-                    "kind {} {:?} {:?} {:?} {}",
+                    "kind {} {} {:?} {:?} {:?} {:?} {}",
                     k.id,
+                    match k.medium {
+                        Medium::Air => "air",
+                        Medium::Water => "water",
+                    },
                     k.speed,
                     k.turn_rate,
                     k.top,
+                    k.draft,
                     k.hull.len()
                 )
                 .unwrap();
@@ -1679,6 +2839,27 @@ seats = [[0.0, 0.0, 0.0]]
             }
             x += 2.5;
         }
+        // And every stretch of the fixtures' water is water a swimmer
+        // reaches, so the flight map never has a say in where a boat lies
+        // (the client holds none).
+        let mut x = -FIXTURE_HALF_X - 5.7;
+        while x <= FIXTURE_HALF_X + 6.0 {
+            let mut z = -FIXTURE_HALF_Z - 5.7;
+            while z <= FIXTURE_HALF_Z + 6.0 {
+                assert!(
+                    t.water_level(x, z).is_none() || map.landable(x, z),
+                    "the fixtures' water is not reached at {x}, {z}"
+                );
+                z += 0.7;
+            }
+            x += 0.7;
+        }
+        let air: Vec<&VehicleKind> = w.kinds.iter().filter(|k| k.medium == Medium::Air).collect();
+        let boats: Vec<&VehicleKind> = w
+            .kinds
+            .iter()
+            .filter(|k| k.medium == Medium::Water)
+            .collect();
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x0A1B_5EA7);
         let mut out = w.describe();
         const NUDGE: f32 = 0.000_05;
@@ -1730,7 +2911,7 @@ seats = [[0.0, 0.0, 0.0]]
                 tries < 400_000,
                 "the step fixtures do not fill ({steps} kept)"
             );
-            let k = &w.kinds[tries % w.kinds.len()];
+            let k = air[tries % air.len()];
             let yaw: f32 = if rng.gen_bool(0.15) {
                 [0.0, PI / 2.0, -PI / 2.0, -PI][rng.gen_range(0..4)]
             } else {
@@ -2006,6 +3187,322 @@ seats = [[0.0, 0.0, 0.0]]
             steps += 1;
         }
 
+        // On the water: the river down the trench, the mere it runs into and
+        // the still waters below it, each a step lower.
+        // What stands in the water or over it (a corner of it over the wet).
+        let wet: Vec<&Prism> = w
+            .prisms
+            .iter()
+            .filter(|q| q.flags & FLAG_WALK != 0)
+            .filter(|q| q.corners.iter().any(|c| t.water_level(c.x, c.z).is_some()))
+            .collect();
+        assert!(
+            wet.len() >= 4,
+            "too little stands in the fixtures' water ({} solids)",
+            wet.len()
+        );
+        let nudges = [
+            (NUDGE, 0.0, 0.0),
+            (-NUDGE, 0.0, 0.0),
+            (0.0, NUDGE, 0.0),
+            (0.0, -NUDGE, 0.0),
+            (0.0, 0.0, TURN_NUDGE),
+            (0.0, 0.0, -TURN_NUDGE),
+        ];
+        let fleetest = (0..boats.len())
+            .max_by(|a, b| {
+                let pace = |i: &usize| boats[*i].speed / boats[*i].min_radius();
+                pace(a).total_cmp(&pace(b))
+            })
+            .expect("the fixtures have boats");
+        assert!(
+            boats[fleetest].speed * DT >= SWEEP_PIECE * boats[fleetest].min_radius(),
+            "no boat in the fixtures rows a piece of its way in a tick"
+        );
+        let mut kept_by = vec![0usize; boats.len()];
+        let mut slant_kept = 0usize;
+        let mut steps = 0;
+        let mut tries = 0;
+        let mut at_a_step = [0usize; FIXTURE_WATER_STEPS.len()];
+        let (mut past, mut slanted) = (0usize, 0usize);
+        while steps < FIXTURE_BOAT_STEPS {
+            tries += 1;
+            assert!(
+                tries < 400_000,
+                "the boat fixtures do not fill ({steps} kept)"
+            );
+            // Which case (below). The slant at the pot's wall is rowed by the
+            // boat that goes furthest in a tick for its size: only one whose
+            // tick is a whole piece of its way has room to hop the wall.
+            // Any other is rowed by the boat with the fewest steps kept so far
+            // (a thin hull floats nearly anywhere and a long one seldom, so
+            // taking turns would leave the file to the thin one).
+            let case = match rng.gen_range(0..16) {
+                // (Enough of the slant: the rest of the file is the others'.)
+                slant if slant >= 14 && slant_kept >= FIXTURE_SLANT_CASES => slant - 14,
+                case => case,
+            };
+            let ki = if case >= 14 {
+                fleetest
+            } else {
+                (0..boats.len())
+                    .min_by_key(|i| kept_by[*i])
+                    .expect("the fixtures have boats")
+            };
+            let k = boats[ki];
+            let yaw: f32 = if rng.gen_bool(0.15) {
+                [0.0, PI / 2.0, -PI / 2.0, -PI][rng.gen_range(0..4)]
+            } else {
+                rng.gen_range(-PI..PI)
+            };
+            // One circle of the hull, and where it is from the hull's middle.
+            let circle = k.hull[rng.gen_range(0..k.hull.len())];
+            let (ox, oz) = {
+                let (wx, wz) = pose_at(0.0, 0.0, 0.0, yaw).to_world(circle.x, circle.z);
+                (wx, wz)
+            };
+            // A direction set here is rowed as it is (the cases below).
+            let mut rowed: Option<Vec3f> = None;
+            let mut on_the_slant = false;
+            // Where, and what it is rowed at.
+            let (x, z, aim): (f32, f32, Option<(f32, f32)>) = match case {
+                // Straight at a weir from short of it, one circle of the
+                // hull leading: from a hair off it to as far as a fast boat's
+                // step would clear it from.
+                12 | 13 => {
+                    let (x0, z0, x1, z1) = FIXTURE_WEIRS[rng.gen_range(0..FIXTURE_WEIRS.len())];
+                    let gap = circle.r
+                        + if rng.gen_bool(0.4) {
+                            rng.gen_range(0.005..0.25f32)
+                        } else {
+                            rng.gen_range(0.25..1.1f32)
+                        };
+                    let near_side = rng.gen_bool(0.5);
+                    let (cx, cz, dir) = if x1 - x0 < 0.2 {
+                        let cz = rng.gen_range(z0 + 0.5..z1 - 0.5);
+                        if near_side {
+                            (x0 - gap, cz, V(1.0, 0.0, 0.0))
+                        } else {
+                            (x1 + gap, cz, V(-1.0, 0.0, 0.0))
+                        }
+                    } else {
+                        let cx = rng.gen_range(x0 + 0.5..x1 - 0.5);
+                        if near_side {
+                            (cx, z0 - gap, V(0.0, 0.0, 1.0))
+                        } else {
+                            (cx, z1 + gap, V(0.0, 0.0, -1.0))
+                        }
+                    };
+                    rowed = Some(dir);
+                    (cx - ox, cz - oz, None)
+                }
+                // Slantwise at the pot's wall, from inside it or from
+                // outside, by a step as long as one piece of the hull's way:
+                // the hull's cross of points has room for the wall between
+                // two pieces.
+                14 | 15 => {
+                    let (_, px, pz, radius) = FIXTURE_POT;
+                    let reach = radius * crate::world::water::WATER_REACH;
+                    let bearing = PI / 4.0
+                        + rng.gen_range(0..4) as f32 * PI / 2.0
+                        + rng.gen_range(-0.02..0.02f32);
+                    let (nx, nz) = (bearing.cos(), bearing.sin());
+                    let way: f32 = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
+                    let small = k.min_radius();
+                    let short = small * rng.gen_range(0.66..0.83f32);
+                    let step = small * rng.gen_range(1.43..1.495f32);
+                    let pace = (step / (k.speed * DT)).min(1.0);
+                    let d = reach - way * short;
+                    rowed = Some(V(nx * way * pace, 0.0, nz * way * pace));
+                    on_the_slant = true;
+                    (px + nx * d - ox, pz + nz * d - oz, None)
+                }
+                // By a side of the trench, where the water shoals.
+                0..=2 => {
+                    let side: f32 = if rng.gen_bool(0.5) { -1.0 } else { 1.0 };
+                    let x = -40.0 + side * rng.gen_range(3.0..9.5f32);
+                    let z = rng.gen_range(-38.0..38.0f32);
+                    let at = (x + side * 10.0, z + rng.gen_range(-3.0..3.0f32));
+                    (x, z, Some(at))
+                }
+                // Above the rapid's head or below its foot.
+                3 | 4 => {
+                    let (edge, toward): (f32, f32) = if rng.gen_bool(0.5) {
+                        (30.0, -1.0)
+                    } else {
+                        (24.0, 1.0)
+                    };
+                    let x = -40.0 + rng.gen_range(-4.0..4.0f32);
+                    let z = edge - toward * rng.gen_range(0.0..5.0f32);
+                    let at = (x + rng.gen_range(-2.0..2.0f32), edge + toward * 8.0);
+                    (x, z, Some(at))
+                }
+                // By something standing in the water or over it.
+                5..=7 => {
+                    let q = wet[rng.gen_range(0..wet.len())];
+                    let c = q.corners[rng.gen_range(0..q.corners.len())];
+                    (
+                        c.x + rng.gen_range(-4.0..4.0f32),
+                        c.z + rng.gen_range(-4.0..4.0f32),
+                        Some(middle(q)),
+                    )
+                }
+                // By a step in the still water, rowed at it from above or
+                // from below.
+                8 | 9 => {
+                    let edge = FIXTURE_WATER_STEPS[rng.gen_range(0..FIXTURE_WATER_STEPS.len())];
+                    let toward: f32 = if rng.gen_bool(0.5) { -1.0 } else { 1.0 };
+                    let x = -40.0 + rng.gen_range(-4.0..4.0f32);
+                    let z = edge - toward * rng.gen_range(0.5..5.0f32);
+                    (
+                        x,
+                        z,
+                        Some((x + rng.gen_range(-1.5..1.5f32), edge + toward * 8.0)),
+                    )
+                }
+                // Anywhere on it.
+                _ => (
+                    -40.0 + rng.gen_range(-9.0..9.0f32),
+                    rng.gen_range(-38.0..38.0f32),
+                    None,
+                ),
+            };
+            if !(x.abs() <= FIXTURE_HALF_X && z.abs() <= FIXTURE_HALF_Z) {
+                continue;
+            }
+            let Some(from) = afloat_at(t, k, pose_at(x, 0.0, z, yaw)) else {
+                continue;
+            };
+            // Which way: nowhere (the current alone), along an axis, at what
+            // it is by, or any way across the water; now and then with a
+            // climb or a dive in it, which a boat does not read, and now and
+            // then longer than a direction may be.
+            let unit2 = |dx: f32, dz: f32| {
+                let len = (dx * dx + dz * dz).sqrt();
+                (len > 0.05).then(|| (dx / len, dz / len))
+            };
+            let any2 = (rng.gen_range(-1.0..1.0f32), rng.gen_range(-1.0..1.0f32));
+            let lift: f32 = [0.0, 0.0, 0.0, 0.6, -0.6][rng.gen_range(0..5)];
+            let part: f32 = if rng.gen_bool(0.25) {
+                rng.gen_range(0.2..1.0)
+            } else {
+                1.0
+            };
+            let pick = rng.gen_range(0..20);
+            let mut dir = match (rowed, aim) {
+                (Some(dir), _) => dir,
+                (None, aim) => match aim {
+                    Some(at) if pick >= 6 => match unit2(at.0 - x, at.1 - z) {
+                        Some((dx, dz)) => V(dx * part, lift, dz * part),
+                        None => continue,
+                    },
+                    _ => match pick % 10 {
+                        0 | 1 => V(0.0, lift, 0.0),
+                        2 => V(part, 0.0, 0.0),
+                        3 => V(-part, 0.0, 0.0),
+                        4 => V(0.0, 0.0, part),
+                        5 => V(0.0, 0.0, -part),
+                        _ => match unit2(any2.0, any2.1) {
+                            Some((dx, dz)) => V(dx * part, lift, dz * part),
+                            None => continue,
+                        },
+                    },
+                },
+            };
+            if rowed.is_none() && rng.gen_bool(0.05) {
+                dir = V(dir.x * 1.7, dir.y * 1.7, dir.z * 1.7);
+            }
+            let want_yaw = if rng.gen_bool(0.4) || rowed.is_some() {
+                yaw
+            } else {
+                wrap_angle(yaw + rng.gen_range(-PI..PI))
+            };
+            let answer = step_water(t, k, from, dir, want_yaw, DT);
+            // Steady: the same answer from a start a hair off each way (and
+            // a boat does float a hair off each way).
+            let steady = nudges.iter().all(|&(nx, nz, nyaw)| {
+                afloat_at(t, k, pose_at(x + nx, 0.0, z + nz, yaw + nyaw)).is_some_and(|near| {
+                    let got = step_water(t, k, near, dir, want_yaw, DT);
+                    got.pos.distance_to(answer.pos) <= 2.0 * FIXTURE_NEAR
+                        && wrap_angle(got.yaw - answer.yaw).abs() <= 2.0 * FIXTURE_NEAR
+                })
+            });
+            // Plain: the whole pull, the whole of the current and the whole
+            // turn, nothing in the way.
+            let reach = k.speed * DT;
+            let flat = V(dir.x, 0.0, dir.z).clamp_length(1.0);
+            let (cx, cz) = t.current(x, z);
+            let turn = wrap_angle(want_yaw - yaw).clamp(-k.turn_rate * DT, k.turn_rate * DT);
+            let plain = same_pose(
+                answer,
+                pose_at(
+                    x + flat.x * reach + cx * DT,
+                    answer.pos.y,
+                    z + flat.z * reach + cz * DT,
+                    wrap_angle(yaw + turn),
+                ),
+            );
+            if !steady || (plain && steps % 2 == 0) {
+                continue;
+            }
+            // Past something: the end of the whole pull alone would be
+            // afloat, and the boat is not there.
+            let end_afloat = afloat_at(
+                t,
+                k,
+                pose_at(
+                    x + flat.x * reach + cx * DT,
+                    0.0,
+                    z + flat.z * reach + cz * DT,
+                    wrap_angle(yaw + turn),
+                ),
+            )
+            .is_some();
+            if end_afloat && !plain {
+                past += 1;
+                if on_the_slant {
+                    slanted += 1;
+                }
+            }
+            writeln!(
+                out,
+                "step {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} -> {:?} {:?} {:?} {:?}",
+                k.id,
+                x,
+                from.pos.y,
+                z,
+                yaw,
+                dir.x,
+                dir.y,
+                dir.z,
+                want_yaw,
+                answer.pos.x,
+                answer.pos.y,
+                answer.pos.z,
+                answer.yaw
+            )
+            .unwrap();
+            for (i, edge) in FIXTURE_WATER_STEPS.iter().enumerate() {
+                if (z - edge).abs() <= 6.0 {
+                    at_a_step[i] += 1;
+                }
+            }
+            kept_by[ki] += 1;
+            if on_the_slant {
+                slant_kept += 1;
+            }
+            steps += 1;
+        }
+        assert!(
+            at_a_step.iter().all(|n| *n >= FIXTURE_STEPS_AT_A_STEP),
+            "too few of the boats' steps begin by a step in the still water: {at_a_step:?}"
+        );
+        assert!(
+            past >= FIXTURE_STEPS_PAST && slanted >= FIXTURE_STEPS_SLANTED,
+            "too few of the boats' steps are held short of an end that alone would be \
+             afloat ({past}, {slanted} of them slantwise at the pot's wall)"
+        );
+
         let mut floors = 0;
         let mut tries = 0;
         while floors < FIXTURE_FLOORS {
@@ -2014,7 +3511,7 @@ seats = [[0.0, 0.0, 0.0]]
                 tries < 100_000,
                 "the floor fixtures do not fill ({floors} kept)"
             );
-            let k = &w.kinds[tries % w.kinds.len()];
+            let k = air[tries % air.len()];
             let (x, z): (f32, f32) = if rng.gen_bool(0.6) {
                 let q = &w.prisms[rng.gen_range(0..w.prisms.len())];
                 let c = q.corners[rng.gen_range(0..q.corners.len())];
@@ -2054,6 +3551,61 @@ seats = [[0.0, 0.0, 0.0]]
             writeln!(out, "floor {} {x:?} {y:?} {z:?} {yaw:?} -> {floor:?}", k.id).unwrap();
             floors += 1;
         }
+
+        // Where a boat rides, and where none does (the shoals, the rapid, a
+        // solid, past the water's end): turn and turn about.
+        let mut floats = 0;
+        let mut tries = 0;
+        while floats < FIXTURE_FLOATS {
+            tries += 1;
+            assert!(
+                tries < 200_000,
+                "the afloat fixtures do not fill ({floats} kept)"
+            );
+            let k = boats[tries % boats.len()];
+            let (x, z): (f32, f32) = match rng.gen_range(0..4) {
+                0 => {
+                    let q = wet[rng.gen_range(0..wet.len())];
+                    let c = q.corners[rng.gen_range(0..q.corners.len())];
+                    (
+                        c.x + rng.gen_range(-3.0..3.0f32),
+                        c.z + rng.gen_range(-3.0..3.0f32),
+                    )
+                }
+                1 => (
+                    -40.0 + rng.gen_range(-4.0..4.0f32),
+                    rng.gen_range(21.0..33.0f32),
+                ),
+                // By a step in the still water.
+                2 => (
+                    -40.0 + rng.gen_range(-5.0..5.0f32),
+                    FIXTURE_WATER_STEPS[rng.gen_range(0..FIXTURE_WATER_STEPS.len())]
+                        + rng.gen_range(-4.0..4.0f32),
+                ),
+                _ => (rng.gen_range(-53.0..-27.0), rng.gen_range(-40.0..40.0)),
+            };
+            if !(x.abs() <= FIXTURE_HALF_X && z.abs() <= FIXTURE_HALF_Z) {
+                continue;
+            }
+            let yaw: f32 = rng.gen_range(-PI..PI);
+            let rides = |x: f32, z: f32, yaw: f32| {
+                afloat_at(t, k, pose_at(x, 0.0, z, yaw)).map(|riding| riding.pos.y)
+            };
+            let got = rides(x, z, yaw);
+            let steady = nudges.iter().all(|&(nx, nz, nyaw)| {
+                match (got, rides(x + nx, z + nz, yaw + nyaw)) {
+                    (Some(a), Some(b)) => (a - b).abs() <= FIXTURE_NEAR,
+                    (None, None) => true,
+                    _ => false,
+                }
+            });
+            if !steady || got.is_some() == (floats % 2 == 0) {
+                continue;
+            }
+            let said = got.map_or_else(|| "none".to_string(), |y| format!("{y:?}"));
+            writeln!(out, "afloat {} {x:?} {z:?} {yaw:?} -> {said}", k.id).unwrap();
+            floats += 1;
+        }
         out
     }
 
@@ -2083,7 +3635,8 @@ seats = [[0.0, 0.0, 0.0]]
              if the step was changed on purpose, rerun with PD_WRITE_FIXTURES=1, \
              commit the file, and make the same change in the client's \
              scripts/vehicle_step.gd";
-        let is_case = |l: &str| l.starts_with("step ") || l.starts_with("floor ");
+        let is_case =
+            |l: &str| l.starts_with("step ") || l.starts_with("floor ") || l.starts_with("afloat ");
         let scenery: String = held
             .lines()
             .filter(|l| !is_case(l))
@@ -2098,46 +3651,79 @@ seats = [[0.0, 0.0, 0.0]]
                 .unwrap_or_else(|_| panic!("the fixtures hold {s:?} where a number goes"))
         };
         let t = &w.terrain;
-        let (mut steps, mut floors) = (0, 0);
+        let (mut flown, mut rowed, mut floors, mut floats) = (0, 0, 0, 0);
         for line in held.lines().filter(|l| is_case(l)) {
             let f: Vec<&str> = line.split_whitespace().collect();
             let k = w.kind(f[1]);
-            let from = Pose {
-                pos: V(num(f[2]), num(f[3]), num(f[4])),
-                yaw: num(f[5]),
-            };
-            if f[0] == "step" {
-                assert!(
-                    f.len() == 15 && f[10] == "->",
-                    "a step line reads wrong: {line}"
-                );
-                let dir = V(num(f[6]), num(f[7]), num(f[8]));
-                let got = step_air(t, k, from, dir, num(f[9]), DT);
-                let held = Pose {
-                    pos: V(num(f[11]), num(f[12]), num(f[13])),
-                    yaw: num(f[14]),
-                };
-                assert!(
-                    same_pose(got, held),
-                    "{line}\n  the step answers {got:?}. {STALE}"
-                );
-                steps += 1;
-            } else {
-                assert!(
-                    f.len() == 8 && f[6] == "->",
-                    "a floor line reads wrong: {line}"
-                );
-                let got = hull_floor(t, k, from);
-                assert!(
-                    (got - num(f[7])).abs() <= FIXTURE_NEAR,
-                    "{line}\n  the floor is {got}. {STALE}"
-                );
-                floors += 1;
+            match f[0] {
+                "step" => {
+                    assert!(
+                        f.len() == 15 && f[10] == "->",
+                        "a step line reads wrong: {line}"
+                    );
+                    let from = Pose {
+                        pos: V(num(f[2]), num(f[3]), num(f[4])),
+                        yaw: num(f[5]),
+                    };
+                    let dir = V(num(f[6]), num(f[7]), num(f[8]));
+                    let got = step(t, k, from, dir, num(f[9]), DT);
+                    let held = Pose {
+                        pos: V(num(f[11]), num(f[12]), num(f[13])),
+                        yaw: num(f[14]),
+                    };
+                    assert!(
+                        same_pose(got, held),
+                        "{line}\n  the step answers {got:?}. {STALE}"
+                    );
+                    match k.medium {
+                        Medium::Air => flown += 1,
+                        Medium::Water => rowed += 1,
+                    }
+                }
+                "floor" => {
+                    assert!(
+                        f.len() == 8 && f[6] == "->",
+                        "a floor line reads wrong: {line}"
+                    );
+                    let from = Pose {
+                        pos: V(num(f[2]), num(f[3]), num(f[4])),
+                        yaw: num(f[5]),
+                    };
+                    let got = hull_floor(t, k, from);
+                    assert!(
+                        (got - num(f[7])).abs() <= FIXTURE_NEAR,
+                        "{line}\n  the floor is {got}. {STALE}"
+                    );
+                    floors += 1;
+                }
+                _ => {
+                    assert!(
+                        f.len() == 7 && f[5] == "->",
+                        "an afloat line reads wrong: {line}"
+                    );
+                    let at = Pose {
+                        pos: V(num(f[2]), 0.0, num(f[3])),
+                        yaw: num(f[4]),
+                    };
+                    let got = afloat_at(t, k, at).map(|riding| riding.pos.y);
+                    let same = match (got, f[6]) {
+                        (None, "none") => true,
+                        (Some(y), held) if held != "none" => (y - num(held)).abs() <= FIXTURE_NEAR,
+                        _ => false,
+                    };
+                    assert!(same, "{line}\n  a boat rides at {got:?} there. {STALE}");
+                    floats += 1;
+                }
             }
         }
         assert_eq!(
-            (steps, floors),
-            (FIXTURE_STEPS, FIXTURE_FLOORS),
+            (flown, rowed, floors, floats),
+            (
+                FIXTURE_STEPS,
+                FIXTURE_BOAT_STEPS,
+                FIXTURE_FLOORS,
+                FIXTURE_FLOATS
+            ),
             "the file holds too few cases. {STALE}"
         );
     }

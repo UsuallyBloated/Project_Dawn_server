@@ -193,6 +193,12 @@ impl Terrain {
         self.waters.current_at(x, z, self.ground(x, z))
     }
 
+    /// How steeply the water's surface falls over (x, z): a river's fall
+    /// along its line; nothing off a river (world/water.rs).
+    pub fn water_grade(&self, x: f32, z: f32) -> f32 {
+        self.waters.grade_at(x, z, self.ground(x, z))
+    }
+
     /// The same ground with `obstacles` standing on it: what the world runs
     /// on. `can_see` then looks through them as well as over the hills.
     pub fn with_obstacles(mut self, obstacles: Arc<Obstacles>) -> Self {

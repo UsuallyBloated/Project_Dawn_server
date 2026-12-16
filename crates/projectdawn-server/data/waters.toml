@@ -12,6 +12,13 @@
 # refuses to start otherwise. Within a river's reach the river decides the
 # water.
 #
+# One [[sea]] table per sea (docs/design/coast_and_ocean.md in the client
+# repo): its name, the height of its surface, its outline (a polygon of world
+# x and z points that closes past the plate's edge, so the sea is open there
+# and nowhere else) and its open_sea outline, inside which a swimmer is
+# fatigued. A point is in the sea where the ground is below the level inside
+# the outline. Rivers and lakes decide first.
+#
 # World coordinates (north is -z), metres. The client's data/zone_layout.gd
 # WATERS and RIVERS hold the same waters in map coordinates (z the other way
 # round), and the terrain author digs each bed from data/terrain_features.toml's
@@ -228,4 +235,55 @@ points = [
     { at = [-110.0, 221.6], level = 4.1, speed = 0.6 },
     { at = [-110.0, 248.3], level = 4.1, speed = 0.5 },
     { at = [-110.0, 275.0], level = 4.0, speed = 0.5 },
+]
+
+[[river]]
+name = "the Mere Outflow"
+width = 20.0
+points = [
+    { at = [-110.0, 275.0], level = 4.0, speed = 0.5 },
+    { at = [-140.0, 335.0], level = 3.8, speed = 0.5 },
+    { at = [-170.0, 395.0], level = 3.6, speed = 0.5 },
+    { at = [-195.0, 460.0], level = 3.4, speed = 0.5 },
+    { at = [-240.0, 515.0], level = 3.1, speed = 0.5 },
+    { at = [-300.0, 565.0], level = 2.8, speed = 0.5 },
+    { at = [-365.0, 615.0], level = 2.5, speed = 0.5 },
+    { at = [-430.0, 665.0], level = 2.1, speed = 0.5 },
+    { at = [-500.0, 715.0], level = 1.7, speed = 0.5 },
+    { at = [-565.0, 765.0], level = 1.2, speed = 0.6 },
+    { at = [-630.0, 815.0], level = 0.7, speed = 0.6 },
+    { at = [-695.0, 865.0], level = 0.3, speed = 0.5 },
+    { at = [-760.0, 915.0], level = 0.0, speed = 0.5 },
+]
+
+[[sea]]
+name = "the Sundered Bay"
+level = 0.0
+outline = [
+    [-472.0, 969.0],
+    [-770.0, 749.0],
+    [-1116.0, 654.0],
+    [-1324.0, 673.0],
+    [-1490.0, 684.0],
+    [-1709.0, 563.0],
+    [-1804.0, 746.0],
+    [-1835.0, 995.0],
+    [-1855.0, 1246.0],
+    [-1874.0, 1488.0],
+    [-1910.0, 1559.0],
+    [-2245.0, 1611.0],
+    [-2245.0, 2245.0],
+    [-652.0, 2245.0],
+    [-675.0, 1900.0],
+    [-655.0, 1602.0],
+    [-645.0, 1304.0],
+    [-618.0, 1121.0],
+]
+open_sea = [
+    [-2200.0, 1550.0],
+    [-1020.0, 1550.0],
+    [-1020.0, 1750.0],
+    [-600.0, 1750.0],
+    [-600.0, 2200.0],
+    [-2200.0, 2200.0],
 ]

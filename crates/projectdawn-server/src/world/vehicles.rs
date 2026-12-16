@@ -476,10 +476,24 @@ pub fn air_pose_ok(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> bool {
         && hull_clear_of_solids(terrain, kind, pose)
 }
 
+/// The floor at a point with nothing that stands on the ground counted: the
+/// ground or, over water, the surface (an air vehicle skims a lake). No hull
+/// is ever under it; a top over a hull's base is a solid in its way, which
+/// the solids answer for.
+fn open_floor(terrain: &Terrain, x: f32, z: f32) -> f32 {
+    let ground = terrain.ground(x, z);
+    terrain
+        .water_level(x, z)
+        .map_or(ground, |level| ground.max(level))
+}
+
 /// A piece of a step, at the height the step began at: every hull circle
-/// over flyable cells, the ground under it no higher than the hull can climb
-/// this tick (a cliff is climbed by climbing, not by flying into it), and no
-/// solid in the hull.
+/// over flyable cells, the ground and the water under it no higher than the
+/// hull can climb this tick (a cliff is climbed by climbing, not by flying
+/// into it, and so is the wall where a lower water meets a higher one: the
+/// long soak's find of 2026-12-15, a hull skimming a tarn lifted onto the
+/// lake round it in one tick, however high the wall), and no solid in the
+/// hull.
 fn passable(terrain: &Terrain, kind: &VehicleKind, pose: Pose, reach: f32) -> bool {
     let map = terrain.flight_map();
     let obstacles = terrain.obstacles();
@@ -488,7 +502,7 @@ fn passable(terrain: &Terrain, kind: &VehicleKind, pose: Pose, reach: f32) -> bo
         map.flyable(x, z)
             && samples(x, z, c.r)
                 .iter()
-                .all(|&(sx, sz)| terrain.ground(sx, sz) <= pose.pos.y + reach + RISE_SLACK)
+                .all(|&(sx, sz)| open_floor(terrain, sx, sz) <= pose.pos.y + reach + RISE_SLACK)
             && kind
                 .spans(pose.pos.y)
                 .all(|span| obstacles.is_free_at(P2::new(x, z), c.r, span))
@@ -587,7 +601,8 @@ fn try_pose(
 /// hull and its ceiling.
 ///
 /// - Across the ground every hull circle is held to the flight map's flyable
-///   cells, and ground that rises more than a tick's reach under it is a wall.
+///   cells, and ground or water that stands more than a tick's reach over
+///   it is a wall.
 /// - What stands on the ground stops the hull as it stops a body in the air:
 ///   a trunk, a wall, a roof above its base. It flies over a house, never
 ///   through it, and never with its top under a bridge it does not fit under.
@@ -2108,6 +2123,94 @@ seats = [[0.0, 0.0, 0.0]]
         let from = launched(&t, &boat, 0.0, 10.0, 0.0);
         let got = row(&t, &boat, from, V(0.0, 0.0, 1.0));
         assert!((got.pos.z - (10.0 + reach)).abs() < 1e-3, "{got:?}");
+    }
+
+    /// An air vehicle skims a lake at its surface, and where a lower water
+    /// meets a higher one the surface between them is a wall. One the hull
+    /// can climb in a tick lifts it over; a taller one holds it until its
+    /// driver climbs, as a cliff of ground does. (The long soak's find,
+    /// 2026-12-15: the step asked the ground and the solids on its way and
+    /// never the water, so a hull skimming a tarn was lifted onto the lake
+    /// round it in one tick, however high the wall.)
+    #[test]
+    fn a_wall_of_water_is_climbed_not_flown_into() {
+        use std::f32::consts::PI;
+        let k = griffon();
+        let reach = k.speed * DT;
+        let r = k.hull[0].r;
+        // A round water 4 m in reach in the deep middle of the channel,
+        // `drop` under the lake round it; written first, it decides the
+        // water where both reach.
+        let (cx, cz, wide) = (0.0f32, 4.0f32, 4.0f32);
+        let with_pot = |drop: f32| {
+            let pot = crate::world::water::Water {
+                name: "the test pot".into(),
+                center: [cx, cz],
+                level: WATER_LEVEL - drop,
+                radius: wide / crate::world::water::WATER_REACH,
+            };
+            let waters =
+                crate::world::water::Waters::new(vec![pot, still(WATER_LEVEL)]).expect("water");
+            channel_ground().with_waters(std::sync::Arc::new(waters))
+        };
+        let out_of = |p: Pose| ((p.pos.x - cx).powi(2) + (p.pos.z - cz).powi(2)).sqrt();
+
+        // A wall taller than a tick's climb. Skimming the pot and flown level
+        // and flat out at the lake, the hull is held on the low water with
+        // every point it is read at still over the pot, however long it
+        // presses and whichever way it came.
+        let drop = 1.5;
+        assert!(drop > reach + RISE_SLACK, "the wall is taller than a tick");
+        let t = with_pot(drop);
+        let low = WATER_LEVEL - drop;
+        for bearing in [0.0f32, 0.7, PI / 2.0, 2.4, PI, -2.0, -0.9] {
+            let (nx, nz) = (bearing.cos(), bearing.sin());
+            let mut p = at(cx, low, cz, 0.0);
+            assert!(air_pose_ok(&t, k, p), "{p:?}");
+            for _ in 0..40 {
+                let got = fly(&t, k, p, V(nx, 0.0, nz));
+                assert!(air_pose_ok(&t, k, got), "{got:?}");
+                assert!(
+                    got.pos.y - p.pos.y <= reach + RISE_SLACK + 1e-4,
+                    "lifted {} m in a tick: {got:?} from {p:?}",
+                    got.pos.y - p.pos.y
+                );
+                p = got;
+            }
+            assert!((p.pos.y - low).abs() < 1e-3, "held on the low water: {p:?}");
+            assert!(out_of(p) > wide - 2.0 * r - reach, "out at the wall: {p:?}");
+            for (sx, sz) in samples(p.pos.x, p.pos.z, r) {
+                assert_eq!(t.water_level(sx, sz), Some(low), "{p:?}");
+            }
+            // Climbed over the wall's top, it flies on across the lake.
+            for _ in 0..3 {
+                p = fly(&t, k, p, V(0.0, 1.0, 0.0));
+            }
+            assert!(p.pos.y >= WATER_LEVEL, "{p:?}");
+            for _ in 0..10 {
+                p = fly(&t, k, p, V(nx, 0.0, nz));
+                assert!(air_pose_ok(&t, k, p), "{p:?}");
+            }
+            assert!(out_of(p) > wide + 2.0, "over the lake: {p:?}");
+        }
+
+        // A wall within a tick's climb is ridden up: the hull comes onto the
+        // lake at its surface, never lifted further in a tick than it flies.
+        let drop = 0.6;
+        assert!(drop < reach, "the wall is within a tick");
+        let t = with_pot(drop);
+        let mut p = at(cx, WATER_LEVEL - drop, cz, 0.0);
+        for _ in 0..12 {
+            let got = fly(&t, k, p, V(1.0, 0.0, 0.0));
+            assert!(air_pose_ok(&t, k, got), "{got:?}");
+            assert!(
+                got.pos.y - p.pos.y <= reach + RISE_SLACK + 1e-4,
+                "{got:?} from {p:?}"
+            );
+            p = got;
+        }
+        assert!((p.pos.y - WATER_LEVEL).abs() < 1e-3, "on the lake: {p:?}");
+        assert!(out_of(p) > wide + 2.0, "{p:?}");
     }
 
     /// A boat passes under a bridge its top clears and is stopped by one it

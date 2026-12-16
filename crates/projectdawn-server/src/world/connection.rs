@@ -296,8 +296,9 @@ pub struct PerConnection {
     /// the air ran out or the last of them.
     pub drown_step: u32,
     pub drown_clock: f32,
-    /// The air last told to the owner, and when (`BreathUpdate`).
-    pub air_sent: Option<(f32, Instant)>,
+    /// The air last told to the owner, whether it was fatigue, and when
+    /// (`BreathUpdate`).
+    pub air_sent: Option<(f32, bool, Instant)>,
     /// Seconds of swimming that moved the body since the last Swimming
     /// skill roll (`water::SWIM_TRAIN_SECS` buys one).
     pub swim_train_secs: f32,

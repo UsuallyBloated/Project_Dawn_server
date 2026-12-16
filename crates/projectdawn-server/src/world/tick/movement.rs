@@ -958,6 +958,88 @@ mod tests {
         now
     }
 
+    /// Nobody swims off the plate (docs/design/coast_and_ocean.md, the
+    /// exploit lens's first row). The Sundered Bay reaches the plate's south
+    /// and west edges on purpose; the plate's hold keeps every body on it,
+    /// swimming as walking. From points all along the open sea's stretch of
+    /// the edge, on it and a little inside, swimmers head straight out and 45
+    /// degrees either side, level and diving, for 25 seconds through the real
+    /// movement step on the compiled ground: every one stays on the plate,
+    /// over the mesh, never under the ground.
+    #[test]
+    fn nobody_swims_off_the_plate() {
+        let terrain = crate::world::terrain::compiled();
+        let half = terrain.grid_size() as f32 * terrain.cell_size() * 0.5;
+        // The open sea's stretch of the edge, world coordinates (map z is
+        // world -z): the south edge (world z = +half) west of x = -720, and
+        // the west edge south of map z = -1650.
+        let mut starts = Vec::new();
+        let mut along = -half;
+        while along <= -720.0 {
+            starts.push((along, half, 0.0f32, 1.0f32));
+            along += 40.0;
+        }
+        let mut along = 1650.0;
+        while along <= half {
+            starts.push((-half, along, -1.0, 0.0));
+            along += 40.0;
+        }
+        let mut swimmers = 0usize;
+        let mut bad = Vec::new();
+        for (x, z, ox, oz) in starts {
+            for inset in [0.3f32, 3.0, 25.0] {
+                let (sx, sz) = (x - ox * inset, z - oz * inset);
+                let Some(float) = terrain.float_height(sx, sz) else {
+                    bad.push(format!("no swimming depth at the edge at ({sx}, {sz})"));
+                    continue;
+                };
+                for turn in [-45f32, 0.0, 45.0] {
+                    for dive in [0.0f32, -0.5] {
+                        swimmers += 1;
+                        let (sin, cos) = turn.to_radians().sin_cos();
+                        let dir = Vec3f {
+                            x: ox * cos - oz * sin,
+                            y: dive,
+                            z: ox * sin + oz * cos,
+                        };
+                        let (mut server, mut conn) = body_at(terrain, 0.0);
+                        conn.pos = Vec3f {
+                            x: sx,
+                            y: float,
+                            z: sz,
+                        };
+                        conn.swimming = true;
+                        let mut now = Instant::now();
+                        for n in 0..500 {
+                            now += TICK_DT;
+                            conn.latest_direction = dir;
+                            conn.last_move_received = Some(now);
+                            tick(&mut server, &mut conn, terrain, now);
+                            let p = conn.pos;
+                            let off = !terrain.on_plate(p.x, p.z)
+                                || terrain.mesh_height(p.x, p.z).is_none();
+                            if off || p.y < terrain.ground(p.x, p.z) - 1e-3 {
+                                if bad.len() < 8 {
+                                    bad.push(format!(
+                                        "a swimmer from ({sx:.1}, {sz:.1}), {turn} degrees off outward, \
+                                         diving {dive}, was at ({:.2}, {:.2}, {:.2}) on tick {n}",
+                                        p.x, p.y, p.z
+                                    ));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            swimmers > 500,
+            "only {swimmers} swimmers: is the sea at the edge?"
+        );
+        assert!(bad.is_empty(), "swimmers off the plate: {bad:#?}");
+    }
+
     const EAST: Vec3f = Vec3f {
         x: 1.0,
         y: 0.0,

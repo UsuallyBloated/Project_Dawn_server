@@ -181,6 +181,7 @@ fn air_of(m: &ServerWorldMsg) -> Option<(f32, f32)> {
         ServerWorldMsg::BreathUpdate {
             air_secs,
             full_secs,
+            ..
         } => Some((*air_secs, *full_secs)),
         _ => None,
     }

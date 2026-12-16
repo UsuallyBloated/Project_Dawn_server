@@ -201,6 +201,7 @@ pub async fn run(
     tracing::info!(
         waters = %terrain.waters().describe(),
         rivers = %terrain.waters().describe_rivers(),
+        seas = %terrain.waters().describe_seas(),
         "water"
     );
     let terrain = Arc::new((*terrain).clone().with_obstacles(obstacles));

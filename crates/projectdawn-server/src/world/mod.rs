@@ -295,7 +295,7 @@ pub const STARTER_SPAWN: connection::Vec3f = connection::Vec3f {
     y: TOWN_LEVEL,
     z: 0.0,
 };
-/// How far the town stands over the floor, metres: it is built on a low rise
+/// The height the town stands at, metres (sea level is 0): it is built on a low rise
 /// (the client's data/terrain_features.toml `town_level`) so the Coldrun can
 /// run past it lower down. `terrain_content` holds the compiled ground to it.
 pub const TOWN_LEVEL: f32 = 10.0;

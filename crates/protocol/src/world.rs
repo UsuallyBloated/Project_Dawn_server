@@ -212,7 +212,15 @@ use serde::{Deserialize, Serialize};
 /// it stands, crouches, sits, lies, swims or flies, and `Move` gains a
 /// trailing `crouching` flag, the one stance only the client knows.
 /// Both sides move together.
-pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3333; // "PD_W0033"
+///
+/// PD_W0034: the sea's fatigue (the client repo's docs/design/coast_and_ocean.md,
+/// slice 3). `BreathUpdate` gains a trailing `fatigue` flag: the body is in the
+/// open sea, where its bar drains whether its head is under or not. A trailing
+/// field, so an older client reads the air and ignores the flag; the zone's
+/// change raises the minimum client anyway. (The vehicles branch also took
+/// PD_W0034 for its own messages; whichever of the two merges second takes
+/// PD_W0035.)
+pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3334; // "PD_W0034"
 
 pub type EntityId = u64;
 
@@ -1864,10 +1872,13 @@ pub enum ServerWorldMsg {
     /// `full_secs` (what its Swimming skill gives it). Sent on entering the
     /// world, about twice a second while the air is not full, and when it
     /// fills or runs out. The server keeps the air and deals the drowning;
-    /// the client only draws the bar.
+    /// the client only draws the bar. PD_W0034: `fatigue` is true while the
+    /// body is in the open sea, where the bar drains whatever the head does
+    /// (the client calls it Fatigue there).
     BreathUpdate {
         air_secs: f32,
         full_secs: f32,
+        fatigue: bool,
     },
     /// PD_W0033 — what a player is doing, as the server works it out from
     /// its own state (the pose relay): to the players who can see them,

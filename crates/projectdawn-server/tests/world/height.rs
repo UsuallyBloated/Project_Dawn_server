@@ -54,7 +54,7 @@ fn hill_ground(x: f32) -> f32 {
 }
 
 /// A GM of `class` at `level`, standing at (x, z) when it enters.
-async fn gm_at_xz(
+pub(crate) async fn gm_at_xz(
     h: &Harness,
     user: &str,
     class: &str,
@@ -554,19 +554,19 @@ fn plateau_ground() -> Terrain {
 }
 
 /// What a watcher saw while a Cleric on a lip nuked a dummy below a face it cannot climb.
-struct FaceRun {
-    dummy: u64,
-    home: Vec3,
-    cleric: u64,
+pub(crate) struct FaceRun {
+    pub(crate) dummy: u64,
+    pub(crate) home: Vec3,
+    pub(crate) cleric: u64,
     /// The dummy's positions, with when they arrived.
-    positions: Vec<(Instant, Vec3)>,
+    pub(crate) positions: Vec<(Instant, Vec3)>,
     /// The watcher's system messages, with when they arrived.
-    watched: Vec<(Instant, ServerWorldMsg)>,
+    pub(crate) watched: Vec<(Instant, ServerWorldMsg)>,
     /// The Cleric's system messages.
-    cleric_msgs: Vec<ServerWorldMsg>,
+    pub(crate) cleric_msgs: Vec<ServerWorldMsg>,
     /// The Warrior at the foot, if there was one, and its system messages.
-    warrior: Option<u64>,
-    warrior_msgs: Vec<ServerWorldMsg>,
+    pub(crate) warrior: Option<u64>,
+    pub(crate) warrior_msgs: Vec<ServerWorldMsg>,
 }
 
 /// When the second strike goes in, after the first Smite: the dummy has
@@ -580,7 +580,7 @@ const SECOND_STRIKE: Duration = Duration::from_secs(7);
 /// it again `SECOND_STRIKE` later, while it is held; a Warrior seeded at `warrior_at`,
 /// if given, swings at it then too. Every client is serviced every tick for 26 s, with
 /// a heartbeat every 2 s (the run outlasts the server's 10 s heartbeat timeout).
-async fn nuke_from_a_lip(
+pub(crate) async fn nuke_from_a_lip(
     h: &Harness,
     user: &str,
     watch: (f32, f32),
@@ -738,7 +738,7 @@ async fn nuke_from_a_lip(
 /// the watcher), and never hit the Cleric; and it evaded while held (WoW's rule, the
 /// user's call of 2026-11-05): the first Smite was the only hit it ever took, and the
 /// Warrior's swing (if any) was an Evade. Returns the highest the dummy ever stood.
-fn assert_gave_up_and_went_home(run: &FaceRun) -> f32 {
+pub(crate) fn assert_gave_up_and_went_home(run: &FaceRun) -> f32 {
     let dummy = run.dummy;
     let when = |pred: &dyn Fn(&ServerWorldMsg) -> bool| {
         run.watched.iter().find(|(_, m)| pred(m)).map(|(t, _)| *t)

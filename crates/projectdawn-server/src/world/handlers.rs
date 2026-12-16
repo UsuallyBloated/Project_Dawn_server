@@ -3971,10 +3971,12 @@ pub fn send_breath_update(
     client_id: ClientId,
     air_secs: f32,
     full_secs: f32,
+    fatigue: bool,
 ) {
     let msg = ServerWorldMsg::BreathUpdate {
         air_secs,
         full_secs,
+        fatigue,
     };
     if let Some(bytes) = encode(&msg) {
         server.send_message(client_id, CHANNEL_SYSTEM, bytes);

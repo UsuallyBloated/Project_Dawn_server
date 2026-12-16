@@ -979,13 +979,13 @@ mod tests {
         assert_eq!(t.grid_size(), 400);
         assert_eq!(t.cell_size(), 10.0);
         // The 4 km plate (the client's data/terrain_features.toml): the town
-        // flat on its rise, TOWN_LEVEL over the floor, the Wraith Gate plateau's cliff, the Greywood
+        // flat on its rise at TOWN_LEVEL, the Wraith Gate plateau's cliff, the Greywood
         // ridge's wall, the pass through it (its floor at the level of the
         // ground at its mouths), and the mountains at the plate's edge, well
         // over 160 m everywhere. The rolling ground rides over the plateau
         // and the pass (2026-11-16), so they are held by their shapes, not
         // by fixed heights.
-        let town = t.floor_y() + crate::world::TOWN_LEVEL;
+        let town = crate::world::TOWN_LEVEL;
         assert_eq!(t.ground(0.0, 0.0), town);
         assert_eq!(t.mesh_height(12.5, 5.0), Some(town));
         // The cliff: the plateau's west lip stands 50 m or more over the

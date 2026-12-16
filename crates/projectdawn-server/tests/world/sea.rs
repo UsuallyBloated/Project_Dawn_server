@@ -210,3 +210,141 @@ async fn a_mob_chasing_a_swimmer_stops_at_the_waterline_and_gives_up() {
     );
     assert_gave_up_and_went_home(&run);
 }
+
+// --- Fatigue (slice 3) -----------------------------------------------------------------
+
+/// The open sea line on the compiled sea, world z, along `OPEN_X`: past it (south) a
+/// swimmer is fatigued.
+const OPEN_LINE_Z: f32 = 1550.0;
+const OPEN_X: f32 = -1300.0;
+
+/// The next system message that matches, kept alive with heartbeats over a wait longer
+/// than the server's heartbeat timeout.
+async fn wait_alive(
+    c: &mut WorldClient,
+    total: Duration,
+    pred: impl Fn(&ServerWorldMsg) -> bool,
+) -> Option<ServerWorldMsg> {
+    let end = Instant::now() + total;
+    while Instant::now() < end {
+        c.send_heartbeat();
+        if let Some(m) = c
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(2), &pred)
+            .await
+        {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn fatigue_of(m: &ServerWorldMsg) -> Option<(f32, f32, bool)> {
+    match m {
+        ServerWorldMsg::BreathUpdate {
+            air_secs,
+            full_secs,
+            fatigue,
+        } => Some((*air_secs, *full_secs, *fatigue)),
+        _ => None,
+    }
+}
+
+/// A swimmer afloat just inside the open sea line swims a few metres out past it: it is
+/// told it is fatigued, its bar runs down with its head out of the water a second a
+/// second, and with none left the drowning costs 10, then 20. Turning back inside the
+/// line, it is told it is not, and the bar fills. A level 30 Warrior, so two hits do not
+/// end the test. Fails on the server before fatigue, which let a swimmer with its head
+/// out breathe in the open sea for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swimmer_in_the_open_sea_is_fatigued_and_drowns_until_it_turns_back() {
+    let t = sea_ground();
+    assert!(
+        !t.waters().in_open_sea(OPEN_X, OPEN_LINE_Z - 4.0)
+            && t.waters().in_open_sea(OPEN_X, OPEN_LINE_Z + 4.0),
+        "the open sea line runs at z = {OPEN_LINE_Z}"
+    );
+    let h = start_with_terrain(t.clone()).await;
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, "useafar", "Seafara", "Human", "Warrior").await;
+    set_char_level(&h.db_url, char_id, 30).await;
+    seed_position(&h.db_url, char_id, OPEN_X, OPEN_LINE_Z - 4.0).await;
+    {
+        let pool = projectdawn_server::db::open(&h.db_url)
+            .await
+            .expect("open pool");
+        // Afloat, and with a level 30's hit points (the level alone leaves the
+        // saved hit points a level 1's; a login clamps them to the new most).
+        sqlx::query("UPDATE characters SET pos_y = ?1, hp = 99999.0 WHERE id = ?2")
+            .bind(LEVEL - FLOAT_DRAFT)
+            .bind(char_id)
+            .execute(&pool)
+            .await
+            .expect("seed the height");
+    }
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    let mut seq: u32 = 1;
+
+    let first = c
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            fatigue_of(m).is_some()
+        })
+        .await
+        .and_then(|m| fatigue_of(&m))
+        .expect("the bar is told on entering the world");
+    assert!(!first.2, "inside the line: not fatigued: {first:?}");
+
+    // Out past the line: told at once, afloat with its head out.
+    steer(&mut c, &mut seq, v(0.0, 0.0, 1.0), 120).await;
+    let out = own_position_now(&mut c, char_id).await;
+    assert!(
+        out.z > OPEN_LINE_Z + 1.0 && (out.y - (LEVEL - FLOAT_DRAFT)).abs() < 0.05,
+        "afloat past the line: {out:?}"
+    );
+    assert!(
+        wait_alive(&mut c, Duration::from_secs(4), |m| {
+            fatigue_of(m).is_some_and(|(_, _, f)| f)
+        })
+        .await
+        .is_some(),
+        "told it is fatigued past the line"
+    );
+    let began = Instant::now();
+
+    // The bar runs down with the head out, then the drowning: 10, then 20.
+    let drowned = |damage: f32| {
+        move |m: &ServerWorldMsg| {
+            matches!(m, ServerWorldMsg::ChatMessage { text, .. }
+                if *text == format!("You are drowning! You take {} damage.", damage as i64))
+        }
+    };
+    assert!(
+        wait_alive(&mut c, Duration::from_secs(70), drowned(10.0))
+            .await
+            .is_some(),
+        "fatigue runs out and the drowning begins"
+    );
+    let since = began.elapsed().as_secs_f32();
+    assert!(
+        since >= 25.0,
+        "no sooner than about thirty seconds of fatigue: {since} s"
+    );
+    assert!(
+        wait_alive(&mut c, Duration::from_secs(12), drowned(20.0))
+            .await
+            .is_some(),
+        "the second hit is double the first"
+    );
+    // (It sent nothing since `out`, so its head is still out of the water: the
+    // drowning is the open sea's, not the air's.)
+
+    // Back inside the line: told it is not fatigued, and the bar fills.
+    steer(&mut c, &mut seq, v(0.0, 0.0, -1.0), 140).await;
+    let back = own_position_now(&mut c, char_id).await;
+    assert!(back.z < OPEN_LINE_Z - 1.0, "back inside the line: {back:?}");
+    let full = wait_alive(&mut c, Duration::from_secs(10), |m| {
+        fatigue_of(m).is_some_and(|(air, full, f)| !f && air >= full)
+    })
+    .await;
+    assert!(full.is_some(), "the bar fills inside the line");
+}

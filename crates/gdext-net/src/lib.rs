@@ -362,8 +362,10 @@ impl NetClient {
     /// skill gives it, in seconds. Sent on entering the world, about twice a
     /// second while the air is not full, and when it fills or runs out. The
     /// server keeps the air and deals the drowning; this only draws the bar.
+    /// PD_W0034: `fatigue` is true in the open sea, where the bar drains
+    /// whatever the head does (the bar's label reads Fatigue there).
     #[signal]
-    fn breath_update(air_secs: f64, full_secs: f64);
+    fn breath_update(air_secs: f64, full_secs: f64, fatigue: bool);
 
     /// PD_W0033 — the utility skills' scores (Swimming), parallel arrays of
     /// (key, score), emitted right after `skill_progress_snapshot` on
@@ -2042,6 +2044,7 @@ enum Incoming {
     BreathUpdate {
         air_secs: f32,
         full_secs: f32,
+        fatigue: bool,
     },
     PlayerPose {
         id: i64,
@@ -2934,12 +2937,14 @@ impl NetClient {
                 Incoming::BreathUpdate {
                     air_secs,
                     full_secs,
+                    fatigue,
                 } => {
                     self.base_mut().emit_signal(
                         "breath_update",
                         &[
                             (air_secs as f64).to_variant(),
                             (full_secs as f64).to_variant(),
+                            fatigue.to_variant(),
                         ],
                     );
                 }
@@ -3464,9 +3469,11 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
         ServerWorldMsg::BreathUpdate {
             air_secs,
             full_secs,
+            fatigue,
         } => Incoming::BreathUpdate {
             air_secs,
             full_secs,
+            fatigue,
         },
         ServerWorldMsg::PlayerPose { id, pose } => Incoming::PlayerPose {
             id: id as i64,

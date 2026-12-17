@@ -1916,8 +1916,11 @@ pub fn handle_message(
                 return Outcome::Continue;
             }
             // Nobody sits in swimming-depth water (so nobody meditates or
-            // camps there either): swim to a bank first. (A seat aboard a
-            // vehicle is refused by the aboard gate above.)
+            // camps there): swim to a bank first. (A seat aboard a vehicle is
+            // refused by the aboard gate above. A seat in a boat counts as
+            // sitting for `/camp`, and a camp from one saves the body in the
+            // water where the boat lies, afloat with the air it has: the
+            // same as quitting there, which is allowed.)
             if conn.swimming {
                 send_refusal(server, client_id, "You cannot sit while swimming.");
                 return Outcome::Continue;
@@ -1946,8 +1949,9 @@ pub fn handle_message(
             // client so its display matches our clock; the per-tick camp sweep
             // (tick/camp.rs) drives cancel-on-stand/move/damage + completion.
             // A seat aboard a vehicle is a seat: a passenger may camp out of
-            // a vehicle someone else flies (they come back on the ground, at
-            // its set-down spot). A driver may too, while the vehicle holds:
+            // a vehicle someone else drives (they come back at its set-down
+            // spot: on the ground from the air, in the water from a boat). A
+            // driver may too, while the vehicle holds:
             // steering is moving (the camp sweep cancels one that steers).
             if !conn.ready
                 || !conn.seated_for_camp()

@@ -697,8 +697,9 @@ pub fn water_under(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<
 /// and none in the way of a swimmer at the surface there either: a boat goes
 /// nowhere a swimmer could not, so a solid whose top lies between a
 /// swimmer's feet (`FLOAT_DRAFT` under the surface) and the hull's base is a
-/// wall to a boat as it is to the swimmer (rule A14; the review of slice 1b:
-/// a sunken wall the boat rode over and a swimmer could not).
+/// wall to a boat as it is to the swimmer (rule A14: else a boat crosses a
+/// sunken wall into water no swimmer reaches, and nobody aboard could climb
+/// out over it).
 pub fn afloat_at(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<Pose> {
     let level = water_under(terrain, kind, pose)?;
     let riding = pose.at_height(level - kind.draft);
@@ -2334,7 +2335,7 @@ seats = [[0.0, 0.0, 0.0]]
 
     /// A sunken wall whose top lies between a swimmer's feet and a boat's
     /// base stops the boat as it stops the swimmer: a boat goes nowhere a
-    /// swimmer could not (rule A14; the review of slice 1b).
+    /// swimmer could not (rule A14).
     #[test]
     fn a_boat_is_held_by_a_sunken_wall_a_swimmer_cannot_pass() {
         let boat = rowboat();
@@ -2368,7 +2369,7 @@ seats = [[0.0, 0.0, 0.0]]
     }
 
     /// A hull straight over or under a body is not reached through a floor
-    /// or a roof between them (the review of slice 1b): a gyrocopter over a
+    /// or a roof between them: a gyrocopter over a
     /// room's roof from inside the room, a boat under a deck from the deck.
     /// With nothing between, the same hull is in reach.
     #[test]

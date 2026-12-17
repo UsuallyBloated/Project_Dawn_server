@@ -449,17 +449,17 @@ fn summon(
         Medium::Water => rules::boat_berth(parts.terrain, kind, conn.pos, conn.yaw),
     };
     let Some((pose, spot)) = pose else {
-        handlers::send_refusal(
-            &mut *parts.server,
-            cid,
-            &match kind.medium {
-                Medium::Air => format!("There is no room for your {} here.", kind.name),
-                Medium::Water => format!(
-                    "There is no water here to float your {}. Stand at the water's edge.",
-                    kind.name
-                ),
-            },
-        );
+        let line = match kind.medium {
+            Medium::Air => format!("There is no room for your {} here.", kind.name),
+            Medium::Water if too_deep_to_launch(parts.terrain, kind, conn) => {
+                "Come up to the surface first.".to_string()
+            }
+            Medium::Water => format!(
+                "There is no water here to float your {}. Stand at the water's edge.",
+                kind.name
+            ),
+        };
+        handlers::send_refusal(&mut *parts.server, cid, &line);
         return;
     };
     let cell = aoi::cell_for(pose.pos.x, pose.pos.z);
@@ -545,6 +545,27 @@ pub(in crate::world) fn summon_kind(
             boarded,
         );
     }
+}
+
+/// Whether a swimmer whose boat found no berth would have found one at the
+/// surface over the same spot: a diver too deep for the hull to be in reach,
+/// who is told to come up rather than to find water.
+fn too_deep_to_launch(terrain: &Terrain, kind: &VehicleKind, conn: &PerConnection) -> bool {
+    let Some(surface) = terrain.float_height(conn.pos.x, conn.pos.z) else {
+        return false;
+    };
+    conn.swimming
+        && conn.pos.y < surface - 0.01
+        && rules::boat_berth(
+            terrain,
+            kind,
+            Vec3f {
+                y: surface,
+                ..conn.pos
+            },
+            conn.yaw,
+        )
+        .is_some()
 }
 
 /// Whether the owner must land their air vehicle before their deed puts it
@@ -800,7 +821,8 @@ fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
             spot
         }
         // Under the boat or not at all: the last spot that answered may be
-        // far back along the way it came (the review of slice 1b).
+        // far back along the way it came. (A boat lies only where a swimmer
+        // could be, so there is room under it; this is a guard.)
         Medium::Water => {
             let Some(spot) =
                 rules::water_spot(parts.terrain, vehicle.pose.pos.x, vehicle.pose.pos.z)
@@ -1024,8 +1046,9 @@ pub(in crate::world) fn step_vehicles(
     }
     // 3. Each driven vehicle takes its step: the helm's Move steers (its
     //    direction and its facing), unless it is stale or the driver's link
-    //    is down, when the vehicle holds. A vehicle with nobody at the helm
-    //    does not step at all.
+    //    is down, when an air vehicle holds and a boat is carried by the
+    //    current alone. A vehicle with nobody at the helm does not step at
+    //    all: an empty boat lies where it was left.
     for vehicle in parts.vehicles.values_mut() {
         let Some(driver) = vehicle.helm().and_then(|cid| parts.connections.get(&cid)) else {
             vehicle.speed_now = 0.0;

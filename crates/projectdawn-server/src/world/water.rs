@@ -133,9 +133,10 @@ pub struct River {
 /// Where a point lies against a river: the level and the current mid-stream
 /// at the nearest point of its line, the way the line runs there (a unit
 /// vector, source to mouth), how steeply the surface falls there (metres
-/// down for each metre along; nothing where the nearest point is an end of
-/// a stretch, since the level is one height all round it), and how far the
-/// point is from the line.
+/// down for each metre along; where the nearest point is a point of the
+/// line, the wedge outside a bend, as steeply as the steeper of the
+/// stretches that meet there, so a bend in a rapid is part of the rapid),
+/// and how far the point is from the line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RiverAt {
     level: f32,
@@ -150,8 +151,8 @@ impl River {
     /// The nearest point of the line to (x, z), within its reach.
     fn at(&self, x: f32, z: f32) -> Option<RiverAt> {
         let half = self.width * 0.5;
-        let mut best: Option<RiverAt> = None;
-        for pair in self.points.windows(2) {
+        let mut best: Option<(usize, f32, RiverAt)> = None;
+        for (i, pair) in self.points.windows(2).enumerate() {
             let (a, b) = (&pair[0], &pair[1]);
             let (abx, abz) = (b.at[0] - a.at[0], b.at[1] - a.at[1]);
             let len_sq = abx * abx + abz * abz;
@@ -159,23 +160,45 @@ impl River {
             let (px, pz) = (a.at[0] + abx * t, a.at[1] + abz * t);
             let off = ((x - px).powi(2) + (z - pz).powi(2)).sqrt();
             // Keep-only-when-nearer: NaN compares false and is no river.
-            if off <= half * RIVER_REACH && best.is_none_or(|b| off < b.off) {
+            if off <= half * RIVER_REACH && best.is_none_or(|(_, _, b)| off < b.off) {
                 let len = len_sq.sqrt();
-                best = Some(RiverAt {
-                    level: a.level + (b.level - a.level) * t,
-                    speed: a.speed + (b.speed - a.speed) * t,
-                    along: (abx / len, abz / len),
-                    grade: if t > 0.0 && t < 1.0 {
-                        (a.level - b.level) / len
-                    } else {
-                        0.0
+                best = Some((
+                    i,
+                    t,
+                    RiverAt {
+                        level: a.level + (b.level - a.level) * t,
+                        speed: a.speed + (b.speed - a.speed) * t,
+                        along: (abx / len, abz / len),
+                        grade: self.grade_of(i),
+                        off,
+                        half,
                     },
-                    off,
-                    half,
-                });
+                ));
             }
         }
-        best
+        best.map(|(i, t, mut at)| {
+            // At a point of the line the stretch on its other side meets it
+            // too (none past the source or the mouth).
+            let other = if t <= 0.0 {
+                i.checked_sub(1)
+            } else if t >= 1.0 && i + 2 < self.points.len() {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(j) = other {
+                at.grade = at.grade.max(self.grade_of(j));
+            }
+            at
+        })
+    }
+
+    /// How steeply stretch `i` (point `i` to point `i + 1`) falls, metres
+    /// down for each metre along.
+    fn grade_of(&self, i: usize) -> f32 {
+        let (a, b) = (&self.points[i], &self.points[i + 1]);
+        let (abx, abz) = (b.at[0] - a.at[0], b.at[1] - a.at[1]);
+        (a.level - b.level) / (abx * abx + abz * abz).sqrt()
     }
 
     /// The design's rules for one river, against the still waters it may end
@@ -518,6 +541,42 @@ mod tests {
         assert_eq!(w.float_height(150.0, 0.0, 12.0), None);
         // Not a number is dry.
         assert_eq!(w.level_over(f32::NAN, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_bend_falls_as_steeply_as_its_steeper_stretch() {
+        // A gentle stretch south, then a rapid east: the wedge outside the
+        // bend is part of the rapid, the source's and the mouth's ends are
+        // their own stretches'.
+        let river = River {
+            name: "the bend".into(),
+            width: 12.0,
+            points: vec![
+                RiverPoint {
+                    at: [0.0, 0.0],
+                    level: 10.0,
+                    speed: 0.5,
+                },
+                RiverPoint {
+                    at: [0.0, -20.0],
+                    level: 9.9,
+                    speed: 0.5,
+                },
+                RiverPoint {
+                    at: [20.0, -20.0],
+                    level: 8.0,
+                    speed: 0.5,
+                },
+            ],
+        };
+        let (gentle, steep) = (0.1 / 20.0, 1.9 / 20.0);
+        let near = |v: f32, want: f32| (v - want).abs() < 1e-6;
+        assert!(near(river.at(1.0, -10.0).expect("in reach").grade, gentle));
+        assert!(near(river.at(10.0, -21.0).expect("in reach").grade, steep));
+        let wedge = river.at(-3.0, -23.0).expect("in reach");
+        assert!(near(wedge.grade, steep), "{wedge:?}");
+        assert!(near(river.at(-2.0, 3.0).expect("in reach").grade, gentle));
+        assert!(near(river.at(23.0, -18.0).expect("in reach").grade, steep));
     }
 
     #[test]

@@ -239,6 +239,10 @@ pub struct VoyageReport {
     /// down onto one.
     pub rammed: u64,
     pub perched: u64,
+    /// Ticks an air helm pushed level from a lower water's surface at a
+    /// wall of water too tall for it to climb in a tick (where the lower
+    /// water meets a higher one).
+    pub skimmed: u64,
     /// Seats asked for from the far side of a solid.
     pub across: u64,
     /// Askers struck down between their message and the step.
@@ -296,6 +300,7 @@ impl VoyageReport {
         self.turned_away += o.turned_away;
         self.rammed += o.rammed;
         self.perched += o.perched;
+        self.skimmed += o.skimmed;
         self.across += o.across;
         self.struck += o.struck;
         self.launches += o.launches;
@@ -796,6 +801,9 @@ struct Mission {
     /// The facing held on the way.
     yaw: f32,
     ticks: u32,
+    /// Ticks it waits for its helm: a mission drawn with its vehicle (a
+    /// soak summon) begins in a tick or two, when the vehicle is there.
+    waiting: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -804,6 +812,29 @@ enum Plan {
     Ram,
     /// Up to `over`, across to over the point, then down onto it.
     Perch { over: f32 },
+    /// Up to `over`, across to over `low` (on a lower water, a hull's
+    /// length back from a wall of water too tall for the hull to climb in a
+    /// tick), straight down onto the water there (an air vehicle over water
+    /// comes to rest on its surface, at `level`), then level and flat out at
+    /// the point past the wall: into it.
+    Skim {
+        low: (f32, f32),
+        level: f32,
+        over: f32,
+    },
+}
+
+/// A wall of water: a wet point on a lower water (`level`) with a higher
+/// still water `STEP_LOOK` off along `(dx, dz)`, and `low`, a point a hull's
+/// length back from it on the same lower water.
+#[derive(Clone, Copy)]
+struct Wall {
+    x: f32,
+    z: f32,
+    level: f32,
+    dx: f32,
+    dz: f32,
+    low: (f32, f32),
 }
 
 /// A hull circle's middle in the world, worked out here and not read from
@@ -867,18 +898,25 @@ fn water_spot_at(terrain: &Terrain, x: f32, z: f32) -> Option<Vec3f> {
 /// either axis: a step in the water (a river's fall is not one; where a
 /// river runs, its grade says so).
 fn water_step_near(terrain: &Terrain, x: f32, z: f32, off: f32) -> bool {
-    let still = |x: f32, z: f32| {
-        terrain
-            .water_level(x, z)
-            .filter(|_| terrain.water_grade(x, z) == 0.0)
-    };
-    let Some(here) = still(x, z) else {
+    let Some(here) = still_level(terrain, x, z) else {
         return false;
     };
-    [(off, 0.0), (-off, 0.0), (0.0, off), (0.0, -off)]
-        .iter()
-        .any(|(dx, dz)| still(x + dx, z + dz).is_some_and(|there| (there - here).abs() > 0.1))
+    WALL_LOOKS.iter().any(|(dx, dz)| {
+        still_level(terrain, x + dx * off, z + dz * off)
+            .is_some_and(|there| (there - here).abs() > 0.1)
+    })
 }
+
+/// The level of still water at (x, z) (no river's fall), or `None`.
+fn still_level(terrain: &Terrain, x: f32, z: f32) -> Option<f32> {
+    terrain
+        .water_level(x, z)
+        .filter(|_| terrain.water_grade(x, z) == 0.0)
+}
+
+/// The four ways a step in the water is looked for, and how far.
+const WALL_LOOKS: [(f32, f32); 4] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+const STEP_LOOK: f32 = 2.5;
 
 /// Whether `p` is such a spot.
 fn is_water_spot(terrain: &Terrain, p: Vec3f) -> bool {
@@ -2369,7 +2407,26 @@ impl Voyage {
                     z: z + uz * 6.0,
                     yaw,
                     ticks: *u.choose(&[40u32, 80, 160])?,
+                    waiting: 0,
                 }));
+            }
+        }
+        // An air vehicle, half the time: at the nearest wall of water within
+        // eighty metres that it cannot climb in a tick (the long soak's find
+        // of 2026-12-15; a lower one it may climb, and shows nothing). Down
+        // onto the lower water a hull's length back from it, then level and
+        // flat out across it, at a point six metres past it.
+        if vehicle.kind.medium == Medium::Air && u.ratio(1u8, 2u8)? {
+            let wall = self
+                .walls_for(vehicle.kind)
+                .into_iter()
+                .map(|w| (w, (w.low.0 - pose.pos.x).hypot(w.low.1 - pose.pos.z)))
+                .filter(|(_, far)| *far <= 80.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((wall, _)) = wall {
+                if let Some(mission) = self.skim_at(u, vehicle.kind, pose.pos, wall)? {
+                    return Ok(Some(mission));
+                }
             }
         }
         let Some(solid) = nearest_solid(&self.terrain, pose.pos.x, pose.pos.z) else {
@@ -2400,6 +2457,86 @@ impl Voyage {
             z,
             yaw,
             ticks,
+            waiting: 0,
+        }))
+    }
+
+    /// The walls of water a hull of `kind` cannot climb in a tick (a lower
+    /// one it may climb, and shows nothing), each with a point a hull's
+    /// length back from it on its lower water.
+    fn walls_for(&self, kind: &VehicleKind) -> Vec<Wall> {
+        let reach = kind.speed * TICK_DT.as_secs_f32();
+        let extent = kind
+            .hull
+            .iter()
+            .map(|c| (c.x * c.x + c.z * c.z).sqrt() + c.r)
+            .fold(0.0, f32::max);
+        let terrain = &self.terrain;
+        self.steps
+            .iter()
+            .filter_map(|&(x, z, level)| {
+                let (dx, dz) = WALL_LOOKS.into_iter().find(|&(dx, dz)| {
+                    still_level(terrain, x + dx * STEP_LOOK, z + dz * STEP_LOOK)
+                        .is_some_and(|high| high - level > reach + RISE + 0.01)
+                })?;
+                let low = (x - dx * (extent + 0.5), z - dz * (extent + 0.5));
+                still_level(terrain, low.0, low.1)
+                    .filter(|at| (at - level).abs() < 0.01)
+                    .map(|_| Wall {
+                        x,
+                        z,
+                        level,
+                        dx,
+                        dz,
+                        low,
+                    })
+            })
+            .collect()
+    }
+
+    /// A mission at `wall` for a hull of `kind` that starts at `from`: up a
+    /// little over the higher of where it is and the water, across to over
+    /// the wall's low point, down onto the lower water, then level and flat
+    /// out at a point six metres past the wall, facing it or any eighth of a
+    /// turn off it. None where the hull, so turned, would not lie wholly on
+    /// the lower water there.
+    fn skim_at(
+        &self,
+        u: &mut arbitrary::Unstructured,
+        kind: &VehicleKind,
+        from: Vec3f,
+        wall: Wall,
+    ) -> arbitrary::Result<Option<Mission>> {
+        let reach = kind.speed * TICK_DT.as_secs_f32();
+        let heading = (-wall.dx).atan2(-wall.dz);
+        let yaw = rules::wrap_angle(
+            heading + f32::from(u.int_in_range(0..=7u8)?) * std::f32::consts::TAU / 8.0,
+        );
+        let settled = Pose {
+            pos: Vec3f {
+                x: wall.low.0,
+                y: wall.level,
+                z: wall.low.1,
+            },
+            yaw,
+        };
+        if rules::hull_floor(&self.terrain, kind, settled) > wall.level + 0.01 {
+            return Ok(None);
+        }
+        let over = from.y.max(wall.level) + 6.0;
+        let far = (wall.low.0 - from.x).hypot(wall.low.1 - from.z);
+        let legs = (over - from.y) + far + (over - wall.level);
+        Ok(Some(Mission {
+            plan: Plan::Skim {
+                low: wall.low,
+                level: wall.level,
+                over,
+            },
+            x: wall.x + wall.dx * (STEP_LOOK + 6.0),
+            z: wall.z + wall.dz * (STEP_LOOK + 6.0),
+            yaw,
+            ticks: (legs / reach).ceil() as u32 + 10 + *u.choose(&[40u32, 80, 160])?,
+            waiting: 0,
         }))
     }
 
@@ -2436,6 +2573,42 @@ impl Voyage {
             };
             let (direction, down) = match mission.plan {
                 Plan::Ram => (toward(1.0), false),
+                Plan::Skim { low, level, over } => {
+                    let (lx, lz) = (low.0 - pose.pos.x, low.1 - pose.pos.z);
+                    let to_low = (lx * lx + lz * lz).sqrt();
+                    if pose.pos.y <= level + 0.05 {
+                        // On the lower water: at the wall.
+                        (toward(1.0), false)
+                    } else if to_low > 0.05 && pose.pos.y < over && to_low > reach {
+                        (
+                            Vec3 {
+                                x: 0.0,
+                                y: 1.0,
+                                z: 0.0,
+                            },
+                            false,
+                        )
+                    } else if to_low > 0.05 {
+                        let pace = (to_low / reach).min(1.0) / to_low;
+                        (
+                            Vec3 {
+                                x: lx * pace,
+                                y: 0.0,
+                                z: lz * pace,
+                            },
+                            false,
+                        )
+                    } else {
+                        (
+                            Vec3 {
+                                x: 0.0,
+                                y: -1.0,
+                                z: 0.0,
+                            },
+                            false,
+                        )
+                    }
+                }
                 Plan::Perch { over } => {
                     if flat > 0.05 {
                         if pose.pos.y < over {
@@ -2468,17 +2641,31 @@ impl Voyage {
             Some((direction, left, down)) => {
                 self.mission[who] = Some(Mission {
                     ticks: left,
+                    waiting: 0,
                     ..mission
                 });
                 if down {
                     self.report.perched += 1;
                 } else if matches!(mission.plan, Plan::Ram) {
                     self.report.rammed += 1;
+                } else if let Plan::Skim { level, .. } = mission.plan {
+                    if self
+                        .connections
+                        .get(&WHO[who])
+                        .and_then(|c| c.aboard)
+                        .and_then(|a| self.vehicles.get(&a.vehicle))
+                        .is_some_and(|v| v.pose.pos.y <= level + 0.05)
+                    {
+                        self.report.skimmed += 1;
+                    }
                 }
                 Some((direction, mission.yaw))
             }
             None => {
-                self.mission[who] = None;
+                self.mission[who] = mission
+                    .waiting
+                    .checked_sub(1)
+                    .map(|waiting| Mission { waiting, ..mission });
                 None
             }
         }
@@ -2648,7 +2835,7 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
     while v.tick < MAX_VOYAGE_TICKS {
         let who = u.int_in_range(0..=N - 1)?;
         let cid = WHO[who];
-        match u.int_in_range(0..=28u8)? {
+        match u.int_in_range(0..=29u8)? {
             // Steer for a while: a helm's flies its vehicle, a walker's
             // walks, a passenger's does nothing.
             0..=5 => {
@@ -2866,6 +3053,32 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
                     };
                     v.course[who] = Some((direction, 0.0, u.int_in_range(1..=3u32)?));
                     v.mission[who] = None;
+                }
+            }
+            // The slow barge at a wall of water it cannot climb in a tick
+            // (the long soak's find of 2026-12-15): summoned under its owner
+            // on foot, flown up and across to over the lower water, set down
+            // on it and pushed level at the wall.
+            29 => {
+                let barge = soak_kinds().iter().find(|k| k.id == "soak_barge");
+                let on_foot = v
+                    .connections
+                    .get(&cid)
+                    .filter(|c| c.aboard.is_none())
+                    .map(|c| c.pos);
+                if let (Some(kind), Some(at)) = (barge, on_foot) {
+                    let walls = v.walls_for(kind);
+                    if !walls.is_empty() {
+                        let wall = walls[u.choose_index(walls.len())?];
+                        if let Some(mission) = v.skim_at(u, kind, at, wall)? {
+                            v.soak_summons.push((cid, kind));
+                            v.mission[who] = Some(Mission {
+                                waiting: 2,
+                                ..mission
+                            });
+                            v.course[who] = None;
+                        }
+                    }
                 }
             }
             // The fast boat: launched at the water and, three times in four,
@@ -3087,10 +3300,11 @@ mod tests {
         }
         eprintln!("{total:?}");
         // The soak means nothing if nobody flew, nobody rode, nobody was
-        // refused and nothing ended; nor if no boat was launched, rowed,
-        // carried by a river, held, swum to and left into the water, rowed
-        // further than one piece of its step, or rowed beside a step in the
-        // water and beside something standing in it. (About a third of what
+        // refused and nothing ended; nor if no hull was flown level at a
+        // wall of water; nor if no boat was launched, rowed, carried by a
+        // river, held, swum to and left into the water, rowed further than
+        // one piece of its step, or rowed beside a step in the water and
+        // beside something standing in it. (About a third of what
         // four hundred voyages do: a change to what a voyage draws moves
         // every count, some by half.)
         let enough = total.ticks > 300_000
@@ -3117,6 +3331,7 @@ mod tests {
             && total.turned_away > 700
             && total.rammed > 1_000
             && total.perched > 180
+            && total.skimmed > 29
             && total.across > 70
             && total.struck > 90
             && total.launches > 100

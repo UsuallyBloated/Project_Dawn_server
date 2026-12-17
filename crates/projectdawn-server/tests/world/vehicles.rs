@@ -893,8 +893,10 @@ fn boat_lake() -> Terrain {
 /// Moves lifts no boat and a pull rows it across the lake at the height of the water;
 /// the passenger climbs out into the water where the boat is, afloat and unhurt; the
 /// oar puts the boat away and leaves its owner afloat the same; a swimmer's griffon
-/// feather summons nothing (only a boat is boarded from the water); and an owner who
-/// quits at the helm is saved in the water where the boat lay, the boat gone with them.
+/// feather summons nothing (only a boat is boarded from the water); an owner diving on
+/// the bed, too deep for a hull at the surface to be in reach, is told to come up first
+/// and launches it from the surface; and an owner who quits at the helm is saved in the
+/// water where the boat lay, the boat gone with them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rowboat_is_launched_rowed_and_left_into_the_water() {
     let h = start_with_terrain(boat_lake()).await;
@@ -1068,7 +1070,24 @@ async fn a_rowboat_is_launched_rowed_and_left_into_the_water() {
     );
     assert!(vehicle_spawns(&p_msgs).is_empty(), "{p_msgs:?}");
     assert!(aboard_of(&p_msgs, p_char_id).is_empty(), "{p_msgs:?}");
-    beat(&mut [&mut p]);
+    // The owner dives to the bed (4 m under the floating height, 4.7 m under the hull's
+    // base: past the oar's reach of 4): the oar launches nothing, and they are told to
+    // come up, not to find water. Then they swim up again.
+    steer(&mut a, &mut aseq, DOWN, 60).await;
+    let under = own_position_now(&mut a, a_char_id).await;
+    assert!(under.y < afloat - 3.5, "dived to the bed: {under:?}");
+    beat(&mut [&mut p, &mut w]);
+    a.send_use_consumable_base(0);
+    let a_msgs = until_says(&mut a, "Come up to the surface first.").await;
+    assert!(
+        says(&a_msgs, "Come up to the surface first."),
+        "a diver is told to come up: {a_msgs:?}"
+    );
+    assert!(vehicle_spawns(&a_msgs).is_empty(), "{a_msgs:?}");
+    steer(&mut a, &mut aseq, UP, 60).await;
+    let up = own_position_now(&mut a, a_char_id).await;
+    assert!((up.y - afloat).abs() < 0.05, "back at the surface: {up:?}");
+    beat(&mut [&mut p, &mut w]);
     a.send_use_consumable_base(0);
     let (a_msgs, w_msgs) = tokio::join!(
         until_says(&mut a, "You take the helm of your Rowboat"),

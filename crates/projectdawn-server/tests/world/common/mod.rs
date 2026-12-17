@@ -249,6 +249,69 @@ pub async fn strip_starter_kit(db_url: &str, char_id: i64) {
         .expect("strip the kit's ledger rows");
 }
 
+/// Where every test character starts, and is bound: the Old Watch at the
+/// origin, open flat ground on the harness's plate, where every test was
+/// written to stand (it was the starter spawn until 2026-12-17, when new
+/// characters began to arrive in Coldrun's market, 1.1 km away among walls).
+/// A test that deals with one of the town's people stands beside them
+/// (`stand_beside`); the NPC table is the compiled one, so they stand in
+/// Coldrun in every test.
+pub const OLD_WATCH: Vec3 = Vec3 {
+    x: 0.0,
+    y: projectdawn_server::world::TOWN_LEVEL,
+    z: 0.0,
+};
+
+async fn stand_at_the_old_watch(db_url: &str, char_id: i64) {
+    let pool = db::open(db_url).await.expect("open pool");
+    // No saved height, as a character that has never been in the world has
+    // none: the login stands it on the ground (or holds it where a test's
+    // own seed says, over water).
+    sqlx::query(
+        "UPDATE characters SET pos_x = ?1, pos_y = NULL, pos_z = ?3, \
+         bind_x = ?1, bind_y = ?2, bind_z = ?3 WHERE id = ?4",
+    )
+    .bind(OLD_WATCH.x)
+    .bind(OLD_WATCH.y)
+    .bind(OLD_WATCH.z)
+    .bind(char_id)
+    .execute(&pool)
+    .await
+    .expect("stand the character at the Old Watch");
+}
+
+/// Where a customer of one of the town's people stands: 2 m east of them
+/// (the harness's ground is flat and bare, so anywhere near is free), well
+/// inside the server's service range whatever terrace they stand on.
+pub fn beside(npc_id: &str) -> Vec3 {
+    let n = projectdawn_server::world::npcs::lookup(npc_id)
+        .unwrap_or_else(|| panic!("no NPC {npc_id}"))
+        .position();
+    Vec3 {
+        x: n.x + 2.0,
+        y: 0.0,
+        z: n.z,
+    }
+}
+
+/// Halfway between two of the town's people, in the service range of both
+/// when they stand near each other (Brom and Elara on the market).
+pub fn between(a: &str, b: &str) -> Vec3 {
+    let (a, b) = (beside(a), beside(b));
+    Vec3 {
+        x: (a.x + b.x) * 0.5,
+        y: 0.0,
+        z: (a.z + b.z) * 0.5,
+    }
+}
+
+/// Stand a character beside one of the town's people before it enters the
+/// world (`beside`).
+pub async fn stand_beside(db_url: &str, char_id: i64, npc_id: &str) {
+    let at = beside(npc_id);
+    seed_position(db_url, char_id, at.x, at.z).await;
+}
+
 /// Register + login + char-create + request-token for one client, the
 /// character born bare (the kit stripped). Returns
 /// (session_token_hex, char_id, world_token_bytes).
@@ -331,6 +394,7 @@ async fn provision_client_with(
         if !dressed {
             strip_starter_kit(&db_url, char_id).await;
         }
+        stand_at_the_old_watch(&db_url, char_id).await;
     }
 
     let resp = rpc(
@@ -1387,23 +1451,23 @@ pub async fn walk_dir(c: &mut WorldClient, seq: &mut u32, dir: Vec3, metres: f32
     c.pump_for(Duration::from_millis(600)).await;
 }
 
-/// The Bonepile's isolated [-216, 0, -54] spawn (`data/zone_camps.toml`): the
+/// The Bonepile's isolated [-1060, 0, 660] spawn (`data/zone_camps.toml`): the
 /// one ring 1 spawn whose aggro circle overlaps no other, so exactly one slow
 /// level 1 Decrepit Skeleton pulls (the camp-walking tests' target).
 pub const BONEPILE_SPAWN: Vec3 = Vec3 {
-    x: -216.0,
+    x: -1060.0,
     y: 0.0,
-    z: -54.0,
+    z: 660.0,
 };
 
 /// Where a camp-walking test's character enters the world (`seed_position`
 /// before it connects): 21 m from `BONEPILE_SPAWN`, the walk these tests
 /// made from the town's spawn before the camps moved out to the 4 km plate.
-/// Clear of every other spawn's aggro (the rest of the Bonepile is 64 m off).
+/// Clear of every other spawn's aggro (the rest of the Bonepile is 55 m off).
 pub const CAMP_PULL_START: Vec3 = Vec3 {
-    x: -200.0,
+    x: -1076.0,
     y: 0.0,
-    z: -68.0,
+    z: 646.0,
 };
 
 /// Walk toward `target` on the server's own word: each tick a Move aims at
@@ -1420,7 +1484,34 @@ pub async fn walk_until_within(
     target: Vec3,
     stop_at: f32,
 ) -> Vec3 {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    walk_until_within_for(c, seq, char_id, from, target, stop_at, 8).await
+}
+
+/// A walk from beside one of the town's people to beside another (`beside`),
+/// for a test that deals with two of them: the bank and the merchants stand
+/// tens of metres apart in Coldrun, so this is a walk of up to about ten
+/// seconds on the harness's bare plate.
+pub async fn walk_beside(
+    c: &mut WorldClient,
+    seq: &mut u32,
+    char_id: i64,
+    from_npc: &str,
+    to_npc: &str,
+) -> Vec3 {
+    walk_until_within_for(c, seq, char_id, beside(from_npc), beside(to_npc), 1.0, 25).await
+}
+
+/// `walk_until_within`, giving up (a failed test) after `secs` seconds.
+pub async fn walk_until_within_for(
+    c: &mut WorldClient,
+    seq: &mut u32,
+    char_id: i64,
+    from: Vec3,
+    target: Vec3,
+    stop_at: f32,
+    secs: u64,
+) -> Vec3 {
+    let deadline = Instant::now() + Duration::from_secs(secs);
     let mut own = from;
     loop {
         let dx = target.x - own.x;
@@ -1431,7 +1522,7 @@ pub async fn walk_until_within(
         }
         assert!(
             Instant::now() < deadline,
-            "walk_until_within: still {dist:.2} m from the target after 8 s"
+            "walk_until_within: still {dist:.2} m from the target after {secs} s"
         );
         c.send_move(
             *seq,
@@ -1599,6 +1690,19 @@ pub async fn trade_pair(
     b_user: &str,
     b_name: &str,
 ) -> (WorldClient, i64, WorldClient, i64, String, u32) {
+    trade_pair_at(h, a_user, a_name, b_user, b_name, None).await
+}
+
+/// `trade_pair`, the two standing beside one of the town's people (`beside`)
+/// when `npc` names one, at the Old Watch otherwise.
+pub async fn trade_pair_at(
+    h: &Harness,
+    a_user: &str,
+    a_name: &str,
+    b_user: &str,
+    b_name: &str,
+    npc: Option<&str>,
+) -> (WorldClient, i64, WorldClient, i64, String, u32) {
     let (a_session, a_char_id, _stale) =
         provision_client(&h.auth_url, a_user, a_name, "Human", "Warrior").await;
     let pool = db::open(&h.db_url).await.expect("open pool");
@@ -1608,6 +1712,10 @@ pub async fn trade_pair(
     let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
     let (b_session, b_char_id, b_token) =
         provision_client(&h.auth_url, b_user, b_name, "Elf", "Cleric").await;
+    if let Some(npc) = npc {
+        stand_beside(&h.db_url, a_char_id, npc).await;
+        stand_beside(&h.db_url, b_char_id, npc).await;
+    }
 
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
     let b = WorldClient::start(b_token, &b_session, b_char_id).await;

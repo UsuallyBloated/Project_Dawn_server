@@ -49,53 +49,68 @@ fn every_camp_spawns_on_a_floor() {
     );
 }
 
+/// The heights of Coldrun's three terraces (the client's
+/// data/terrain_features.toml `[[terrace]]`s): the quay, the market and the
+/// upper town. Every NPC stands on one of them.
+const COLDRUN_LEVELS: [f32; 3] = [2.5, super::ARRIVAL_LEVEL, 15.0];
+
 #[test]
 fn every_npc_stands_on_flat_ground() {
     let t = compiled();
     for n in npcs::all() {
         let (x, z) = (n.pos[0], n.pos[2]);
-        assert!(
-            fall::is_floor(t.gradient(x, z)),
+        assert_eq!(
+            t.gradient(x, z),
+            (0.0, 0.0),
             "{} stands on {:.1} deg",
             n.name,
             slope_deg(t, x, z)
         );
-        assert_eq!(
-            t.ground(x, z),
-            super::TOWN_LEVEL,
-            "{} is not on the town's level",
-            n.name
+        assert!(
+            COLDRUN_LEVELS.contains(&t.ground(x, z)),
+            "{} is on none of Coldrun's terraces ({:.2} m)",
+            n.name,
+            t.ground(x, z)
         );
     }
 }
 
+/// The Old Watch's safe circle is flat on its rise, and every arrival point
+/// (where a port lands) is flat within a body's reach of it; Coldrun's,
+/// the starter spawn, on the market's level.
 #[test]
-fn the_town_square_is_flat() {
+fn the_old_watch_and_every_arrival_are_flat() {
     let t = compiled();
-    for area in safe_areas::areas() {
-        let c = area.center();
-        let r = area.radius.ceil() as i32;
+    let flat_round = |c: Vec3f, radius: f32, level: f32, what: &str| {
+        let r = radius.ceil() as i32;
         for dx in -r..=r {
             for dz in -r..=r {
                 let (x, z) = (c.x + dx as f32, c.z + dz as f32);
-                if ((dx * dx + dz * dz) as f32).sqrt() > area.radius {
+                if ((dx * dx + dz * dz) as f32).sqrt() > radius {
                     continue;
                 }
-                assert_eq!(
-                    t.ground(x, z),
-                    super::TOWN_LEVEL,
-                    "{} is not flat on the town's level at ({x}, {z})",
-                    area.name
-                );
-                assert_eq!(
-                    t.gradient(x, z),
-                    (0.0, 0.0),
-                    "{} slopes at ({x}, {z})",
-                    area.name
-                );
+                assert_eq!(t.ground(x, z), level, "{what} is not flat at ({x}, {z})");
+                assert_eq!(t.gradient(x, z), (0.0, 0.0), "{what} slopes at ({x}, {z})");
             }
         }
+    };
+    for area in safe_areas::areas() {
+        if area.name == "The Old Watch" {
+            flat_round(area.center(), area.radius, super::TOWN_LEVEL, &area.name);
+        }
+        let a = area.arrival();
+        flat_round(
+            a,
+            3.0,
+            t.ground(a.x, a.z),
+            &format!("{}'s arrival", area.name),
+        );
     }
+    assert_eq!(
+        t.ground(super::STARTER_SPAWN.x, super::STARTER_SPAWN.z),
+        super::ARRIVAL_LEVEL,
+        "the starter spawn is not on Coldrun's market"
+    );
 }
 
 /// The ground as the client's collider splits it: two triangles a cell, the

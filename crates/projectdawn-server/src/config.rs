@@ -48,11 +48,17 @@ use std::env;
 /// no Mere Outflow, and speaks PD_W0033: it would stand on rock over water this
 /// server swims it through, and never be told it is tiring in the open sea.
 ///
+/// 0.9.0: Coldrun, the harbour town under the Anvil (2026-12-17); 0.8.0 is
+/// the hosting branch's, for TLS and invites. A 0.7.0 client draws the town
+/// at the crossroads and open shore where this server stands Coldrun's walls,
+/// terraces and quay, and the starter spawn, every NPC and four camps where
+/// that build has none: it would walk into walls it cannot see.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.7.0";
+pub const MIN_CLIENT_VERSION: &str = "0.9.0";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -345,5 +351,17 @@ mod tests {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.7.0")), "{compiled}");
         assert!(!v("0.6.0").at_least(&compiled), "0.6.0 would still log in");
+    }
+
+    /// The last build without Coldrun, the harbour town, says 0.7.0 (0.8.0 is
+    /// the hosting branch's); the compiled minimum has to be above both, or
+    /// that build logs in and draws the old town at the crossroads where this
+    /// server stands the Old Watch, and no town by the sea.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_coldrun() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.0")), "{compiled}");
+        assert!(!v("0.7.0").at_least(&compiled), "0.7.0 would still log in");
+        assert!(!v("0.8.0").at_least(&compiled), "0.8.0 would still log in");
     }
 }

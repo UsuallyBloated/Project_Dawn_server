@@ -555,14 +555,16 @@ async fn the_ledger_records_a_sale_a_purchase_a_drop_and_a_pickup_and_balances()
             .await
             .expect("open pool");
         // At the spawn, in reach of the merchant, with coin for the potion.
-        sqlx::query("UPDATE characters SET copper = 1000, pos_x = 0.0, pos_z = 0.0 WHERE id = ?1")
+        sqlx::query("UPDATE characters SET copper = 1000 WHERE id = ?1")
             .bind(a_char)
             .execute(&pool)
             .await
             .expect("seed");
     }
     seed_ledger_openings(&h.db_url).await;
+    stand_beside(&h.db_url, a_char, "elara").await;
     let mut a = WorldClient::start(a_token, &a_session, a_char).await;
+    stand_beside(&h.db_url, b_char, "elara").await;
     let mut b = WorldClient::start(b_token, &b_session, b_char).await;
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::InventorySnapshot { .. })
@@ -704,13 +706,14 @@ async fn the_ledger_records_the_bank_and_balances() {
             .await
             .expect("open pool");
         // At the spawn, in reach of the banker, with coin to bank.
-        sqlx::query("UPDATE characters SET copper = 1000, pos_x = 0.0, pos_z = 0.0 WHERE id = ?1")
+        sqlx::query("UPDATE characters SET copper = 1000 WHERE id = ?1")
             .bind(char_id)
             .execute(&pool)
             .await
             .expect("seed");
     }
     seed_ledger_openings(&h.db_url).await;
+    stand_beside(&h.db_url, char_id, "thalia").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::InventorySnapshot { .. })

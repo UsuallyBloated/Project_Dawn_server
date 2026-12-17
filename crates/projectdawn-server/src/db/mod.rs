@@ -1071,11 +1071,20 @@ pub async fn load_character(pool: &SqlitePool, char_id: i64) -> DbResult<Charact
             copper: row.bank_copper,
         },
         zone: row.zone,
-        pos: (
-            row.pos_x.unwrap_or(0.0),
-            row.pos_y.unwrap_or(0.0),
-            row.pos_z.unwrap_or(0.0),
-        ),
+        // A character that has never been saved (created and not yet in the
+        // world) has no position and enters at the starter spawn, where it
+        // was bound at birth.
+        pos: match (row.pos_x, row.pos_z) {
+            (None, None) => {
+                let s = crate::world::STARTER_SPAWN;
+                (s.x, s.y, s.z)
+            }
+            _ => (
+                row.pos_x.unwrap_or(0.0),
+                row.pos_y.unwrap_or(0.0),
+                row.pos_z.unwrap_or(0.0),
+            ),
+        },
         yaw: row.yaw.unwrap_or(0.0),
         // A bind counts only when all three coordinates are present. A partial
         // row (somehow) reads as unbound rather than teleporting the player to a

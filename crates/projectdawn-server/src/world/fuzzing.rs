@@ -2085,7 +2085,7 @@ pub fn walk(data: &[u8]) -> WalkReport {
     walk.report
 }
 
-/// A level 20 Human Cleric at the starter spawn with some coin, standing in
+/// A level 20 Human Cleric beside the banker with some coin, standing in
 /// for a loaded character.
 pub(crate) fn spawn() -> crate::db::CharacterSpawn {
     crate::db::CharacterSpawn {
@@ -2123,7 +2123,14 @@ pub(crate) fn spawn() -> crate::db::CharacterSpawn {
             copper: 1,
         },
         zone: None,
-        pos: (0.0, super::TOWN_LEVEL, 0.0),
+        // Beside the town's banker, so every sitting is in her reach.
+        pos: {
+            let at = super::npcs::all()
+                .iter()
+                .find(|n| n.has_kind("banker"))
+                .map_or(super::STARTER_SPAWN, |n| n.position());
+            (at.x, at.y, at.z)
+        },
         yaw: 0.0,
         bind: None,
         hunger: 14400.0,

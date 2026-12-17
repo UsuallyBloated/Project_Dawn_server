@@ -518,6 +518,9 @@ async fn enemies_visible_after_enter_world() {
 
     let (a_session, a_char_id, a_token) =
         provision_client(&h.auth_url, "epsilon", "Eps", "Human", "Warrior").await;
+    // Beside a camp: the Old Watch, where test characters stand, has none
+    // in view.
+    set_char_pos(&h.db_url, a_char_id, CAMP_PULL_START.x, CAMP_PULL_START.z).await;
 
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
 

@@ -10,13 +10,14 @@
 # `pack = n` a pack of n that follows a leader and joins its fights. A slot
 # refills `respawn` seconds (rolled 25% either way) after a death, at a fresh
 # spot in its region: on the roam map (floors reachable from the town without
-# crossing a face), at least 150 m from the town's middle and 60 m from every
-# player. `time = "night"` slots are alive only from 21:00 to 05:00 game time.
+# crossing a face), at least 150 m from the middle of either settlement (the
+# Old Watch at the origin, Coldrun on the bay: roam.rs SETTLEMENTS) and 60 m
+# from every player. `time = "night"` slots are alive only from 21:00 to 05:00 game time.
 #
 # region = { center = [x, z], radius, min_from_town, z_min, z_max }
 #   WORLD coordinates: x east, z SOUTH (north is -z). The circle about
-#   `center`, less anything nearer the town's middle (the origin) than
-#   `min_from_town`, less anything outside the z band. The ridge runs from
+#   `center`, less anything nearer either settlement's middle than
+#   `min_from_town` (so the level bands ring both), less anything outside the z band. The ridge runs from
 #   z = -1010 (its north foot) to z = -790 (its south foot), so `z_min = -760`
 #   keeps a region in the town's basin and `z_max = -1030` in the Greywood.
 #   To see the ground: `cargo test -p projectdawn-server --lib
@@ -38,7 +39,7 @@
 # Hit points and damage follow the camp ladder at the same level; bears carry
 # a quarter more hit points and swing slower (2.8 s), snakes a quarter fewer
 # hit points and a short 6 m aggro (an ambush you can outrun at 2.4 m/s).
-# The bands follow the camp rings: 70 animals by day, 14 more at night.
+# The bands follow the camp rings: 82 animals by day, 14 more at night.
 
 # ── Town meadows · 150-420 m · lvl 1-2 ────────────────────────────────
 [[roam]]
@@ -52,6 +53,23 @@ respawn = 180.0
 desc = "Grass snakes in the meadows; harmless unless trodden on"
 mob = { name = "Grass Snake", level = 2, hp = 20.0, dmg = 5, speed = 2.4, aggro = 0.0, leash = 35.0, faction = "wildlife", alignment = "neutral" }
 region = { center = [0.0, 0.0], radius = 420.0 }
+count = 6
+respawn = 180.0
+
+# ── Coldrun's meadows and dunes · 150-420 m · lvl 1-2 ─────────────────
+# Where a new character arrives since 2026-12-17: the same weak animals as
+# round the Old Watch, round the harbour town.
+[[roam]]
+desc = "Field rats on the slopes and dunes round Coldrun"
+mob = { name = "Field Rat", level = 1, hp = 16.0, dmg = 3, speed = 4.0, aggro = 6.0, faction = "wildlife", alignment = "neutral" }
+region = { center = [-820.0, 730.0], radius = 420.0, z_min = -760.0 }
+count = 6
+respawn = 180.0
+
+[[roam]]
+desc = "Grass snakes in the grass above the bay; harmless unless trodden on"
+mob = { name = "Grass Snake", level = 2, hp = 20.0, dmg = 5, speed = 2.4, aggro = 0.0, leash = 35.0, faction = "wildlife", alignment = "neutral" }
+region = { center = [-820.0, 730.0], radius = 420.0, z_min = -760.0 }
 count = 6
 respawn = 180.0
 

@@ -198,6 +198,7 @@ async fn a_click_on_a_vault_cell_lifts_places_merges_and_swaps() {
     give_char_item(&h.db_url, char_id, "base", 2, BREAD, 19).await;
     set_char_pos(&h.db_url, char_id, 0.0, 0.0).await;
     seed_ledger_openings(&h.db_url).await;
+    stand_beside(&h.db_url, char_id, "thalia").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     enter(&mut a).await;
 
@@ -327,6 +328,7 @@ async fn a_bag_is_banked_with_what_it_holds_and_comes_back_whole() {
     give_char_item(&h.db_url, char_id, "base", 5, POUCH, 1).await;
     set_char_pos(&h.db_url, char_id, 0.0, 0.0).await;
     seed_ledger_openings(&h.db_url).await;
+    stand_beside(&h.db_url, char_id, "thalia").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     enter(&mut a).await;
 
@@ -477,6 +479,7 @@ async fn the_shared_vault_refuses_a_bag_carrying_no_drop() {
     give_char_item(&h.db_url, char_id, "bag_0", 2, SHIRT, 1).await;
     set_char_pos(&h.db_url, char_id, 0.0, 0.0).await;
     seed_ledger_openings(&h.db_url).await;
+    stand_beside(&h.db_url, char_id, "thalia").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     enter(&mut a).await;
 
@@ -578,6 +581,7 @@ async fn a_vault_click_needs_a_banker_in_reach_and_a_living_hand() {
     seed_vault_row(&h.db_url, dead_id, -1, 0, SWORD, 1).await;
     set_char_pos(&h.db_url, dead_id, 0.0, 0.0).await;
     let token = gm_world_token(&h.auth_url, &h.db_url, "vaultdead", &session, dead_id).await;
+    stand_beside(&h.db_url, dead_id, "thalia").await;
     let mut d = WorldClient::start(token, &session, dead_id).await;
     enter(&mut d).await;
     let cid = dead_id as u64;
@@ -621,6 +625,7 @@ async fn a_bag_lifted_out_of_the_vault_dies_with_its_holder() {
     set_char_pos(&h.db_url, char_id, 0.0, 0.0).await;
     seed_ledger_openings(&h.db_url).await;
     let token = gm_world_token(&h.auth_url, &h.db_url, "vaultdeath", &session, char_id).await;
+    stand_beside(&h.db_url, char_id, "thalia").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     enter(&mut a).await;
 
@@ -681,6 +686,7 @@ async fn a_bag_taken_out_of_the_vault_is_in_one_place_after_a_crash() {
     seed_vault_row(&h.db_url, char_id, 0, 0, POTION, 2).await;
     give_char_item(&h.db_url, char_id, "base", 0, BREAD, 1).await;
     set_char_pos(&h.db_url, char_id, 0.0, 0.0).await;
+    stand_beside(&h.db_url, char_id, "thalia").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     enter(&mut a).await;
 

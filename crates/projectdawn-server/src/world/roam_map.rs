@@ -43,6 +43,13 @@ impl RoamMap {
     /// town), over shared edges only. A `from` that is off the grid or on a
     /// face gives an empty map: nothing roams.
     pub fn build(terrain: &Terrain, from: (f32, f32)) -> Self {
+        Self::build_from(terrain, &[from])
+    }
+
+    /// As `build`, flooding from every point of `froms` (the settlements,
+    /// `roam::SETTLEMENTS`): the floors reachable from any of them. A point
+    /// off the grid or on a face adds nothing.
+    pub fn build_from(terrain: &Terrain, froms: &[(f32, f32)]) -> Self {
         let gs = terrain.grid_size();
         let cell = terrain.cell_size();
         let (min_x, min_z) = terrain.min_corner();
@@ -62,14 +69,15 @@ impl RoamMap {
                 fall::is_floor(terrain.gradient(x, z)) && terrain.float_height(x, z).is_none()
             })
             .collect();
-        let Some(start) = map.triangle_at(from.0, from.1) else {
-            return map;
-        };
-        if !floor[start] {
-            return map;
+        let mut queue = VecDeque::new();
+        for from in froms {
+            if let Some(start) = map.triangle_at(from.0, from.1) {
+                if floor[start] && !map.roamable[start] {
+                    map.roamable[start] = true;
+                    queue.push_back(start);
+                }
+            }
         }
-        let mut queue = VecDeque::from([start]);
-        map.roamable[start] = true;
         while let Some(tri) = queue.pop_front() {
             for next in map.edge_neighbours(tri).into_iter().flatten() {
                 if floor[next] && !map.roamable[next] {

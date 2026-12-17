@@ -263,7 +263,7 @@ fn ways_out(t: &Terrain) -> Vec<String> {
     }
     // The sea reaches the plate's edge on purpose: an outer cell reached in
     // the open sea at swimming depth is held by the plate's hold
-    // (`nobody_swims_off_the_plate`) behind fatigue. Any other is a way out.
+    // (`nobody_swims_off_the_plate`). Any other is a way out.
     let half = gs as f32 * walk.cell * 0.5;
     let mut edge_cells = 0usize;
     let mut by_sea = 0usize;

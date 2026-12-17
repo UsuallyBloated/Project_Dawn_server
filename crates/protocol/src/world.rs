@@ -1872,9 +1872,10 @@ pub enum ServerWorldMsg {
     /// `full_secs` (what its Swimming skill gives it). Sent on entering the
     /// world, about twice a second while the air is not full, and when it
     /// fills or runs out. The server keeps the air and deals the drowning;
-    /// the client only draws the bar. PD_W0034: `fatigue` is true while the
-    /// body is in the open sea, where the bar drains whatever the head does
-    /// (the client calls it Fatigue there).
+    /// the client only draws the bar. PD_W0034: `fatigue` was true while the
+    /// body was in the open sea; nothing tires a swimmer since 2026-12-17
+    /// (EverQuest's and Monsters and Memories' rule), so the server always
+    /// sends false, and the flag goes at the next protocol bump.
     BreathUpdate {
         air_secs: f32,
         full_secs: f32,

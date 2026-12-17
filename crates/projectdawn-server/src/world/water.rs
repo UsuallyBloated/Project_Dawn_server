@@ -33,9 +33,11 @@ pub const FLOAT_DRAFT: f32 = 1.3;
 /// nothing. Shallower water does not, and the fall goes on to the bed.
 pub const CUSHION_DEPTH: f32 = 2.0;
 /// A swimmer's speed as a share of its run speed (so a snare or a heavy pack
-/// slows it too). The design's figure with no Swimming skill; the skill that
-/// raises it to 0.70 comes with slice 2. Lockstep with `player.gd`.
-pub const SWIM_SPEED_SHARE: f32 = 0.35;
+/// slows it too), with no Swimming skill: Monsters and Memories' minimum
+/// ("Raise minimum swimming speed to 40% of run speed", patch notes 4; the
+/// user, 2026-12-17; it was 0.35). The skill raises it to
+/// `SWIM_SPEED_SHARE_MASTER`. Lockstep with `utility_skill_definitions.gd`.
+pub const SWIM_SPEED_SHARE: f32 = 0.40;
 /// A water is looked for this many radii from its centre (its outline
 /// wobbles, and the terrain author blends the shore back into the ground
 /// past the radius). Lockstep with `ZoneLayout.WATER_REACH`.
@@ -255,8 +257,9 @@ pub struct Water {
 /// outline, a polygon (world x and z) that closes past the plate's edge, so
 /// the sea is open there and nowhere else (the terrain author's report and
 /// `the_compiled_sea_is_closed_on_the_plate_and_open_past_it` hold that).
-/// Inside its `open_sea` outline a swimmer is fatigued: the far water, where
-/// the plate's hold waits behind a cost that turns swimmers back.
+/// Its `open_sea` outline marks the far water, deeper than a corpse is kept
+/// reachable, where the sea meets the plate's edge (the plate's hold stops a
+/// swimmer there). Nothing tires a swimmer in it (2026-12-17).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Sea {
     pub name: String,

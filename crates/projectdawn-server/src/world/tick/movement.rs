@@ -1261,10 +1261,10 @@ mod tests {
         assert!(crate::world::tick::breath::head_under(&conn, &terrain));
     }
 
-    /// The Swimming skill (slice 2 of the design): a swimmer with all of it
-    /// moves at twice the share of one with none (70% of its run speed
-    /// against 35%), in a straight line between; and only swimming that moves
-    /// the body counts towards learning it.
+    /// The Swimming skill (slice 2 of the design): a swimmer with none of it
+    /// moves at 40% of its run speed (Monsters and Memories' minimum), with
+    /// all of it at 70%, in a straight line between; and only swimming that
+    /// moves the body counts towards learning it.
     #[test]
     fn the_swimming_skill_makes_a_swimmer_faster_and_is_learned_by_moving() {
         let terrain = lake();
@@ -1278,9 +1278,19 @@ mod tests {
             conn.pos.x - x0
         };
         let (none, half, all) = (step_at(0), step_at(100), step_at(200));
-        assert!(none > 0.05, "{none}");
-        assert!((half / none - 1.5).abs() < 1e-3, "{half} against {none}");
-        assert!((all / none - 2.0).abs() < 1e-3, "{all} against {none}");
+        let run = crate::world::RUN_SPEED * TICK_DT.as_secs_f32();
+        assert!(
+            (none - 0.40 * run).abs() < 1e-4,
+            "{none} against a run of {run}"
+        );
+        assert!(
+            (half - 0.55 * run).abs() < 1e-4,
+            "{half} against a run of {run}"
+        );
+        assert!(
+            (all - 0.70 * run).abs() < 1e-4,
+            "{all} against a run of {run}"
+        );
         // Past the cap's own ceiling nothing more is gained.
         assert!((step_at(900) - all).abs() < 1e-6);
 

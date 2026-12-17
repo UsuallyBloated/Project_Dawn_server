@@ -724,7 +724,7 @@ const CURRENT_MAX: f32 = 1.3;
 
 /// A swimmer's share of its run speed: 35% with no Swimming skill, 70% at 200.
 fn swim_share(skill: i32) -> f32 {
-    0.35 + 0.35 * skill.clamp(0, 200) as f32 / 200.0
+    0.40 + 0.30 * skill.clamp(0, 200) as f32 / 200.0
 }
 
 /// The seconds of air a body holds: 30 with no Swimming skill, 90 at 200.

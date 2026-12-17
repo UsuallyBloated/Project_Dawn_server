@@ -1851,12 +1851,11 @@ pub fn handle_message(
             if !conn.ready {
                 return Outcome::Continue;
             }
-            // Nobody sits in swimming-depth water (so nobody meditates or
-            // camps there either): swim to a bank first.
-            if conn.swimming {
-                send_refusal(server, client_id, "You cannot sit while swimming.");
-                return Outcome::Continue;
-            }
+            // A swimmer sits too, afloat or down at any depth (Monsters and
+            // Memories allows it; the user, 2026-12-17): a caster meditates
+            // in the water, and with Enduring Breath under it. The seated
+            // body holds its depth, a current still carries it, and drowning
+            // stands it like any hit.
             if !conn.is_sitting {
                 conn.sat_at = Some(now);
             }
@@ -3829,17 +3828,18 @@ pub fn send_hunger_update(server: &mut RenetServer, client_id: ClientId, conn: &
 }
 
 /// The air a body has left, to its owner only (`tick/breath.rs` says when).
+/// `fatigue` is always false: nothing tires a swimmer since 2026-12-17, and
+/// the flag goes at the next protocol bump.
 pub fn send_breath_update(
     server: &mut RenetServer,
     client_id: ClientId,
     air_secs: f32,
     full_secs: f32,
-    fatigue: bool,
 ) {
     let msg = ServerWorldMsg::BreathUpdate {
         air_secs,
         full_secs,
-        fatigue,
+        fatigue: false,
     };
     if let Some(bytes) = encode(&msg) {
         server.send_message(client_id, CHANNEL_SYSTEM, bytes);

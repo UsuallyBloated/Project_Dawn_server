@@ -7,11 +7,11 @@
 //! is left (`BreathUpdate`, to the owner alone) and draws a bar; nothing it
 //! sends changes either.
 //!
-//! The open sea (the client repo's docs/design/coast_and_ocean.md, slice 3,
-//! WoW's fatigue as an amount): a swimmer past a sea's open sea line is
-//! fatigued, and the same bar drains there whether its head is under or not,
-//! refills only back inside the line, and runs into the same drowning. Water
-//! breathing covers air, not fatigue.
+//! Swimming never tires a body with its head out, in a lake, a river or the
+//! open sea, as in EverQuest and Monsters and Memories (the user, 2026-12-17,
+//! reversing the open sea's fatigue of 2026-12-15, which was World of
+//! Warcraft's rule). The sea ends at the plate's edge, which holds a swimmer
+//! as it holds everyone.
 
 use super::*;
 use crate::world::terrain::Terrain;
@@ -60,25 +60,21 @@ pub(super) fn run_breath(world: &mut WorldState, now: Instant, dt: f32) {
                 new_score,
             );
         }
-        // The owner's bar: at once when the air fills or runs out or the
-        // body enters or leaves the open sea, and twice a second while the
-        // air moves between.
+        // The owner's bar: at once when the air fills or runs out, and twice
+        // a second while it moves between.
         let air = conn.air.unwrap_or(0.0);
         let full = air_capacity_of(conn);
-        let fatigue = fatigued(conn, terrain);
         let due = match conn.air_sent {
             None => true,
-            Some((sent, sent_fatigue, at)) => {
+            Some((sent, at)) => {
                 let changed = (sent - air).abs() > 1e-3;
                 let at_an_end = air <= 0.0 || air >= full;
-                sent_fatigue != fatigue
-                    || (changed
-                        && (at_an_end || now.duration_since(at).as_secs_f32() >= BREATH_SEND_SECS))
+                changed && (at_an_end || now.duration_since(at).as_secs_f32() >= BREATH_SEND_SECS)
             }
         };
         if due {
-            conn.air_sent = Some((air, fatigue, now));
-            handlers::send_breath_update(&mut *server, *client_id, air, full, fatigue);
+            conn.air_sent = Some((air, now));
+            handlers::send_breath_update(&mut *server, *client_id, air, full);
         }
     }
 }
@@ -108,19 +104,6 @@ pub(in crate::world) fn head_under(conn: &PerConnection, terrain: &Terrain) -> b
             .is_some_and(|float| conn.pos.y < float - water::HEAD_UNDER)
 }
 
-/// Whether a body is fatigued: swimming (afloat or diving) in a sea's open
-/// sea, past its open sea line, at swimming depth. The dead and a GM's flight
-/// are not (a dev tool; a player's flight over the open sea, when it is
-/// built, is: WoW's rule, noted in the vehicles design).
-pub(in crate::world) fn fatigued(conn: &PerConnection, terrain: &Terrain) -> bool {
-    conn.swimming
-        && conn.flight.is_none()
-        && conn.hp > 0.0
-        && !conn.death_processed
-        && terrain.waters().in_open_sea(conn.pos.x, conn.pos.z)
-        && terrain.float_height(conn.pos.x, conn.pos.z).is_some()
-}
-
 /// Whether a body bears water breathing (Enduring Breath): it needs no air
 /// while the buff holds.
 pub(in crate::world) fn breathes_water(conn: &PerConnection) -> bool {
@@ -129,17 +112,15 @@ pub(in crate::world) fn breathes_water(conn: &PerConnection) -> bool {
         .any(|b| matches!(b.effect, buffs::BuffEffect::WaterBreathing))
 }
 
-/// One body's breath for one tick. With its head under, or fatigued in the
-/// open sea (`fatigued`, head under or not, and once if both), its air runs
-/// down a second a second; with none left it is hurt every `DROWN_INTERVAL_SECS`,
+/// One body's breath for one tick. With its head under, its air runs down a
+/// second a second; with none left it is hurt every `DROWN_INTERVAL_SECS`,
 /// `DROWN_FIRST_DAMAGE` the first time and double each time after (the first
 /// hit comes one interval after the air runs out). With its head out the air
 /// comes back `AIR_REFILL_RATE` times as fast and the doubling starts over.
 /// The dead hold no breath (`head_under` is never true of them), so a body
 /// that drowned has its air back before it can respawn. A body bearing water
 /// breathing (`breathes_water`) breathes under water as above it: its air
-/// comes back and it never drowns, except in the open sea, where fatigue
-/// drains it all the same. The hit points are taken here; the caller tells the
+/// comes back and it never drowns. The hit points are taken here; the caller tells the
 /// player and marks the damage.
 pub(in crate::world) fn breathe(
     conn: &mut PerConnection,
@@ -149,8 +130,7 @@ pub(in crate::world) fn breathe(
     let full = air_capacity_of(conn);
     let mut air = conn.air.unwrap_or(full).clamp(0.0, full);
     let mut event = None;
-    let drains = (head_under(conn, terrain) && !breathes_water(conn)) || fatigued(conn, terrain);
-    if drains {
+    if head_under(conn, terrain) && !breathes_water(conn) {
         air = (air - dt).max(0.0);
         if air <= 0.0 {
             conn.drown_clock += dt;
@@ -275,7 +255,8 @@ mod tests {
     }
 
     /// A bed at 10 m under a sea at 0 over the whole plate (40 m square, its
-    /// middle at the origin), whose open sea is the half north of z = 0.
+    /// middle at the origin), whose open sea is the half north of z = 0 (the
+    /// outline marks the deep water; nothing tires there).
     fn sea() -> Terrain {
         let waters = Waters::new(Vec::new())
             .unwrap()
@@ -298,78 +279,41 @@ mod tests {
         conn
     }
 
+    /// Swimming never tires a body with its head out, the open sea included
+    /// (EverQuest's and Monsters and Memories' rule; the user, 2026-12-17):
+    /// afloat there for three full breaths, it keeps a full bar and is never
+    /// hurt, sitting or not. Fails with the open sea's fatigue of 2026-12-15
+    /// put back.
     #[test]
-    fn a_swimmer_is_fatigued_past_the_open_sea_line_and_nowhere_else() {
+    fn the_open_sea_tires_nobody_with_its_head_out() {
         let terrain = sea();
-        let open = sea_swimmer(-10.0);
-        assert!(fatigued(&open, &terrain), "afloat in the open sea");
-        assert!(!head_under(&open, &terrain), "with its head out");
-        assert!(!fatigued(&sea_swimmer(10.0), &terrain), "inside the line");
-        // The dead, a GM's flight and a body not in the water are not.
-        let mut dead = sea_swimmer(-10.0);
-        dead.hp = 0.0;
-        assert!(!fatigued(&dead, &terrain));
-        let mut dry = sea_swimmer(-10.0);
-        dry.swimming = false;
-        assert!(!fatigued(&dry, &terrain));
-        // No sea, no fatigue: a lake is never open sea.
-        assert!(!fatigued(&swimmer(FLOAT), &pool()));
-    }
-
-    #[test]
-    fn fatigue_drains_with_the_head_out_and_refills_only_inside_the_line() {
-        let terrain = sea();
-        let mut conn = sea_swimmer(-10.0);
-        assert!(breathe_for(&mut conn, &terrain, 5.0).is_empty());
-        let air = conn.air.unwrap();
         assert!(
-            (air - 25.0).abs() < 0.01,
-            "five seconds used afloat in the open sea: {air}"
+            terrain.waters().in_open_sea(0.0, -10.0),
+            "the test's open sea"
         );
-        // Out of it, the drowning as under water: 10, then 20.
-        let hurts = breathe_for(&mut conn, &terrain, 25.0 + 4.5);
-        assert_eq!(hurts, vec![10.0, 20.0]);
-        // Back inside the line it refills at once, ten times as fast.
-        conn.pos.z = 10.0;
-        breathe_for(&mut conn, &terrain, 1.0);
-        assert!((conn.air.unwrap() - 10.0).abs() < 0.01);
-        assert_eq!(conn.drown_step, 0);
-    }
-
-    #[test]
-    fn under_and_in_the_open_sea_drains_once() {
-        let terrain = sea();
-        let mut conn = sea_swimmer(-10.0);
-        conn.pos.y = -5.0;
-        assert!(head_under(&conn, &terrain) && fatigued(&conn, &terrain));
-        breathe_for(&mut conn, &terrain, 5.0);
-        let air = conn.air.unwrap();
-        assert!(
-            (air - 25.0).abs() < 0.01,
-            "a second a second, not two: {air}"
-        );
-    }
-
-    #[test]
-    fn water_breathing_covers_air_and_not_fatigue() {
-        let terrain = sea();
-        let mut conn = sea_swimmer(-10.0);
-        conn.pos.y = -5.0;
-        conn.active_buffs.push(ActiveBuff::new_water_breathing(
+        for seated in [false, true] {
+            let mut conn = sea_swimmer(-10.0);
+            conn.is_sitting = seated;
+            assert!(!head_under(&conn, &terrain), "with its head out");
+            let hurts = breathe_for(&mut conn, &terrain, 3.0 * water::AIR_SECS_UNSKILLED);
+            assert!(hurts.is_empty(), "hurt in the open sea: {hurts:?}");
+            assert_eq!(conn.air, Some(water::AIR_SECS_UNSKILLED), "seated {seated}");
+        }
+        // Under water in the open sea the air runs down as anywhere, a second
+        // a second, and Enduring Breath covers it there too.
+        let mut under = sea_swimmer(-10.0);
+        under.pos.y = -5.0;
+        breathe_for(&mut under, &terrain, 5.0);
+        assert!((under.air.unwrap() - 25.0).abs() < 0.01);
+        let mut buffed = sea_swimmer(-10.0);
+        buffed.pos.y = -5.0;
+        buffed.active_buffs.push(ActiveBuff::new_water_breathing(
             "Enduring Breath".into(),
             1_080.0,
             Instant::now(),
         ));
-        breathe_for(&mut conn, &terrain, 5.0);
-        let air = conn.air.unwrap();
-        assert!(
-            (air - 25.0).abs() < 0.01,
-            "Enduring Breath does not save a body in the open sea: {air}"
-        );
-        // Inside the line, under water, the buff holds as ever.
-        conn.pos.z = 10.0;
-        breathe_for(&mut conn, &terrain, 5.0);
-        assert_eq!(conn.air, Some(water::AIR_SECS_UNSKILLED));
+        breathe_for(&mut buffed, &terrain, 5.0);
+        assert_eq!(buffed.air, Some(water::AIR_SECS_UNSKILLED));
     }
 
     #[test]

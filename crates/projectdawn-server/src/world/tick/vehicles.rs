@@ -45,6 +45,7 @@ pub(crate) const IN_COMBAT: &str = "You cannot board in the middle of a fight.";
 pub(crate) const TOO_HIGH: &str = "You are too high to get off. Fly lower first.";
 pub(crate) const NO_LANDING: &str = "You cannot get off here.";
 const WAIT: &str = "You must wait a moment.";
+const NO_ROOM_TO_CLIMB_OUT: &str = "There is no room to climb out here.";
 /// The refusal for taking a seat from swimming depth in anything but a boat.
 pub(crate) const FROM_WATER: &str = "You cannot board from the water.";
 /// The one answer to a `Board` for a vehicle that is not there and for one
@@ -234,22 +235,26 @@ pub(in crate::world) fn water_refusal(
     (conn.swimming && kind.medium != Medium::Water).then_some(FROM_WATER)
 }
 
-/// `spot` if a body may still be set down on it (a landing spot on the
-/// ground or a spot in the water, asked again at the moment of use), else
-/// the town's arrival point with an error in the log: the ground and the
-/// water do not change, so a spot that answered once answers again, and this
-/// is a guard against a bug, not a path a player can take.
-fn checked_set_down(terrain: &Terrain, spot: Vec3f) -> Vec3f {
-    rules::landing_spot(terrain, spot.x, spot.z)
-        .or_else(|| rules::water_spot(terrain, spot.x, spot.z))
-        .unwrap_or_else(|| {
-            tracing::error!(
-                x = spot.x,
-                z = spot.z,
-                "a vehicle's set-down spot is no spot to set a body down; the starter spawn is used"
-            );
-            terrain.ground_vec(crate::world::STARTER_SPAWN)
-        })
+/// `spot` if a body may still be set down on it (asked again at the moment
+/// of use: the spot of the vehicle's medium when it is known, an air
+/// vehicle's on the ground and a boat's in the water; either when it is
+/// not), else the town's arrival point with an error in the log: the ground
+/// and the water do not change, so a spot that answered once answers again,
+/// and this is a guard against a bug, not a path a player can take.
+fn checked_set_down(terrain: &Terrain, medium: Option<Medium>, spot: Vec3f) -> Vec3f {
+    let found = match medium {
+        Some(m) => rules::set_down_spot(terrain, m, spot.x, spot.z),
+        None => rules::landing_spot(terrain, spot.x, spot.z)
+            .or_else(|| rules::water_spot(terrain, spot.x, spot.z)),
+    };
+    found.unwrap_or_else(|| {
+        tracing::error!(
+            x = spot.x,
+            z = spot.z,
+            "a vehicle's set-down spot is no spot to set a body down; the starter spawn is used"
+        );
+        terrain.ground_vec(crate::world::STARTER_SPAWN)
+    })
 }
 
 /// Put a body that is aboard a vehicle on the ground at `spot`: off the
@@ -275,7 +280,12 @@ pub(in crate::world) fn set_down_the_dying(
     for (cid, conn) in connections.iter_mut() {
         if conn.hp <= 0.0 || conn.corpse_pending {
             if let Some(a) = conn.aboard {
-                set_down(server, *cid, conn, checked_set_down(terrain, a.set_down));
+                set_down(
+                    server,
+                    *cid,
+                    conn,
+                    checked_set_down(terrain, None, a.set_down),
+                );
             }
         }
     }
@@ -789,8 +799,17 @@ fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
             };
             spot
         }
-        Medium::Water => rules::water_spot(parts.terrain, vehicle.pose.pos.x, vehicle.pose.pos.z)
-            .unwrap_or_else(|| checked_set_down(parts.terrain, vehicle.set_down)),
+        // Under the boat or not at all: the last spot that answered may be
+        // far back along the way it came (the review of slice 1b).
+        Medium::Water => {
+            let Some(spot) =
+                rules::water_spot(parts.terrain, vehicle.pose.pos.x, vehicle.pose.pos.z)
+            else {
+                handlers::send_refusal(&mut *parts.server, cid, NO_ROOM_TO_CLIMB_OUT);
+                return;
+            };
+            spot
+        }
     };
     set_down(&mut *parts.server, cid, conn, spot);
     conn.vehicle_changed_at = Some(now);
@@ -848,7 +867,7 @@ fn end_vehicle(
         return;
     };
     let terrain = parts.terrain;
-    let spot = checked_set_down(terrain, vehicle.set_down);
+    let spot = checked_set_down(terrain, Some(vehicle.kind.medium), vehicle.set_down);
     let name = &vehicle.kind.name;
     let middle = vehicle.pose.pos;
     let in_the_air = vehicle.kind.medium == Medium::Air;
@@ -976,7 +995,7 @@ pub(in crate::world) fn step_vehicles(
                 seat = a.seat,
                 "aboard a vehicle that does not hold them; set down"
             );
-            let spot = checked_set_down(parts.terrain, a.set_down);
+            let spot = checked_set_down(parts.terrain, None, a.set_down);
             set_down(&mut *parts.server, *cid, conn, spot);
         }
     }

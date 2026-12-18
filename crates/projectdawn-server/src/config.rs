@@ -59,11 +59,15 @@ use std::env;
 /// this server no longer stands it: it would stop at crates it cannot see and
 /// walk through the ones it does.
 ///
+/// 0.9.2: The Abstention, the merchant ship at Coldrun's middle pier
+/// (2026-12-18). A 0.9.1 client draws open water where this server stands her
+/// hull and decks.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.9.1";
+pub const MIN_CLIENT_VERSION: &str = "0.9.2";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -377,5 +381,14 @@ mod tests {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.9.1")), "{compiled}");
         assert!(!v("0.9.0").at_least(&compiled), "0.9.0 would still log in");
+    }
+
+    /// The last build without The Abstention says 0.9.1: it would swim and walk
+    /// into a ship it does not draw.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_the_ship() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.2")), "{compiled}");
+        assert!(!v("0.9.1").at_least(&compiled), "0.9.1 would still log in");
     }
 }

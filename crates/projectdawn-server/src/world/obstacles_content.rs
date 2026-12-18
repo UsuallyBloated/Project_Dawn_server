@@ -591,6 +591,73 @@ fn every_one_of_the_towns_people_is_walked_to_from_the_arrival_point_and_back() 
     assert!(bad.is_empty(), "{bad:?}");
 }
 
+/// The Abstention, the merchant ship at Coldrun's middle pier
+/// (`tools/blender/place_abstention.py` in the client repo), is boarded on
+/// foot: from the quay along the pier, up the gangplank to her main deck, up
+/// her stairs to the stern and the bow decks, and from each of them back to the
+/// quay. Her keel clears the basin's bed by a swimmer's height, so a diver
+/// passes under her, and her hull stops one at the surface.
+#[test]
+fn the_abstention_is_boarded_from_the_quay_and_left_again() {
+    let t = terrain::compiled()
+        .clone()
+        .with_obstacles(std::sync::Arc::clone(compiled()));
+    let window = (-836.0, 800.0, -812.0, 852.0);
+    let quay = Vec3f {
+        x: -824.0,
+        y: 2.5,
+        z: 804.0,
+    };
+    let decks = [
+        (
+            "main deck",
+            Vec3f {
+                x: -817.5,
+                y: 2.7,
+                z: 834.0,
+            },
+        ),
+        (
+            "stern deck",
+            Vec3f {
+                x: -818.0,
+                y: 5.1,
+                z: 820.0,
+            },
+        ),
+        (
+            "bow deck",
+            Vec3f {
+                x: -819.5,
+                y: 4.2,
+                z: 844.0,
+            },
+        ),
+    ];
+    let spot = |reach: &HashMap<(i32, i32), Vec3f>, at: Vec3f| {
+        reach.values().copied().find(|p| p.distance_to(at) <= 0.8)
+    };
+    let aboard = walk_reach(&t, quay, window, SHIP_WALK_CELL);
+    for (name, at) in decks {
+        let there = spot(&aboard, at).unwrap_or_else(|| panic!("the {name} is not reached"));
+        let back = walk_reach(&t, there, window, SHIP_WALK_CELL);
+        assert!(spot(&back, quay).is_some(), "no way off from the {name}");
+    }
+
+    let keel = P2::new(-819.495, 832.0);
+    let bed = t.ground(keel.x, keel.z);
+    let o = t.obstacles();
+    let held = |feet: f32| {
+        let got = o.resolve_at(keel, keel, BODY_RADIUS, Span::in_air(feet));
+        (got.x - keel.x).hypot(got.z - keel.z) > 0.01
+    };
+    assert!(!held(bed), "a diver on the bed ({bed}) passes under her");
+    assert!(held(-1.3), "her hull stops a swimmer at the surface");
+}
+
+/// Her stairs are 1.5 m between their rails, so her walk is searched finer.
+const SHIP_WALK_CELL: f32 = 0.5;
+
 /// The walk search's cell, metres, and the most a move may drop (a stair's
 /// riser is 0.44 m; a terrace's retaining wall is 5 m and more).
 const WALK_CELL: f32 = 1.0;
@@ -672,7 +739,11 @@ fn walk_move(t: &terrain::Terrain, o: &Obstacles, from: Vec3f, to: P2) -> Option
         if r.deflected || t.head_meets_underside(at, step.pos) {
             return None;
         }
-        if step.pos.y < at.y - STAIR_DROP || t.float_height(step.pos.x, step.pos.z).is_some() {
+        // Over the water on a pier or a ship's deck is not in it.
+        let afloat = t
+            .float_height(step.pos.x, step.pos.z)
+            .is_some_and(|h| step.pos.y <= h);
+        if step.pos.y < at.y - STAIR_DROP || afloat {
             return None;
         }
         at = step.pos;

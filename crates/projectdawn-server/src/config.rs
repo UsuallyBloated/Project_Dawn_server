@@ -54,11 +54,16 @@ use std::env;
 /// terraces and quay, and the starter spawn, every NPC and four camps where
 /// that build has none: it would walk into walls it cannot see.
 ///
+/// 0.9.1: Coldrun's fixes (2026-12-17): its crates and barrels moved apart and
+/// the quay's and keep's steps rebuilt. A 0.9.0 client draws the cargo where
+/// this server no longer stands it: it would stop at crates it cannot see and
+/// walk through the ones it does.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.9.0";
+pub const MIN_CLIENT_VERSION: &str = "0.9.1";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -363,5 +368,14 @@ mod tests {
         assert!(compiled.at_least(&v("0.9.0")), "{compiled}");
         assert!(!v("0.7.0").at_least(&compiled), "0.7.0 would still log in");
         assert!(!v("0.8.0").at_least(&compiled), "0.8.0 would still log in");
+    }
+
+    /// The first Coldrun build says 0.9.0; its cargo and steps are not where
+    /// this server stands them, so it must be turned away.
+    #[test]
+    fn the_compiled_minimum_is_above_the_first_coldrun_build() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.1")), "{compiled}");
+        assert!(!v("0.9.0").at_least(&compiled), "0.9.0 would still log in");
     }
 }

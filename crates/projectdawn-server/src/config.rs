@@ -63,11 +63,16 @@ use std::env;
 /// (2026-12-18). A 0.9.1 client draws open water where this server stands her
 /// hull and decks.
 ///
+/// 0.9.3: the fallen lie where they fell (2026-12-19): the skeletons and bone
+/// piles of the zone re-posed and laid along their slopes, the beach's boat out
+/// of the smithy's doorway, carts and lobster pots on the quay, milestones as
+/// slabs. A 0.9.2 client draws the old ones where this server has none.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.9.2";
+pub const MIN_CLIENT_VERSION: &str = "0.9.3";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -390,5 +395,14 @@ mod tests {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.9.2")), "{compiled}");
         assert!(!v("0.9.1").at_least(&compiled), "0.9.1 would still log in");
+    }
+
+    /// The last build with the old skeletons says 0.9.2: it would step round
+    /// bones this server does not have and stop at a cart it does not draw.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_with_the_old_bones() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.3")), "{compiled}");
+        assert!(!v("0.9.2").at_least(&compiled), "0.9.2 would still log in");
     }
 }

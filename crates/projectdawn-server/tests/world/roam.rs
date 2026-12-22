@@ -63,7 +63,7 @@ async fn watch(
         }
         tick_one(&mut c.client, &mut c.transport);
         drain(c, at, &mut out);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     out
 }
@@ -229,7 +229,7 @@ async fn a_wanderer_goes_home_to_where_its_fight_began() {
         }
         tick_one(&mut c.client, &mut c.transport);
         drain(&mut c, &mut at, &mut msgs);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let began = at[&wolf];
     assert!(

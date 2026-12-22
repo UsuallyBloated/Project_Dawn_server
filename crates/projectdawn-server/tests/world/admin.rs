@@ -320,7 +320,7 @@ async fn banned_account_is_refused_at_world_connect() {
                 break 'wait;
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let (code, reason) = kick.expect("a banned account's connect is answered with a Kick");
     assert!(
@@ -371,7 +371,7 @@ async fn banned_account_is_kicked_out_of_the_world() {
                 break 'wait;
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(
         matches!(kick, Some(protocol::world::KickCode::BannedNow)),
@@ -383,7 +383,7 @@ async fn banned_account_is_kicked_out_of_the_world() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && !a.client.is_disconnected() {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(
         a.client.is_disconnected(),

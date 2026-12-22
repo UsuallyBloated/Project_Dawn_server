@@ -59,7 +59,7 @@ async fn steer(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: u32) {
         *seq += 1;
         tick_one(&mut c.client, &mut c.transport);
         c.drain_positions();
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -437,7 +437,7 @@ async fn a_watcher_on_the_bank_is_told_a_swimmer_swims() {
                     heard.push(msg);
                 }
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
     }
     a.send_move(seq, v(0.0, 0.0, 0.0));
@@ -558,14 +558,14 @@ async fn enduring_breath_lets_a_diver_stay_under() {
     let mut c = WorldClient::start(token, &session, char_id).await;
     for _ in 0..6 {
         tick_one(&mut c.client, &mut c.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // The bar, then the cast on itself.
     c.send_cast_start("Enduring Breath", 4.0);
     for _ in 0..3 {
         tick_one(&mut c.client, &mut c.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     c.pump_for(Duration::from_millis(4100)).await;
     c.send_cast_spell("Enduring Breath", Some(char_id as u64));

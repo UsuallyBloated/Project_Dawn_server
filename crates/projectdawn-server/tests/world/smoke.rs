@@ -103,7 +103,7 @@ async fn world_connect_move_position_disconnect() {
         if Instant::now() > connect_deadline {
             panic!("renet handshake did not complete within 5 s");
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // App-layer Connect message.
@@ -189,7 +189,7 @@ async fn world_connect_move_position_disconnect() {
         if transport.send_packets(&mut client).is_err() {
             break;
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -213,7 +213,7 @@ async fn wait_for_msg(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     None
 }

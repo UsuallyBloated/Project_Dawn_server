@@ -719,7 +719,7 @@ pub(crate) async fn nuke_from_a_lip(
             }
         }
         while b.client.receive_message(CHANNEL_POSITION).is_some() {}
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     FaceRun {
         dummy,

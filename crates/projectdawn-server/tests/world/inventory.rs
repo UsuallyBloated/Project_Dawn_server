@@ -75,7 +75,7 @@ async fn split_stack_carves_off_count() {
     a.send_split_stack("base", 0, "base", 5, 3);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Two Deltas land: slot 0 with residual count 7, slot 5 with
@@ -150,7 +150,7 @@ async fn drop_item_creates_loot_bag_at_player_pos() {
     a.send_drop_item("base", 0, 0);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let delta = a
@@ -211,7 +211,7 @@ async fn equip_item_moves_base_to_paperdoll() {
     a.send_equip_item("base", 0, 0); // weapon slot
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let mut saw_base_clear = false;
@@ -278,7 +278,7 @@ async fn buy_item_charges_coins_and_grants_stack() {
     a.send_buy_item(0, POTION_NAME, 3);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Inventory delta: base[0] = potion x3.
@@ -345,7 +345,7 @@ async fn buy_item_rejected_when_no_vendor_in_range() {
     a.send_buy_item(0, POTION_NAME, 1);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // No coin change: the far buy is refused before charging.
@@ -432,7 +432,7 @@ async fn buy_item_rejects_insufficient_coins() {
     a.send_buy_item(0, POTION_NAME, 1);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // No InventoryDelta and no CoinsUpdate should land for a rejected buy.
@@ -488,7 +488,7 @@ async fn sell_item_credits_coins_and_removes_stack() {
     a.send_sell_item(SlotRef::BaseSlot { idx: 0 }, 4);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let delta = a
@@ -560,7 +560,7 @@ async fn equip_increases_max_hp() {
     a.send_equip_item("base", 0, 3); // chest slot
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let post = a
@@ -600,7 +600,7 @@ async fn equip_item_empty_source_drops_silently() {
     a.send_equip_item("base", 0, 0);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let stray = a
@@ -646,7 +646,7 @@ async fn move_item_empty_source_corrects_client() {
     a.send_move_item("base", 0, "base", 3);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let mut corrected: Vec<(String, u32, bool)> = Vec::new();
@@ -704,7 +704,7 @@ async fn dead_players_cannot_loot_or_touch_inventory() {
     a.send_death();
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Inventory intent while dead: refused with the line.
@@ -745,7 +745,7 @@ async fn dead_players_cannot_loot_or_touch_inventory() {
     a.send_death();
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.send_loot_all(999_999);
     let refusal2 = a

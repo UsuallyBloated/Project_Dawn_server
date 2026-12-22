@@ -58,7 +58,7 @@ async fn steer(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: u32) {
         *seq += 1;
         tick_one(&mut c.client, &mut c.transport);
         c.drain_positions();
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 

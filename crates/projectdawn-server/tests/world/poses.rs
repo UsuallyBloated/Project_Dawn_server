@@ -111,7 +111,7 @@ async fn a_watcher_is_told_a_players_pose_and_nobody_else_is() {
             a.send_sit();
         }
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let (_, w_msgs) = tokio::join!(
         collect_system(&mut a, Duration::from_millis(1200)),

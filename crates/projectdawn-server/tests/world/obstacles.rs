@@ -67,7 +67,7 @@ async fn hold_direction(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     seen
 }

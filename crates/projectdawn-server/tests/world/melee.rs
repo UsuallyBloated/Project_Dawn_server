@@ -212,7 +212,7 @@ async fn player_attack_kills_enemy_and_corpse_despawns() {
         let until = Instant::now() + SWING_GAP;
         while Instant::now() < until {
             tick_one(&mut a.client, &mut a.transport);
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
     }
 
@@ -416,7 +416,7 @@ async fn the_server_rolls_the_melee_miss() {
                     _ => {}
                 }
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
     }
     assert_eq!(
@@ -520,7 +520,7 @@ async fn the_swing_rate_limit_reads_the_players_haste() {
                         }
                     }
                 }
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
         }
         answered

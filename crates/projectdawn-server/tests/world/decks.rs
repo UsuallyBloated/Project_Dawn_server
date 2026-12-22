@@ -97,7 +97,7 @@ async fn walk_under_way(
         tick_one(&mut p.client, &mut p.transport);
         w.drain_positions();
         p.drain_positions();
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     pump_both_for(w, p, Duration::from_millis(200)).await;
 }
@@ -268,7 +268,7 @@ async fn a_move_made_for_another_place_moves_nobody() {
             pseq += 1;
             tick_one(&mut p.client, &mut p.transport);
             p.drain_positions();
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         let (_, now, yaw) = deck_place_now(&mut p, p_char_id).await;
         assert!(
@@ -290,7 +290,7 @@ async fn a_move_made_for_another_place_moves_nobody() {
         c.send_move_made_for(MoveFrame::Deck, cseq, FORWARD, 0.0, false);
         tick_one(&mut c.client, &mut c.transport);
         c.drain_positions();
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let after = own_position_now(&mut c, c_char_id).await;
     assert!(
@@ -365,7 +365,7 @@ async fn seats_are_taken_from_beside_them_and_a_gangway_is_the_way_off() {
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.send_move(aseq, ZERO);
     aseq += 1;

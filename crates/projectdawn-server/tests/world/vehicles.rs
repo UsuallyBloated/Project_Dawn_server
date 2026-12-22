@@ -108,7 +108,7 @@ pub(crate) async fn steer(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: 
         *seq += 1;
         tick_one(&mut c.client, &mut c.transport);
         c.drain_positions();
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     c.send_move(*seq, ZERO);
     *seq += 1;
@@ -363,7 +363,7 @@ async fn an_owner_alone_camps_only_while_it_holds_and_lands_before_putting_away(
         seq += 1;
         a.send_camp();
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.send_move(seq, ZERO);
     let msgs = collect_system(&mut a, Duration::from_millis(400)).await;

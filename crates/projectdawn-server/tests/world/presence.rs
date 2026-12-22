@@ -109,7 +109,7 @@ async fn two_clients_see_each_other() {
         if b.transport.send_packets(&mut b.client).is_err() {
             break;
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     a.wait_for(
@@ -148,7 +148,7 @@ async fn two_clients_server_authoritative_resources() {
     // (this includes the resources from the DB).
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // A is a Human Warrior, so char_data::compute gives EQ's pools (the
@@ -219,7 +219,7 @@ async fn two_clients_cast_fanout() {
     a.send_cast_start("Ice Spear", 2.5);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let cast_at_b = b
@@ -244,7 +244,7 @@ async fn two_clients_cast_fanout() {
     a.send_cast_complete("Ice Spear");
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let complete_at_b = b
@@ -380,7 +380,7 @@ async fn two_clients_hit_fanout() {
     a.send_hit(b_char_id as u64, 42, true, DamageType::Fire);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let hit_at_b = b
@@ -431,7 +431,7 @@ async fn two_clients_death_fanout() {
     a.send_death();
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let died_at_b = b
@@ -483,13 +483,13 @@ async fn two_clients_buff_snapshot_fanout() {
     a.send_cast_start("Spirit of the Bear", 2.0);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(2100)).await;
     a.send_cast_spell("Spirit of the Bear", None);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Filter for the Spirit of the Bear entry so we don't latch onto the
@@ -654,7 +654,7 @@ async fn aoi_approaching_client_triggers_entity_spawn() {
         }
         tick_one(&mut b.client, &mut b.transport);
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // At this point B is at ~x = 210 (cell 1). EntitySpawn messages
@@ -739,7 +739,7 @@ async fn nan_move_direction_is_dropped() {
     for _ in 0..8 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // The forged packet must not have consumed its sequence number (it was
@@ -806,7 +806,7 @@ async fn a_player_target_reaches_only_those_who_can_see_them_once_per_tick() {
     }
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // B (beside A) hears A's target exactly once, and it is the last one.
@@ -898,7 +898,7 @@ async fn idle_enemy_position_fan_is_gated() {
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     eprintln!("idle statue Position messages in 2 s: {count}");
     assert!(
@@ -1150,7 +1150,7 @@ async fn owner_keeps_seeing_a_pet_parked_two_cells_away() {
         tick_one(&mut b.client, &mut b.transport);
         assert_both_connected(&a, &b, "the owner's walk west");
         drain_b(&mut b, &mut b_x, &mut pet_despawned, &mut last_pet_pos);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(
         !pet_despawned,
@@ -1170,7 +1170,7 @@ async fn owner_keeps_seeing_a_pet_parked_two_cells_away() {
         tick_one(&mut b.client, &mut b.transport);
         assert_both_connected(&a, &b, "the wait for a parked keepalive");
         drain_b(&mut b, &mut b_x, &mut pet_despawned, &mut last_pet_pos);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let parked = last_pet_pos
         .expect("the parked pet's Position must keep reaching its owner two cells away");
@@ -1207,7 +1207,7 @@ async fn owner_keeps_seeing_a_pet_parked_two_cells_away() {
             a.send_heartbeat();
             b.send_heartbeat();
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(
         came_back,
@@ -1505,7 +1505,7 @@ async fn a_jump_reaches_the_players_nearby_once_and_moves_nobody() {
     pump_both_for(&mut j, &mut w, Duration::from_millis(400)).await;
     j.send_move_jump(20, still, false);
     tick_one(&mut j.client, &mut j.transport);
-    tokio::time::sleep(TICK_DT).await;
+    next_tick().await;
     j.send_move_jump(21, still, true);
     let (w_msgs, _) = tokio::join!(
         collect_system(&mut w, Duration::from_millis(600)),

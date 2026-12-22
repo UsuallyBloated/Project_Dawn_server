@@ -863,6 +863,15 @@ impl Entity {
         }
         if !found {
             let (direct, deflected) = walk(aim);
+            // Held already, and its target stands on something it would walk
+            // into (a crate, a rock, a roof): there is no way to it on foot,
+            // so no step gets on with reaching it, however freely it is taken.
+            // A mob circling such a thing swings wide at each corner and runs
+            // back in for up to a second without a step refused, and in each of
+            // those gaps it could be hit from the top at no risk (2026-12-22;
+            // a server run on Windows ticked too slowly to show it).
+            let below_it =
+                self.stuck.is_some() && !obstacles.is_free_at(P2::of(goal), BODY_RADIUS, span);
             if want < step * STRAIGHT_UP {
                 // Its goal is (nearly) straight over or under it: under a
                 // bridge or an arch its target stands on, it can get no
@@ -884,13 +893,17 @@ impl Entity {
                     || obstacles.run_clear_at(from, P2::of(goal), BODY_RADIUS, span)
                 {
                     Stride::Clear
+                } else if below_it {
+                    Stride::Held
                 } else {
                     Stride::Glance
                 };
             } else if from.dist_to(direct) >= enough {
                 // A glance.
                 end = direct;
-                stride = Stride::Glance;
+                if !below_it {
+                    stride = Stride::Glance;
+                }
             } else {
                 // Held. To one side or the other, whichever moves; when both
                 // do, the side whose way round is shorter (`scout_way_round`).
@@ -4033,5 +4046,60 @@ mod tests {
             "the pet swam to the middle at the floating height: {:?}",
             pet.pos
         );
+    }
+
+    /// A mob held below a player on a crate, a rock or a roof evades from the grace to the
+    /// moment it gives up, every tick of it. It circles the thing, and swinging wide at a
+    /// corner it runs back in for up to a second with no step refused: in those gaps (a tenth
+    /// to a quarter of the hold, by the size of the thing and the mob's speed) it could be hit
+    /// from the top at no risk, until 2026-12-22.
+    #[test]
+    fn a_mob_held_below_a_top_evades_without_a_gap() {
+        use crate::world::obstacles::{Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        const TOP: f32 = 2.6;
+        let player: EntityId = 1;
+        let mut open = Vec::new();
+        for half in [0.5f32, 1.0, 2.5, 4.0] {
+            for speed in [2.5f32, 3.0, 5.0] {
+                for (x, z) in [(8.0f32, 0.0f32), (8.0, 0.7), (6.0, 5.0)] {
+                    let mut thing = Prism::rect(-half, -half, half, half, 0.0, TOP);
+                    thing.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+                    let t = ground_with(&[thing]);
+                    let start = Instant::now();
+                    let mut e = chaser(on_plate(x, z), player, start);
+                    e.mob.speed = speed;
+                    let targets = vec![(
+                        player,
+                        Vec3f {
+                            x: 0.0,
+                            y: TOP,
+                            z: 0.0,
+                        },
+                    )];
+                    let mut now = start;
+                    let (mut held_for, mut gaps) = (0, 0);
+                    while e.state == EnemyState::Chase && now < start + Duration::from_secs(30) {
+                        now += Duration::from_millis(50);
+                        let _ = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+                        if e.is_evading(now) {
+                            held_for += 1;
+                        } else if held_for > 0 {
+                            gaps += 1;
+                        }
+                    }
+                    let what = format!("{half} m, {speed} m/s, from ({x}, {z})");
+                    assert_eq!(e.state, EnemyState::Leash, "{what}: it gives up");
+                    assert!(
+                        held_for as f32 * 0.05
+                            >= crate::world::MOB_STUCK_SECS - crate::world::EVADE_GRACE_SECS - 0.1,
+                        "{what}: held only {held_for} ticks"
+                    );
+                    if gaps > 0 {
+                        open.push(format!("{what}: open for {gaps} ticks of its hold"));
+                    }
+                }
+            }
+        }
+        assert!(open.is_empty(), "{}", open.join("\n"));
     }
 }

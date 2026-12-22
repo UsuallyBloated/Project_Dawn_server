@@ -456,15 +456,15 @@ mod tests {
     fn the_zone_fills_its_roam_slots_and_roaming_off_spawns_only_camps() {
         let now = Instant::now();
         let ground = super::super::terrain::compiled();
-        let map = Arc::new(RoamMap::build(ground, (0.0, 0.0)));
+        let map = Arc::new(RoamMap::build(ground, roam::SETTLEMENTS[0]));
         let mut enemies = HashMap::new();
         let mut sp = Spawner::with_roamers(now, roam::load(None), map.clone());
-        assert_eq!(sp.roam_heads(), 96);
+        assert_eq!(sp.roam_heads(), 113);
         let mut spawned = sp.tick(now, ground, &world(&enemies, &[], 12.0));
         // A slot whose draws all missed its region's ground tries again a
         // second later; a few tries fill every one.
         for retry in 1..=10 {
-            if spawned.len() == 54 + 82 {
+            if spawned.len() == 54 + 96 {
                 break;
             }
             let later = now + Duration::from_secs_f32(1.1 * retry as f32);
@@ -475,7 +475,7 @@ mod tests {
             let more = sp.tick(later, ground, &world(&have, &[], 12.0));
             spawned = have.into_values().chain(more).collect();
         }
-        assert_eq!(spawned.len(), 54 + 82, "camps and the day animals");
+        assert_eq!(spawned.len(), 54 + 96, "camps and the day animals");
         for e in spawned.iter().filter(|e| e.roam.is_some()) {
             assert!(e.spawn_point_idx >= 54, "roam slots come after the camps");
             assert!(
@@ -501,7 +501,7 @@ mod tests {
         let t1 = now + Duration::from_secs(2);
         assert!(sp.tick(t1, ground, &world(&enemies, &[], 15.0)).is_empty());
         let night = sp.tick(t1, ground, &world(&enemies, &[], 22.0));
-        assert_eq!(night.len(), 14);
+        assert_eq!(night.len(), 17);
         assert!(night.iter().all(|e| e.roam.is_some_and(|r| r.night_only)));
 
         let mut off = Spawner::new(now);

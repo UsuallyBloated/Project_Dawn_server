@@ -86,7 +86,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_town_square_is_a_safe_area_and_the_spawn_is_inside_it() {
+    fn the_town_is_a_safe_area_and_the_spawn_is_inside_it() {
         assert!(!areas().is_empty(), "at least one safe area");
         let spawn = crate::world::STARTER_SPAWN;
         assert!(
@@ -115,7 +115,7 @@ mod tests {
                 z: -40.0
             })
             .map(|p| (p.x, p.z)),
-            Some((0.0, 0.0))
+            Some((spawn.x, spawn.z))
         );
     }
 

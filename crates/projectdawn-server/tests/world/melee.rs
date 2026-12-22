@@ -6,7 +6,7 @@ use crate::common::*;
 /// Track 5 sub-task 1C: AI state machine drives Idle â†’ Chase â†’ Attack
 /// for a server-spawned enemy when a player enters aggro range.
 ///
-/// The player walks toward the Bonepile's isolated [-16, 0, -14] spawn
+/// The player walks toward the lone spawn of Penny Graves (`CAMP_PULL_SPAWN`)
 /// long enough to land well inside the Decrepit Skeleton's 8 m aggro
 /// radius even with the Â±3 m XZ spawn jitter, then stops. The test asserts:
 ///
@@ -28,11 +28,11 @@ async fn enemy_aggros_chases_and_attacks_player() {
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
 
     // Unit vector toward camp 0's [20, 0, 5] spawn.
-    // Phase 4 layout note: every camp-walking test aims at the Bonepile's
-    // isolated [-16, 0, -14] spawn â€” the one ring 1 spawn whose aggro circle
+    // Phase 4 layout note: every camp-walking test aims at the lone
+    // spawn of Penny Graves â€” the one near spawn whose aggro circle
     // overlaps no other, so exactly ONE slow (1.8 m/s, 2.5 s swing) level 1
     // Decrepit Skeleton pulls, the same single-puller semantics these tests
-    // were written against. Do NOT aim at the Wolf Run: it is a four-wolf
+    // were written against. Do NOT aim at Fern Fold: it is a four-wolf
     // pack, and standing in it turns every cast into interrupt rolls.
 
     // Walk for ~2 s at 50 ms cadence. Each Move refreshes the server-side
@@ -49,7 +49,7 @@ async fn enemy_aggros_chases_and_attacks_player() {
         &mut seq,
         a_char_id,
         CAMP_PULL_START,
-        BONEPILE_SPAWN,
+        CAMP_PULL_SPAWN,
         2.0,
     )
     .await;
@@ -137,13 +137,13 @@ async fn player_attack_kills_enemy_and_corpse_despawns() {
     seed_position(&h.db_url, a_char_id, CAMP_PULL_START.x, CAMP_PULL_START.z).await;
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
 
-    // Walk toward the Bonepile's isolated [-16, -14] spawn (one level 1
+    // Walk toward the lone spawn of Penny Graves (`CAMP_PULL_SPAWN`) (one level 1
     // Decrepit Skeleton â€” see the shared phase 4 layout note above).
-    // Phase 4 layout note: every camp-walking test aims at the Bonepile's
-    // isolated [-16, 0, -14] spawn â€” the one ring 1 spawn whose aggro circle
+    // Phase 4 layout note: every camp-walking test aims at the lone
+    // spawn of Penny Graves â€” the one near spawn whose aggro circle
     // overlaps no other, so exactly ONE slow (1.8 m/s, 2.5 s swing) level 1
     // Decrepit Skeleton pulls, the same single-puller semantics these tests
-    // were written against. Do NOT aim at the Wolf Run: it is a four-wolf
+    // were written against. Do NOT aim at Fern Fold: it is a four-wolf
     // pack, and standing in it turns every cast into interrupt rolls.
     // 3.5 s, not 2 s: at 2 s the player only clips camp 0's aggro radius, so
     // whether an enemy locks on before the wait expires depended on where it
@@ -157,7 +157,7 @@ async fn player_attack_kills_enemy_and_corpse_despawns() {
         &mut seq,
         a_char_id,
         CAMP_PULL_START,
-        BONEPILE_SPAWN,
+        CAMP_PULL_SPAWN,
         2.0,
     )
     .await;

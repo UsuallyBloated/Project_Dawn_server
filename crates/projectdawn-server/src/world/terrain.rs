@@ -978,50 +978,29 @@ mod tests {
         let t = compiled();
         assert_eq!(t.grid_size(), 400);
         assert_eq!(t.cell_size(), 10.0);
-        // The 4 km plate (the client's data/terrain_features.toml): the town
-        // flat on its rise at TOWN_LEVEL, the Wraith Gate plateau's cliff, the Greywood
-        // ridge's wall, the pass through it (its floor at the level of the
-        // ground at its mouths), and the mountains at the plate's edge, well
-        // over 160 m everywhere. The rolling ground rides over the plateau
-        // and the pass (2026-11-16), so they are held by their shapes, not
-        // by fixed heights.
-        let town = crate::world::TOWN_LEVEL;
-        assert_eq!(t.ground(0.0, 0.0), town);
-        assert_eq!(t.mesh_height(12.5, 5.0), Some(town));
-        // The cliff: the plateau's west lip stands 50 m or more over the
-        // ground one cell past its foot (42 m of fall takes all of max HP).
-        let lip = t.ground(1455.0, 0.0);
-        let foot = t.ground(1435.0, 0.0);
+        // The valley (the client's docs/design/valley.md): it climbs from the
+        // quay in the south-west to the House of Names in the north-east,
+        // the harbour town stands on its level terrace, and mountains well
+        // over the valley's own ground close it everywhere but on the bay.
+        let arrival = crate::world::STARTER_SPAWN;
+        assert_eq!(t.ground(arrival.x, arrival.z), arrival.y);
+        let gate = t.ground(1100.0, -1252.0);
         assert!(
-            lip - foot >= 50.0,
-            "the Wraith Gate cliff: lip {lip}, foot {foot}"
+            (150.0..200.0).contains(&gate),
+            "the portal's rise stands at {gate}"
         );
-        let crest = t.ground(-700.0, -900.0);
-        assert!(crest >= 62.0, "the ridge's crest: {crest}");
-        // The pass: walked straight through, from 130 m before it to 130 m
-        // after, the ground never steps up or down more than 30 degrees (no
-        // bank at a mouth: the rolling ground rides over the cut), and its
-        // floor is far below the ridge beside it.
-        let floor = t.ground(0.0, -900.0);
-        let mut z = -640.0_f32;
-        while z > -1160.0 {
-            let rise = (t.ground(0.0, z - 2.0) - t.ground(0.0, z)).abs();
-            assert!(
-                rise <= 2.0 * 30.0_f32.to_radians().tan(),
-                "the pass steps {rise:.2} m over 2 m at z = {z}"
-            );
-            z -= 2.0;
-        }
+        let halfway = t.ground(-170.0, -10.0);
         assert!(
-            t.ground(60.0, -900.0) - floor >= 40.0,
-            "the pass's walls above its floor {floor}"
+            halfway > 15.0 && halfway < 25.0,
+            "the Coldrun's bed by The Sounding: {halfway}"
         );
         for (x, z) in [
-            (-2000.0, 0.0),
+            (-2000.0, -1000.0),
             (2000.0, 0.0),
             (0.0, -2000.0),
-            (0.0, 2000.0),
+            (600.0, 2000.0),
             (2000.0, 2000.0),
+            (2000.0, -2000.0),
         ] {
             let h = t
                 .mesh_height(x, z)
@@ -1224,20 +1203,20 @@ mod tests {
         let t = compiled();
         // A non-finite step is dropped, not refused: the handler never lets
         // one this far, and the counter is for the slope rule alone.
-        let p = t.player_step(at(3.0, 4.0), f32::NAN, 0.0);
+        let market = crate::world::STARTER_SPAWN;
+        let p = t.player_step(at(market.x, market.z), f32::NAN, 0.0);
         assert!(!p.refused, "{p:?}");
         assert_eq!(
             (p.pos.x, p.pos.y, p.pos.z),
-            (3.0, crate::world::TOWN_LEVEL, 4.0)
+            (market.x, market.y, market.z)
         );
         let floating = Vec3f {
-            x: 3.0,
-            y: crate::world::TOWN_LEVEL + 9.0,
-            z: 4.0,
+            y: market.y + 9.0,
+            ..market
         };
         let pinned = t.player_step(floating, 0.0, 0.0);
         assert!(!pinned.refused);
-        assert_eq!(pinned.pos.y, crate::world::TOWN_LEVEL);
+        assert_eq!(pinned.pos.y, market.y);
     }
 
     /// A plate 10 m square at the origin, 5 m over the floor: what the zone's

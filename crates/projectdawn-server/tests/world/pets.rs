@@ -244,8 +244,8 @@ async fn pet_attacks_owners_target() {
     };
 
     // Pet in hand; NOW walk into the camp and take a hit to learn an
-    // enemy id. Phase 4 layout note: aim at the Bonepile's isolated
-    // [-16, 0, -14] spawn â€” the one ring 1 spawn whose aggro circle
+    // enemy id. Phase 4 layout note: aim at the lone spawn of
+    // Penny Graves â€” the one near spawn whose aggro circle
     // overlaps no other, so exactly ONE slow level 1 Decrepit Skeleton
     // pulls, the single-puller semantics this test was written against.
     // Walk in on the server's own word, not the wall clock (a slow test
@@ -257,7 +257,7 @@ async fn pet_attacks_owners_target() {
         &mut seq,
         a_char_id,
         CAMP_PULL_START,
-        BONEPILE_SPAWN,
+        CAMP_PULL_SPAWN,
         2.0,
     )
     .await;
@@ -364,11 +364,11 @@ async fn pet_command_attack_locks_onto_target() {
 
     // Now walk into camp 0; wait until at least one enemy aggros and
     // hits the player so we have an enemy id to command on.
-    // Phase 4 layout note: every camp-walking test aims at the Bonepile's
-    // isolated [-16, 0, -14] spawn â€” the one ring 1 spawn whose aggro circle
+    // Phase 4 layout note: every camp-walking test aims at the lone
+    // spawn of Penny Graves â€” the one near spawn whose aggro circle
     // overlaps no other, so exactly ONE slow (1.8 m/s, 2.5 s swing) level 1
     // Decrepit Skeleton pulls, the same single-puller semantics these tests
-    // were written against. Do NOT aim at the Wolf Run: it is a four-wolf
+    // were written against. Do NOT aim at Fern Fold: it is a four-wolf
     // pack, and standing in it turns every cast into interrupt rolls.
     // 3.5 s, not 2 s: at 2 s the player only clips camp 0's aggro radius, so
     // whether an enemy locks on before the wait expires depended on where it
@@ -382,7 +382,7 @@ async fn pet_command_attack_locks_onto_target() {
         &mut seq,
         a_char_id,
         CAMP_PULL_START,
-        BONEPILE_SPAWN,
+        CAMP_PULL_SPAWN,
         2.0,
     )
     .await;
@@ -644,8 +644,8 @@ async fn charm_converts_enemy_to_pet() {
 
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
 
-    // Charm a mob that is NOT attacking. This test used to walk into the
-    // Bonepile, wait for the skeleton's hit, then cast the 2.0 s Charm while
+    // Charm a mob that is NOT attacking. This test used to walk into a
+    // camp, wait for the skeleton's hit, then cast the 2.0 s Charm while
     // that skeleton kept swinging every 2.5 s: the cast finished about 0.2 s
     // before the next swing, so any stretch of the test loop landed a hit
     // mid-cast and rolled the ~70% channeling-0 interrupt. That race was the
@@ -1268,7 +1268,7 @@ async fn charm_converts_a_camp_mob_that_is_fighting_someone_else() {
     let (b_session, b_char_id, b_token) =
         provision_client(&h.auth_url, "camptank", "Camptank", "Human", "Warrior").await;
 
-    // Both enter at the camp-pull start, 21 m from the Bonepile's isolated spawn.
+    // Both enter at the camp-pull start, 21 m from the Penny Graves' lone spawn.
     for id in [a_char_id, b_char_id] {
         seed_position(&h.db_url, id, CAMP_PULL_START.x, CAMP_PULL_START.z).await;
     }
@@ -1276,13 +1276,13 @@ async fn charm_converts_a_camp_mob_that_is_fighting_someone_else() {
     let mut b = WorldClient::start(b_token, &b_session, b_char_id).await;
     pump_both_for(&mut a, &mut b, Duration::from_millis(300)).await;
 
-    // B walks 18 m toward the Bonepile's isolated spawn (`BONEPILE_SPAWN`,
+    // B walks 18 m toward the Penny Graves' lone spawn (`CAMP_PULL_SPAWN`,
     // 21 m from where both entered, aggro 8) and stops: inside its aggro
     // circle, and the fight then happens under 20 m from A, who stays where
     // it entered, outside that circle and inside charm range (25 m).
     let (dx, dz) = (
-        BONEPILE_SPAWN.x - CAMP_PULL_START.x,
-        BONEPILE_SPAWN.z - CAMP_PULL_START.z,
+        CAMP_PULL_SPAWN.x - CAMP_PULL_START.x,
+        CAMP_PULL_SPAWN.z - CAMP_PULL_START.z,
     );
     let len = (dx * dx + dz * dz).sqrt();
     let dir = Vec3 {

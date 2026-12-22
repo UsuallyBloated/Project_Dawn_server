@@ -2127,15 +2127,19 @@ pub fn mint_pet_id() -> EntityId {
 mod tests {
     use super::*;
 
-    /// The middle of the Old Watch, flat on its rise: open ground the AI
-    /// tests stand a mob and its targets on (the starter spawn until it moved
-    /// down to Coldrun's market, among walls and stairs).
-    fn old_watch() -> Vec3f {
+    /// Where the AI tests stand a mob: the middle of an open, level plate of
+    /// their own (`open_ground`), so no change to the zone moves them.
+    const LEVEL: f32 = 10.0;
+    fn middle() -> Vec3f {
         Vec3f {
             x: 0.0,
-            y: crate::world::TOWN_LEVEL,
+            y: LEVEL,
             z: 0.0,
         }
+    }
+    fn open_ground() -> &'static Terrain {
+        static GROUND: std::sync::OnceLock<Terrain> = std::sync::OnceLock::new();
+        GROUND.get_or_init(|| Terrain::flat(40, 20.0, LEVEL))
     }
     use protocol::world::IdKind;
     use std::time::Duration;
@@ -2379,7 +2383,7 @@ mod tests {
     #[test]
     fn enemy_aggros_on_pet_when_no_player_nearby() {
         let now = Instant::now();
-        let mut e = Entity::from_spawn(0, old_watch(), template(), now);
+        let mut e = Entity::from_spawn(0, middle(), template(), now);
         // Pet id sits in the dedicated partition; the value doesn't
         // matter for aggro logic (tick_idle picks by distance, not id).
         let pet_id = PET_ID_BASE + 17;
@@ -2387,7 +2391,7 @@ mod tests {
             pet_id,
             Vec3f {
                 x: 2.0,
-                y: crate::world::TOWN_LEVEL,
+                y: LEVEL,
                 z: 0.0,
             },
         )];
@@ -2398,7 +2402,7 @@ mod tests {
             &[],
             0.05,
             now,
-            crate::world::terrain::compiled(),
+            open_ground(),
         );
         assert_eq!(
             e.target,
@@ -2436,7 +2440,7 @@ mod tests {
             &[],
             0.05,
             now,
-            crate::world::terrain::compiled(),
+            open_ground(),
         );
         assert_eq!(e.target, Some(attacker), "damage must provoke the mob");
         assert!(matches!(e.state, EnemyState::Chase));
@@ -2465,7 +2469,7 @@ mod tests {
             &[rogue],
             0.05,
             now,
-            crate::world::terrain::compiled(),
+            open_ground(),
         );
         assert_eq!(
             e.target, None,
@@ -2479,7 +2483,7 @@ mod tests {
             &[rogue],
             0.05,
             now,
-            crate::world::terrain::compiled(),
+            open_ground(),
         );
         assert_eq!(
             e.target,
@@ -2493,13 +2497,13 @@ mod tests {
     #[test]
     fn a_stunned_mob_neither_moves_nor_swings_and_a_hit_does_not_wake_it() {
         let now = Instant::now();
-        let mut e = Entity::from_spawn(0, old_watch(), template(), now);
+        let mut e = Entity::from_spawn(0, middle(), template(), now);
         let player: EntityId = 1;
         let targets = vec![(
             player,
             Vec3f {
                 x: 1.0,
-                y: crate::world::TOWN_LEVEL,
+                y: LEVEL,
                 z: 0.0,
             },
         )];
@@ -2510,7 +2514,7 @@ mod tests {
             &[],
             0.05,
             now,
-            crate::world::terrain::compiled(),
+            open_ground(),
         );
         assert_eq!(e.target, Some(player));
         e.apply_cc(ActiveCc::new_stun(3.0));
@@ -2528,12 +2532,12 @@ mod tests {
                 &[],
                 0.05,
                 now,
-                crate::world::terrain::compiled(),
+                open_ground(),
             );
             swung |= ev.hit.is_some();
         }
         assert!(!swung, "2.75 s of ticks inside the 3 s stun: no swing");
-        assert!(e.pos.distance_to(old_watch()) < 1e-3, "and it did not move");
+        assert!(e.pos.distance_to(middle()) < 1e-3, "and it did not move");
         let mut swung_after = false;
         for _ in 0..30 {
             let ev = e.tick_ai(
@@ -2542,7 +2546,7 @@ mod tests {
                 &[],
                 0.05,
                 now,
-                crate::world::terrain::compiled(),
+                open_ground(),
             );
             swung_after |= ev.hit.is_some();
         }
@@ -2617,7 +2621,7 @@ mod tests {
             &[],
             0.05,
             now,
-            crate::world::terrain::compiled(),
+            open_ground(),
         );
         assert_eq!(e.target, None, "beyond leash: stand and wait, don't flap");
         assert!(matches!(e.state, EnemyState::Idle));
@@ -3812,13 +3816,22 @@ mod tests {
         let (_, run) = step_from(30.0, &mut rng);
         assert!((run - speed).abs() < 1e-4, "fallen behind: it runs");
 
-        // The leader is on the far side of the town.
-        let mut e = wanderer(xz(0.0, 300.0), south(), now);
-        let far_leader = xz(0.0, -300.0);
+        // The leader is on the far side of the town, on a plate round it.
+        let (tx, tz) = roam::SETTLEMENTS[0];
+        let ground = Terrain::from_heights(40, 20.0, [tx, 0.0, tz], 0.0, vec![0.0; 41 * 41])
+            .expect("a flat plate round the town");
+        let map = RoamMap::build(&ground, (tx, tz));
+        let home = Region {
+            center: [tx, tz + 300.0],
+            ..south()
+        };
+        let start = xz(tx, tz + 300.0);
+        let mut e = wanderer(start, home, now);
+        let far_leader = xz(tx, tz - 300.0);
         e.tick_roam(&map, Some(far_leader), TICK, now, &ground, &mut rng);
         let walk = e.roam.expect("a wanderer");
         assert_eq!(
-            e.pos.xz_distance_to(xz(0.0, 300.0)),
+            e.pos.xz_distance_to(start),
             0.0,
             "not a step toward town"
         );
@@ -3827,7 +3840,7 @@ mod tests {
         // Alone, it walks legs of its own, in its region.
         e.tick_roam(&map, Some(far_leader), TICK, now, &ground, &mut rng);
         let goal = e.roam.expect("a wanderer").goal.expect("a leg of its own");
-        assert!(south().contains(goal.0, goal.1));
+        assert!(home.contains(goal.0, goal.1));
         // And tries its leader again afterwards.
         let later = until + Duration::from_millis(50);
         e.tick_roam(

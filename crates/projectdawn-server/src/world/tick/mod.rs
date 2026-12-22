@@ -205,8 +205,8 @@ pub async fn run(
     );
     let terrain = Arc::new((*terrain).clone().with_obstacles(obstacles));
     // Wandering wildlife (world/roam.rs): the roam map is the ground an
-    // animal may stand on, flooded once from the settlements (the Old Watch
-    // and Coldrun) over this server's own terrain. With `Config::roamers`
+    // animal may stand on, flooded once from the settlements over this
+    // server's own terrain. With `Config::roamers`
     // off (`PD_NO_ROAMERS=1`) the roam table is not loaded and only the camps
     // spawn.
     let roam_map = Arc::new(super::roam_map::RoamMap::build_from(

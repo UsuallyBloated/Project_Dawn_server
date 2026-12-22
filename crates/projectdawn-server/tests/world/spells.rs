@@ -797,9 +797,8 @@ async fn evacuate_moves_the_group_in_reach_and_nobody_else() {
     let (d_session, d_char_id, d_token) =
         provision_client(&h.auth_url, "evacfar", "Farrow", "Human", "Warrior").await;
     set_char_level(&h.db_url, a_char_id, 16).await;
-    // West of the square on the z = 0 line, which every camp keeps clear
-    // (the Bonepile's nearest spawn is 12 m off it); the +X side past x = 28
-    // is the Gnoll Raider camp, and a mob on the caster interrupts the bar.
+    // By the plate's middle, which every camp keeps clear: a mob on the caster
+    // interrupts the bar.
     // D is grouped but 40 m out, past the 30 m friendly reach.
     set_char_pos(&h.db_url, a_char_id, -15.0, 0.0).await;
     set_char_pos(&h.db_url, b_char_id, -25.0, 0.0).await;
@@ -897,11 +896,11 @@ async fn lifesteal_spell_heals_caster() {
 
     // Walk toward camp 0's enemy spawn â€” same pattern as the AOE
     // and aggro tests.
-    // Phase 4 layout note: every camp-walking test aims at the Bonepile's
-    // isolated [-16, 0, -14] spawn â€” the one ring 1 spawn whose aggro circle
+    // Phase 4 layout note: every camp-walking test aims at the lone
+    // spawn of Penny Graves â€” the one near spawn whose aggro circle
     // overlaps no other, so exactly ONE slow (1.8 m/s, 2.5 s swing) level 1
     // Decrepit Skeleton pulls, the same single-puller semantics these tests
-    // were written against. Do NOT aim at the Wolf Run: it is a four-wolf
+    // were written against. Do NOT aim at Fern Fold: it is a four-wolf
     // pack, and standing in it turns every cast into interrupt rolls.
     // 3.5 s, not 2 s: at 2 s the player only clips camp 0's aggro radius, so
     // whether an enemy locks on before the wait expires depended on where it
@@ -915,7 +914,7 @@ async fn lifesteal_spell_heals_caster() {
         &mut seq,
         a_char_id,
         CAMP_PULL_START,
-        BONEPILE_SPAWN,
+        CAMP_PULL_SPAWN,
         2.0,
     )
     .await;
@@ -1290,8 +1289,7 @@ async fn ally_heal_refuses_out_of_range_and_costs_nothing() {
     db::set_account_gm(&pool, "farhurt", true)
         .await
         .expect("set is_gm");
-    // (248, 60): two cells from spawn and clear of every camp. Not (200, 0),
-    // which sits inside the Ancient Wraith's aggro circle.
+    // (248, 60): two cells from spawn and clear of every camp.
     set_char_pos(&h.db_url, b_char_id, 248.0, 60.0).await;
     let b_token = request_world_token(&h.auth_url, &b_session, b_char_id).await;
 
@@ -1373,7 +1371,7 @@ async fn pvp_nuke_refuses_out_of_range() {
     let (b_session, b_char_id, b_token) =
         provision_client(&h.auth_url, "farmark", "Farmark", "Human", "Warrior").await;
     // (248, 60): clear of every camp, so the only thing that could hit B is
-    // the nuke under test. (200, 0) is inside the Ancient Wraith's aggro.
+    // the nuke under test.
     set_char_pos(&h.db_url, b_char_id, 248.0, 60.0).await;
 
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;

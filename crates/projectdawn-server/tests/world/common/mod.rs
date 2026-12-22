@@ -153,15 +153,15 @@ async fn start_with(
             // because the tests run the zone's own camp file and walk to camps
             // where the zone has them, and a body is held to the plate it stands
             // on (`Terrain::hold_to_plate`). It was 400 m until that rule, when
-            // the walk from x = -200 to the Bonepile's spawn at -216 crossed its
+            // the walk from x = -200 to a camp's spawn at -216 crossed its
             // edge. The NPC and safe-area tables still stand on the compiled
-            // ground, whose town is flat on its rise, so the plate stands at
-            // the town's level (TOWN_LEVEL) and the town's people stand on it.
+            // ground, on Coldrun's terraces (2.5 to 15 m), so the plate stands
+            // between them (PLATE_LEVEL) and the town's people within reach.
             terrain: Some(terrain.unwrap_or_else(|| {
                 Arc::new(projectdawn_server::world::terrain::Terrain::flat(
                     200,
                     20.0,
-                    projectdawn_server::world::TOWN_LEVEL,
+                    PLATE_LEVEL,
                 ))
             })),
             // And with nothing standing on it: the zone's trees and walls have
@@ -249,20 +249,23 @@ pub async fn strip_starter_kit(db_url: &str, char_id: i64) {
         .expect("strip the kit's ledger rows");
 }
 
-/// Where every test character starts, and is bound: the Old Watch at the
-/// origin, open flat ground on the harness's plate, where every test was
-/// written to stand (it was the starter spawn until 2026-12-17, when new
-/// characters began to arrive in Coldrun's market, 1.1 km away among walls).
-/// A test that deals with one of the town's people stands beside them
-/// (`stand_beside`); the NPC table is the compiled one, so they stand in
-/// Coldrun in every test.
-pub const OLD_WATCH: Vec3 = Vec3 {
+/// The height of the harness's flat plate, between Coldrun's terraces (2.5 to
+/// 15 m), where the compiled tables stand the town's people.
+pub const PLATE_LEVEL: f32 = 10.0;
+
+/// Where every test character starts, and is bound: the middle of the
+/// harness's plate (the origin), open ground with no camp within 300 m, where
+/// every test was written to stand. A real character begins in Coldrun's
+/// market, 1.1 km away. A test that deals with one of the town's people stands
+/// beside them (`stand_beside`); the NPC table is the compiled one, so they
+/// stand in Coldrun in every test.
+pub const PLATE_STAND: Vec3 = Vec3 {
     x: 0.0,
-    y: projectdawn_server::world::TOWN_LEVEL,
+    y: PLATE_LEVEL,
     z: 0.0,
 };
 
-async fn stand_at_the_old_watch(db_url: &str, char_id: i64) {
+async fn stand_on_the_plate(db_url: &str, char_id: i64) {
     let pool = db::open(db_url).await.expect("open pool");
     // No saved height, as a character that has never been in the world has
     // none: the login stands it on the ground (or holds it where a test's
@@ -271,13 +274,13 @@ async fn stand_at_the_old_watch(db_url: &str, char_id: i64) {
         "UPDATE characters SET pos_x = ?1, pos_y = NULL, pos_z = ?3, \
          bind_x = ?1, bind_y = ?2, bind_z = ?3 WHERE id = ?4",
     )
-    .bind(OLD_WATCH.x)
-    .bind(OLD_WATCH.y)
-    .bind(OLD_WATCH.z)
+    .bind(PLATE_STAND.x)
+    .bind(PLATE_STAND.y)
+    .bind(PLATE_STAND.z)
     .bind(char_id)
     .execute(&pool)
     .await
-    .expect("stand the character at the Old Watch");
+    .expect("stand the character on the plate");
 }
 
 /// Where a customer of one of the town's people stands: 2 m east of them
@@ -394,7 +397,7 @@ async fn provision_client_with(
         if !dressed {
             strip_starter_kit(&db_url, char_id).await;
         }
-        stand_at_the_old_watch(&db_url, char_id).await;
+        stand_on_the_plate(&db_url, char_id).await;
     }
 
     let resp = rpc(
@@ -1451,23 +1454,22 @@ pub async fn walk_dir(c: &mut WorldClient, seq: &mut u32, dir: Vec3, metres: f32
     c.pump_for(Duration::from_millis(600)).await;
 }
 
-/// The Bonepile's isolated [-1060, 0, 660] spawn (`data/zone_camps.toml`): the
-/// one ring 1 spawn whose aggro circle overlaps no other, so exactly one slow
-/// level 1 Decrepit Skeleton pulls (the camp-walking tests' target).
-pub const BONEPILE_SPAWN: Vec3 = Vec3 {
-    x: -1060.0,
+/// The lone spawn of Penny Graves, [-880, 0, 329] (`data/zone_camps.toml`): the
+/// one spawn near the town whose aggro circle overlaps no other, so exactly one
+/// slow level 1 Decrepit Skeleton pulls (the camp-walking tests' target).
+pub const CAMP_PULL_SPAWN: Vec3 = Vec3 {
+    x: -880.0,
     y: 0.0,
-    z: 660.0,
+    z: 329.0,
 };
 
 /// Where a camp-walking test's character enters the world (`seed_position`
-/// before it connects): 21 m from `BONEPILE_SPAWN`, the walk these tests
-/// made from the town's spawn before the camps moved out to the 4 km plate.
-/// Clear of every other spawn's aggro (the rest of the Bonepile is 55 m off).
+/// before it connects): 21 m from `CAMP_PULL_SPAWN`, on the side away from the
+/// rest of the camp (more than 55 m off).
 pub const CAMP_PULL_START: Vec3 = Vec3 {
-    x: -1076.0,
+    x: -896.0,
     y: 0.0,
-    z: 646.0,
+    z: 315.0,
 };
 
 /// Walk toward `target` on the server's own word: each tick a Move aims at
@@ -1694,7 +1696,7 @@ pub async fn trade_pair(
 }
 
 /// `trade_pair`, the two standing beside one of the town's people (`beside`)
-/// when `npc` names one, at the Old Watch otherwise.
+/// when `npc` names one, in the middle of the plate otherwise.
 pub async fn trade_pair_at(
     h: &Harness,
     a_user: &str,
@@ -1749,7 +1751,7 @@ pub async fn trade_pair_at(
 
 // ── AOI cell-crossing fan-out ─────────────────────────────────────────────
 //
-// Geometry shared by the tests below. STARTER_SPAWN is (0,0,0) = cell (0,0)
+// Geometry shared by the tests below. PLATE_STAND is (0,0,0) = cell (0,0)
 // and CELL_SIZE is 120 m, so a character seeded at x=248 sits in cell (2,0):
 // two cells from spawn, outside its 3x3, invisible to anyone there. Walking
 // west (40 Moves at 5 m/s is 10 m, plus the ~2.5 m the server keeps

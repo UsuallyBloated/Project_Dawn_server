@@ -500,9 +500,15 @@ mod tests {
         // Nothing more by day; the night animals at night.
         let t1 = now + Duration::from_secs(2);
         assert!(sp.tick(t1, ground, &world(&enemies, &[], 15.0)).is_empty());
-        let night = sp.tick(t1, ground, &world(&enemies, &[], 22.0));
-        assert_eq!(night.len(), 17);
-        assert!(night.iter().all(|e| e.roam.is_some_and(|r| r.night_only)));
+        // (The same retries: a draw can miss its region's ground.)
+        let by_day = enemies.len();
+        for retry in 0..=10 {
+            let later = t1 + Duration::from_secs_f32(1.1 * retry as f32);
+            let more = sp.tick(later, ground, &world(&enemies, &[], 22.0));
+            assert!(more.iter().all(|e| e.roam.is_some_and(|r| r.night_only)));
+            keep(&mut enemies, more);
+        }
+        assert_eq!(enemies.len() - by_day, 17);
 
         let mut off = Spawner::new(now);
         assert_eq!(off.roam_heads(), 0);

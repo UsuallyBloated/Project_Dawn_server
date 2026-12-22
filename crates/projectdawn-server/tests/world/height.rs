@@ -828,30 +828,34 @@ async fn a_mob_at_a_face_gives_up_and_walks_home() {
 }
 
 /// The same on the zone's own compiled ground, on a perch a player can walk to: the lip
-/// of a rock step in the eastern fells, west of Dog Parliament. The step runs 110 m along
-/// x and falls to the north, 19 m over one cell (62 degrees), from z = 340 to z = 330. A
-/// Cleric on its lip, (1010, 340.1), Smites a dummy a GM spawns below it at (1010, 323.5),
+/// of a rock step in the southern fells, north of Red Jaw. The step runs 110 m along
+/// x and falls to the north, 19 m over one cell (62 degrees), from z = 1020 to z = 1010. A
+/// Cleric on its lip, (290, 1020.1), Smites a dummy a GM spawns below it at (290, 1003.5),
 /// 26 m away; the dummy walks to the foot of the step and no further, gives up and walks
 /// home. The Cleric's second Smite, while the dummy is held, is refused: it is evading.
 /// Every other integration test runs on a flat plate; this one holds the shipped ground,
 /// without its scenery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mob_below_a_rock_step_gives_up_on_a_player_on_its_lip() {
-    let compiled = projectdawn_server::world::terrain::compiled().clone();
-    let foot_y = compiled.ground(1010.0, 330.0);
-    let lip_y = compiled.ground(1010.0, 340.1);
+    let compiled = projectdawn_server::world::terrain::compiled()
+        .clone()
+        .with_obstacles(std::sync::Arc::new(
+            projectdawn_server::world::obstacles::Obstacles::empty(),
+        ));
+    let foot_y = compiled.ground(290.0, 1010.0);
+    let lip_y = compiled.ground(290.0, 1020.1);
     assert!(
         lip_y - foot_y > 17.5,
         "the step is a face: foot {foot_y}, lip {lip_y}"
     );
     let h = start_with_terrain(compiled).await;
     // A dev spawn lands 3 m in front of the GM (yaw 0 faces -z, north): the watcher at
-    // z = 326.5, the dummy at 323.5.
+    // z = 1006.5, the dummy at 1003.5.
     let run = nuke_from_a_lip(
         &h,
         "step",
-        (1010.0, 326.5),
-        (1010.0, 340.1),
+        (290.0, 1006.5),
+        (290.0, 1020.1),
         lip_y - 0.5,
         None,
         None,
@@ -877,11 +881,11 @@ async fn a_mob_below_a_rock_step_gives_up_on_a_player_on_its_lip() {
         .map(|(_, p)| p.z)
         .fold(f32::NEG_INFINITY, f32::max);
     assert!(
-        southmost < 330.5 && highest < foot_y + 1.5,
+        southmost < 1010.5 && highest < foot_y + 1.5,
         "the dummy never climbed the step (south to z = {southmost:.2}, up to y = {highest:.2}, its foot is at {foot_y:.2})"
     );
     assert!(
-        southmost > 328.5,
+        southmost > 1008.5,
         "the dummy reached the foot of the step: z = {southmost:.2}"
     );
 }

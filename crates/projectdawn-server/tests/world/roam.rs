@@ -16,8 +16,9 @@ const REGION: Vec3 = Vec3 {
     z: 330.0,
 };
 
+/// Wide enough to hold Coldrun, where the roam map's walk begins (`roam::SETTLEMENTS`).
 fn plate() -> Terrain {
-    Terrain::flat(40, 20.0, 0.0)
+    Terrain::flat(100, 20.0, 0.0)
 }
 
 fn flat_dist(a: Vec3, b: Vec3) -> f32 {

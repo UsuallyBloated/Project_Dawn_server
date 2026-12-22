@@ -2396,14 +2396,7 @@ mod tests {
             },
         )];
         let enemy_targets: Vec<(EntityId, Vec3f, bool)> = vec![];
-        let _events = e.tick_ai(
-            &targets,
-            &enemy_targets,
-            &[],
-            0.05,
-            now,
-            open_ground(),
-        );
+        let _events = e.tick_ai(&targets, &enemy_targets, &[], 0.05, now, open_ground());
         assert_eq!(
             e.target,
             Some(pet_id),
@@ -2434,14 +2427,7 @@ mod tests {
         e.threat.insert(attacker, 12.0);
         let targets = vec![(attacker, pos)];
         let enemy_targets: Vec<(EntityId, Vec3f, bool)> = vec![];
-        let _ = e.tick_ai(
-            &targets,
-            &enemy_targets,
-            &[],
-            0.05,
-            now,
-            open_ground(),
-        );
+        let _ = e.tick_ai(&targets, &enemy_targets, &[], 0.05, now, open_ground());
         assert_eq!(e.target, Some(attacker), "damage must provoke the mob");
         assert!(matches!(e.state, EnemyState::Chase));
     }
@@ -2463,28 +2449,14 @@ mod tests {
             },
         )];
         let enemy_targets: Vec<(EntityId, Vec3f, bool)> = vec![];
-        let _ = e.tick_ai(
-            &targets,
-            &enemy_targets,
-            &[rogue],
-            0.05,
-            now,
-            open_ground(),
-        );
+        let _ = e.tick_ai(&targets, &enemy_targets, &[rogue], 0.05, now, open_ground());
         assert_eq!(
             e.target, None,
             "a hidden rogue two metres away goes unnoticed"
         );
         assert!(matches!(e.state, EnemyState::Idle));
         e.threat.insert(rogue, 5.0);
-        let _ = e.tick_ai(
-            &targets,
-            &enemy_targets,
-            &[rogue],
-            0.05,
-            now,
-            open_ground(),
-        );
+        let _ = e.tick_ai(&targets, &enemy_targets, &[rogue], 0.05, now, open_ground());
         assert_eq!(
             e.target,
             Some(rogue),
@@ -2508,14 +2480,7 @@ mod tests {
             },
         )];
         let enemy_targets: Vec<(EntityId, Vec3f, bool)> = vec![];
-        let _ = e.tick_ai(
-            &targets,
-            &enemy_targets,
-            &[],
-            0.05,
-            now,
-            open_ground(),
-        );
+        let _ = e.tick_ai(&targets, &enemy_targets, &[], 0.05, now, open_ground());
         assert_eq!(e.target, Some(player));
         e.apply_cc(ActiveCc::new_stun(3.0));
         e.clear_mez();
@@ -2526,28 +2491,14 @@ mod tests {
         );
         let mut swung = false;
         for _ in 0..55 {
-            let ev = e.tick_ai(
-                &targets,
-                &enemy_targets,
-                &[],
-                0.05,
-                now,
-                open_ground(),
-            );
+            let ev = e.tick_ai(&targets, &enemy_targets, &[], 0.05, now, open_ground());
             swung |= ev.hit.is_some();
         }
         assert!(!swung, "2.75 s of ticks inside the 3 s stun: no swing");
         assert!(e.pos.distance_to(middle()) < 1e-3, "and it did not move");
         let mut swung_after = false;
         for _ in 0..30 {
-            let ev = e.tick_ai(
-                &targets,
-                &enemy_targets,
-                &[],
-                0.05,
-                now,
-                open_ground(),
-            );
+            let ev = e.tick_ai(&targets, &enemy_targets, &[], 0.05, now, open_ground());
             swung_after |= ev.hit.is_some();
         }
         assert!(swung_after, "once the stun runs out the mob swings again");
@@ -2615,14 +2566,7 @@ mod tests {
         e.threat.insert(attacker, 12.0);
         let targets = vec![(attacker, pos)];
         let enemy_targets: Vec<(EntityId, Vec3f, bool)> = vec![];
-        let _ = e.tick_ai(
-            &targets,
-            &enemy_targets,
-            &[],
-            0.05,
-            now,
-            open_ground(),
-        );
+        let _ = e.tick_ai(&targets, &enemy_targets, &[], 0.05, now, open_ground());
         assert_eq!(e.target, None, "beyond leash: stand and wait, don't flap");
         assert!(matches!(e.state, EnemyState::Idle));
     }
@@ -3830,11 +3774,7 @@ mod tests {
         let far_leader = xz(tx, tz - 300.0);
         e.tick_roam(&map, Some(far_leader), TICK, now, &ground, &mut rng);
         let walk = e.roam.expect("a wanderer");
-        assert_eq!(
-            e.pos.xz_distance_to(start),
-            0.0,
-            "not a step toward town"
-        );
+        assert_eq!(e.pos.xz_distance_to(start), 0.0, "not a step toward town");
         let until = walk.solo_until.expect("it walks alone for a while");
         assert!(until > now);
         // Alone, it walks legs of its own, in its region.

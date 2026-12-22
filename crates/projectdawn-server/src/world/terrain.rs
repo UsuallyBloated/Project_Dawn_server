@@ -1206,10 +1206,7 @@ mod tests {
         let market = crate::world::STARTER_SPAWN;
         let p = t.player_step(at(market.x, market.z), f32::NAN, 0.0);
         assert!(!p.refused, "{p:?}");
-        assert_eq!(
-            (p.pos.x, p.pos.y, p.pos.z),
-            (market.x, market.y, market.z)
-        );
+        assert_eq!((p.pos.x, p.pos.y, p.pos.z), (market.x, market.y, market.z));
         let floating = Vec3f {
             y: market.y + 9.0,
             ..market

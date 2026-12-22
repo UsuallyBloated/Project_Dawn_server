@@ -797,7 +797,7 @@ async fn evacuate_moves_the_group_in_reach_and_nobody_else() {
     let (d_session, d_char_id, d_token) =
         provision_client(&h.auth_url, "evacfar", "Farrow", "Human", "Warrior").await;
     set_char_level(&h.db_url, a_char_id, 16).await;
-    // By the plate's middle, which every camp keeps clear: a mob on the caster
+    // By the plate's middle, where no camp stands: a mob on the caster
     // interrupts the bar.
     // D is grouped but 40 m out, past the 30 m friendly reach.
     set_char_pos(&h.db_url, a_char_id, -15.0, 0.0).await;
@@ -839,8 +839,8 @@ async fn evacuate_moves_the_group_in_reach_and_nobody_else() {
         panic!("Evacuate moves the caster");
     };
     assert!(
-        pos.x.abs() < 1.0 && pos.z.abs() < 1.0,
-        "to the town square, got ({}, {})",
+        (pos.x + 822.0).abs() < 1.0 && (pos.z - 739.0).abs() < 1.0,
+        "to Coldrun's market, got ({}, {})",
         pos.x,
         pos.z
     );

@@ -155,6 +155,7 @@ async fn world_connect_move_position_disconnect() {
         jumping: false,
         yaw: 0.0,
         crouching: false,
+        frame: protocol::world::MoveFrame::World,
     };
     send_msg(&mut client, CHANNEL_POSITION, &move_msg);
     let spawn = projectdawn_server::world::STARTER_SPAWN;

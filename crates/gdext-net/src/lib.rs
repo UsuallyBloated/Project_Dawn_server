@@ -26,7 +26,7 @@
 use bincode::config::standard as bincode_cfg;
 use godot::classes::{INode, Node};
 use godot::prelude::*;
-use protocol::world::{ClientWorldMsg, Coins, ServerWorldMsg, Vec3 as WireVec3};
+use protocol::world::{ClientWorldMsg, Coins, MoveFrame, ServerWorldMsg, Vec3 as WireVec3};
 use renet::{ChannelConfig, ConnectionConfig, RenetClient, SendType};
 use renet_netcode::{ClientAuthentication, ConnectToken, NetcodeClientTransport};
 use std::io::Cursor;
@@ -404,12 +404,21 @@ impl NetClient {
     fn vehicle_position(id: i64, pos: Vector3, yaw: f32, sequence: i64, driver_ack: i64);
 
     /// PD_W0035 — which vehicle a player is aboard and in which seat (0 the
-    /// helm); `vehicle` is 0 when they are on foot again. For your own
-    /// character too, and after the `entity_spawn` that shows someone aboard
-    /// to a newcomer. While aboard a player has no `position` of their own:
-    /// they are where their seat is.
+    /// helm, 254 on its deck); `vehicle` is 0 when they are on foot again. For
+    /// your own character too, and after the `entity_spawn` that shows someone
+    /// aboard to a newcomer. While aboard a player has no `position` of their
+    /// own: they are where their seat is, or on the deck at `deck_pos` facing
+    /// `deck_yaw`, in the vehicle's frame (zeros for a seat).
     #[signal]
-    fn player_aboard(id: i64, vehicle: i64, seat: i64);
+    fn player_aboard(id: i64, vehicle: i64, seat: i64, deck_pos: Vector3, deck_yaw: f32);
+
+    /// PD_W0035 — where a player on a vehicle's deck is, in the vehicle's own
+    /// frame: your own every tick (`sequence` is that of your last Move the
+    /// server has heard), anyone else's when it changes, with a keepalive. On
+    /// the position channel: it can arrive before the `player_aboard` it
+    /// belongs to.
+    #[signal]
+    fn passenger_position(id: i64, vehicle: i64, deck_pos: Vector3, deck_yaw: f32, sequence: i64);
 
     /// The memorized spell bar as the server holds it (index = gem, "" =
     /// empty); `seeded` false means the server holds none yet and the client
@@ -771,7 +780,10 @@ impl NetClient {
     /// `direction` to unit length and applies the speed cap; we just relay it.
     /// `yaw` is the body's facing (PD_W0029), relayed to peers as sent.
     /// `crouching` (PD_W0033) is read by the server into the pose other
-    /// players see and nothing else.
+    /// players see and nothing else. `frame` (PD_W0035) says where the sender
+    /// has its own body, which is what the direction and the facing are
+    /// measured against: 0 in the world, 1 in a seat aboard a vehicle, 2 on a
+    /// vehicle's deck (the vehicle's frame).
     #[func]
     fn send_move(
         &mut self,
@@ -780,6 +792,7 @@ impl NetClient {
         jumping: bool,
         yaw: f32,
         crouching: bool,
+        frame: i64,
     ) -> bool {
         let msg = ClientWorldMsg::Move {
             sequence: sequence.max(0) as u32,
@@ -791,6 +804,11 @@ impl NetClient {
             jumping,
             yaw,
             crouching,
+            frame: match frame {
+                1 => MoveFrame::Seat,
+                2 => MoveFrame::Deck,
+                _ => MoveFrame::World,
+            },
         };
         self.send_app(CHANNEL_POSITION, &msg)
     }
@@ -1047,10 +1065,10 @@ impl NetClient {
         self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::StopSong)
     }
 
-    /// PD_W0035 — ask for a seat on a vehicle (vehicles): `seat` 255 for
-    /// whichever the server picks, or a seat's number (0 the helm); aboard
-    /// that vehicle already, a move to another free seat. The server answers
-    /// with `player_aboard` or a refusal line.
+    /// PD_W0035 — go aboard a vehicle (vehicles): `seat` 255 for whichever
+    /// place the server picks, 254 for its deck, or a seat's number (0 the
+    /// helm); aboard that vehicle already, a move to another place on it. The
+    /// server answers with `player_aboard` or a refusal line.
     #[func]
     fn send_board(&mut self, vehicle: i64, seat: i64) -> bool {
         // A seat outside the byte names no seat, and nothing is sent for it:
@@ -2114,6 +2132,15 @@ enum Incoming {
         id: i64,
         vehicle: i64,
         seat: u8,
+        deck_pos: WireVec3,
+        deck_yaw: f32,
+    },
+    PassengerPosition {
+        id: i64,
+        vehicle: i64,
+        deck_pos: WireVec3,
+        deck_yaw: f32,
+        sequence: u32,
     },
     ChatMessage {
         speaker: String,
@@ -3053,13 +3080,39 @@ impl NetClient {
                         ],
                     );
                 }
-                Incoming::PlayerAboard { id, vehicle, seat } => {
+                Incoming::PlayerAboard {
+                    id,
+                    vehicle,
+                    seat,
+                    deck_pos,
+                    deck_yaw,
+                } => {
                     self.base_mut().emit_signal(
                         "player_aboard",
                         &[
                             id.to_variant(),
                             vehicle.to_variant(),
                             (seat as i64).to_variant(),
+                            Vector3::new(deck_pos.x, deck_pos.y, deck_pos.z).to_variant(),
+                            deck_yaw.to_variant(),
+                        ],
+                    );
+                }
+                Incoming::PassengerPosition {
+                    id,
+                    vehicle,
+                    deck_pos,
+                    deck_yaw,
+                    sequence,
+                } => {
+                    self.base_mut().emit_signal(
+                        "passenger_position",
+                        &[
+                            id.to_variant(),
+                            vehicle.to_variant(),
+                            Vector3::new(deck_pos.x, deck_pos.y, deck_pos.z).to_variant(),
+                            deck_yaw.to_variant(),
+                            (sequence as i64).to_variant(),
                         ],
                     );
                 }
@@ -3613,10 +3666,31 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
             driver_ack,
         },
         // On foot again is vehicle 0: no vehicle has that id.
-        ServerWorldMsg::PlayerAboard { id, vehicle, seat } => Incoming::PlayerAboard {
+        ServerWorldMsg::PlayerAboard {
+            id,
+            vehicle,
+            seat,
+            deck_pos,
+            deck_yaw,
+        } => Incoming::PlayerAboard {
             id: id as i64,
             vehicle: vehicle.map_or(0, |v| v as i64),
             seat,
+            deck_pos,
+            deck_yaw,
+        },
+        ServerWorldMsg::PassengerPosition {
+            id,
+            vehicle,
+            deck_pos,
+            deck_yaw,
+            sequence,
+        } => Incoming::PassengerPosition {
+            id: id as i64,
+            vehicle: vehicle as i64,
+            deck_pos,
+            deck_yaw,
+            sequence,
         },
         ServerWorldMsg::ChatMessage {
             speaker,

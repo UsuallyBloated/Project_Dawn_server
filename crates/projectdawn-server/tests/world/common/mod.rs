@@ -6,7 +6,8 @@ pub use bincode::config::standard as bincode_cfg;
 pub use futures_util::{SinkExt, StreamExt};
 pub use projectdawn_server::{auth, char_data, db, world, Config};
 pub use protocol::world::{
-    ClientWorldMsg, DamageType, ServerWorldMsg, SlotRef, Vec3, ENEMY_ID_BASE, PET_ID_BASE,
+    ClientWorldMsg, DamageType, MoveFrame, ServerWorldMsg, SlotRef, Vec3, ENEMY_ID_BASE, ON_DECK,
+    PET_ID_BASE,
 };
 pub use renet::{ConnectionConfig, RenetClient};
 pub use renet_netcode::{ClientAuthentication, ConnectToken, NetcodeClientTransport};
@@ -572,9 +573,30 @@ pub struct WorldClient {
     pub client: RenetClient,
     pub transport: NetcodeClientTransport,
     pub _char_id: i64,
+    /// Where this client believes its own body is, which is what its Moves are
+    /// measured against (PD_W0035): the last `PlayerAboard` it has read about
+    /// itself, as the game's client has it.
+    pub frame: MoveFrame,
 }
 
 impl WorldClient {
+    /// What a client takes from every system message it reads: a place taken
+    /// or left aboard a vehicle changes what its next Moves are made for.
+    pub fn note(&mut self, msg: &ServerWorldMsg) {
+        if let ServerWorldMsg::PlayerAboard {
+            id, vehicle, seat, ..
+        } = msg
+        {
+            if *id == self._char_id as u64 {
+                self.frame = match (vehicle, *seat) {
+                    (None, _) => MoveFrame::World,
+                    (Some(_), ON_DECK) => MoveFrame::Deck,
+                    (Some(_), _) => MoveFrame::Seat,
+                };
+            }
+        }
+    }
+
     /// Drive renet handshake + send app-layer Connect; spin until ConnectOk.
     /// Spin the renet handshake and send the app-layer Connect; the caller
     /// waits for the answer (ConnectOk, or a Kick for a refused login).
@@ -615,6 +637,7 @@ impl WorldClient {
             client,
             transport,
             _char_id: char_id,
+            frame: MoveFrame::World,
         }
     }
 
@@ -679,6 +702,7 @@ impl WorldClient {
             jumping: false,
             yaw: 0.0,
             crouching: false,
+            frame: self.frame,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -692,6 +716,7 @@ impl WorldClient {
             jumping,
             yaw: 0.0,
             crouching: false,
+            frame: self.frame,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -704,6 +729,29 @@ impl WorldClient {
             jumping: false,
             yaw,
             crouching: false,
+            frame: self.frame,
+        };
+        send_msg(&mut self.client, CHANNEL_POSITION, &msg);
+    }
+
+    /// A Move made for `frame`, whatever this client has been told: what a
+    /// Move still on its way when a seat was taken is, and what a forged one
+    /// may be.
+    pub fn send_move_made_for(
+        &mut self,
+        frame: MoveFrame,
+        sequence: u32,
+        direction: Vec3,
+        yaw: f32,
+        jumping: bool,
+    ) {
+        let msg = ClientWorldMsg::Move {
+            sequence,
+            direction,
+            jumping,
+            yaw,
+            crouching: false,
+            frame,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -717,6 +765,7 @@ impl WorldClient {
             jumping: false,
             yaw: 0.0,
             crouching,
+            frame: self.frame,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -1164,6 +1213,7 @@ impl WorldClient {
                 if let Ok((msg, _)) =
                     bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
                 {
+                    self.note(&msg);
                     out.push(msg);
                 }
             }
@@ -1378,6 +1428,7 @@ impl WorldClient {
                 if let Ok((msg, _)) =
                     bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
                 {
+                    self.note(&msg);
                     if pred(&msg) {
                         return Some(msg);
                     }
@@ -1834,6 +1885,7 @@ pub async fn wait_on_a_pumping_b(
             if let Ok((msg, _)) =
                 bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
             {
+                a.note(&msg);
                 if pred(&msg) {
                     return Some(msg);
                 }
@@ -2039,6 +2091,7 @@ pub async fn collect_system(c: &mut WorldClient, d: Duration) -> Vec<ServerWorld
             if let Ok((msg, _)) =
                 bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
             {
+                c.note(&msg);
                 out.push(msg);
             }
         }
@@ -2106,6 +2159,7 @@ pub async fn try_connect(
         client,
         transport,
         _char_id: char_id,
+        frame: MoveFrame::World,
     };
     let answer = this
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {

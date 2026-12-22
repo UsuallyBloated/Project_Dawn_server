@@ -20,7 +20,12 @@
 //! beside a vehicle or to the water's edge, take to the air as a GM. Now
 //! and then the soak puts a vehicle of a kind of its own under one of them:
 //! a long tall hull that turns slowly, a thin one at the fastest a kind may
-//! be, a wide deep boat, and a boat as thin and as fast as a kind may be.
+//! be, a wide deep boat, a boat as thin and as fast as a kind may be, and
+//! two with a deck to walk on, one in the air and one on the water, which
+//! the others are brought beside and come aboard. On a deck they walk, run
+//! and jump about it, sit down on it, take a seat and get up again, while
+//! whoever has the helm flies or rows it; and any Move may be made for a
+//! place its sender is not in.
 //!
 //! Left to the bytes alone a hull seldom meets anything, so half the solids
 //! stand beside the town's middle, where the players begin, and a helm is
@@ -51,33 +56,47 @@
 //!   clear run; a swimmer takes a seat aboard a boat and nothing else; and
 //!   whoever leaves one is in the water where it lay (afloat where it is
 //!   deep, on the bed where it is waded), unhurt;
-//! * seats and bodies agree: everyone aboard is in exactly one seat of a
-//!   vehicle that exists and holds them there, stands where that seat is,
-//!   neither falls, swims nor sits, is hurt by nothing, and would be saved
-//!   on a spot a body may be set down on;
+//! * the places aboard and the bodies in them agree: everyone aboard is in
+//!   exactly one seat or on the deck of a vehicle that exists and holds them
+//!   there, no more of them than its kind carries, is where that seat is or
+//!   where their place on the deck is, neither falls through the world nor
+//!   swims, is hurt by nothing, and would be saved on a spot a body may be
+//!   set down on;
+//! * on a deck a body is wholly inside its outline, on or over its floor, in
+//!   nothing that stands on it, its head under the kind's top; it went no
+//!   further than a run however the vehicle moved, rose no more than a step
+//!   or a jump, jumped only when it stood on something and was asked to, and
+//!   stood still when the server had not heard from it;
+//! * a Move made for a place its sender is not in moves nothing, turns
+//!   nobody and asks for no jump;
 //! * a seat is taken only by the living, on the ground, out of a fight and
 //!   past the wait, within the kind's reach of the hull along a clear run,
-//!   on a vehicle not moving faster than a run; a vehicle appears only under
-//!   its owner, on a spot a body could be set down on, with its owner at the
-//!   helm;
+//!   on a vehicle not moving faster than a run; a deck is come aboard by the
+//!   nearest gangway, and its seats are taken from beside them; a vehicle
+//!   appears only under its owner, on a spot a body could be set down on,
+//!   with its owner at the helm;
 //! * nobody leaves a seat without a cause, and whoever leaves is on the
 //!   ground at a spot the soak's own reading calls a landing spot (dry, bare,
-//!   landable, room for a body): under the vehicle when they got off (and
-//!   then it was low), at the vehicle's set-down spot when it ended; unhurt,
+//!   landable, room for a body): under the vehicle, or at the foot of the
+//!   nearest gangway that leads anywhere, when they got off (and then it was
+//!   low), at the vehicle's set-down spot when it ended; unhurt,
 //!   but for an owner whose deed went while they rode, who pays what the
 //!   height costs and nothing else;
 //! * a vehicle is its owner's deed: one a player, gone with its owner, its
 //!   deed, or its park time empty; put away by an owner aboard it only
 //!   when low, unless someone else has the helm;
-//! * from a seat, a swing, a cast, a skill, a drop, a loot, a bind and a sit
-//!   come to nothing, a passenger's Moves steer nothing, and the handler
-//!   seats and moves nobody.
+//! * from aboard, a swing, a cast, a skill, a drop, a loot and a bind come to
+//!   nothing, and from a seat a sit; a passenger's Moves steer nothing, and
+//!   the handler seats and moves nobody.
 //!
 //! `cargo +nightly fuzz run vehicle_voyage` is the coverage-guided run.
 
 use super::*;
 use crate::world::aoi::{self, AoiGrid};
+use crate::world::connection::{Aboard, Place};
+use crate::world::decks::{Deck, OnDeck, SEAT_REACH};
 use crate::world::entity::Entity;
+use crate::world::obstacles::STEP_UP;
 use crate::world::tick::{
     apply_vehicle_requests, relay_vehicles, set_down_the_dying, step_vehicles, summon_kind,
     VehicleParts, VehicleRequest,
@@ -87,7 +106,7 @@ use crate::world::water::{FLOAT_DRAFT, WATER_REACH};
 use crate::world::{
     VEHICLE_CHANGE_COOLDOWN, VEHICLE_COMBAT_LOCKOUT, VEHICLE_LAND_HEIGHT, VEHICLE_MAX_HEIGHT,
 };
-use protocol::world::{EntityId, SlotRef, ANY_SEAT, VEHICLE_ID_BASE};
+use protocol::world::{EntityId, MoveFrame, SlotRef, ANY_SEAT, ON_DECK, VEHICLE_ID_BASE};
 use renet::ClientId;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -119,14 +138,17 @@ const EPS: f32 = 1e-3;
 /// rule's own slack for ground read on a slope), metres.
 const RISE: f32 = 0.05;
 
-/// Four kinds no deed names, for the soak alone: a long, tall hull that
+/// Six kinds no deed names, for the soak alone: a long, tall hull that
 /// turns slowly and carries four, a hull as thin as a body at the fastest a
 /// kind may be (four sweep pieces a tick: what a thin wall would be crossed
 /// by, if anything were), a boat with circles off its centre line and a
-/// keel that grounds where a rowboat floats, and a boat as thin and as fast
+/// keel that grounds where a rowboat floats, a boat as thin and as fast
 /// as the dart (what a post in the water, a spit of land or a step in the
 /// water would be crossed by, were only the end of a boat's step asked
-/// about).
+/// about), and the same small deck twice, on an air hull that holds three
+/// and on a boat that holds four: a bench to step onto with a seat on it, a
+/// crate a jump gets onto, a mast, a beam a head goes under and a jump does
+/// not, the helm at its stern and a gangway to each side.
 const SOAK_KINDS: &str = r#"
 [[vehicle]]
 id = "soak_barge"
@@ -177,6 +199,53 @@ boarding_reach = 4.0
 park_secs = 5
 hull = [[0.0, 0.0, 0.4]]
 seats = [[0.0, 0.3, 0.0]]
+
+[[vehicle]]
+id = "soak_ferry"
+name = "Soak Ferry"
+medium = "air"
+speed = 12.0
+turn_rate = 1.5
+top = 5.6
+boarding_reach = 4.0
+park_secs = 5
+hull = [[0.0, -2.0, 2.2], [0.0, 0.0, 2.2], [0.0, 2.0, 2.2]]
+seats = [[0.0, 0.8, 2.6], [-1.1, 1.25, 0.9]]
+[vehicle.deck]
+floor = 0.8
+capacity = 3
+outline = [[1.5, 3.2], [-1.5, 3.2], [-1.5, -2.6], [-0.9, -3.2], [0.9, -3.2], [1.5, -2.6]]
+gangways = [[1.1, 1.0, 2.9, 1.0], [-1.1, -1.0, -2.9, -1.0]]
+boxes = [
+  [-1.5, 0.2, -0.7, 1.6, 0.8, 1.25],
+  [0.3, -2.6, 1.3, -1.6, 0.8, 1.9],
+  [0.2, 1.8, 1.5, 2.1, 2.95, 3.2],
+]
+posts = [[0.0, -0.4, 0.15, 0.8, 5.5]]
+
+[[vehicle]]
+id = "soak_raft"
+name = "Soak Raft"
+medium = "water"
+speed = 6.0
+turn_rate = 1.0
+top = 5.6
+draft = 0.4
+boarding_reach = 4.0
+park_secs = 5
+hull = [[0.0, -2.0, 2.2], [0.0, 0.0, 2.2], [0.0, 2.0, 2.2]]
+seats = [[0.0, 0.8, 2.6], [-1.1, 1.25, 0.9]]
+[vehicle.deck]
+floor = 0.8
+capacity = 4
+outline = [[1.5, 3.2], [-1.5, 3.2], [-1.5, -2.6], [-0.9, -3.2], [0.9, -3.2], [1.5, -2.6]]
+gangways = [[1.1, 1.0, 2.9, 1.0], [-1.1, -1.0, -2.9, -1.0]]
+boxes = [
+  [-1.5, 0.2, -0.7, 1.6, 0.8, 1.25],
+  [0.3, -2.6, 1.3, -1.6, 0.8, 1.9],
+  [0.2, 1.8, 1.5, 2.1, 2.95, 3.2],
+]
+posts = [[0.0, -0.4, 0.15, 0.8, 5.5]]
 "#;
 
 /// `PD_SOAK_TRACE=1` prints every vehicle's pose and its helm's steering
@@ -271,6 +340,25 @@ pub struct VoyageReport {
     /// Ticks a boat moved with something standing in the water within two
     /// lengths of it.
     pub by_a_pile: u64,
+    /// Bodies that came aboard onto a deck, got up out of a seat onto one,
+    /// and took a seat from one; and those that left by a gangway.
+    pub came_aboard: u64,
+    pub got_up: u64,
+    pub sat_down: u64,
+    pub by_gangway: u64,
+    /// Ticks a body walked on a deck, ticks one did while the vehicle moved
+    /// under it, ticks one was held or turned aside there, ticks one stood on
+    /// something that stands on the deck, and jumps taken on one.
+    pub walked: u64,
+    pub walked_under_way: u64,
+    pub deck_held: u64,
+    pub on_a_top: u64,
+    pub deck_jumps: u64,
+    /// Ticks a deck carried as many as it may, and ticks someone sat on one.
+    pub full_decks: u64,
+    pub sat_on_deck: u64,
+    /// Moves made aboard for a place their sender was not in.
+    pub misframed: u64,
 }
 
 impl VoyageReport {
@@ -313,6 +401,18 @@ impl VoyageReport {
         self.long_rows += o.long_rows;
         self.by_a_step += o.by_a_step;
         self.by_a_pile += o.by_a_pile;
+        self.came_aboard += o.came_aboard;
+        self.got_up += o.got_up;
+        self.sat_down += o.sat_down;
+        self.by_gangway += o.by_gangway;
+        self.walked += o.walked;
+        self.walked_under_way += o.walked_under_way;
+        self.deck_held += o.deck_held;
+        self.on_a_top += o.on_a_top;
+        self.deck_jumps += o.deck_jumps;
+        self.full_decks += o.full_decks;
+        self.sat_on_deck += o.sat_on_deck;
+        self.misframed += o.misframed;
     }
 }
 
@@ -861,6 +961,66 @@ fn hull_gap(kind: &VehicleKind, pose: Pose, at: Vec3f) -> f32 {
         .fold(f32::INFINITY, f32::min)
 }
 
+/// How far a point of a deck's plane is from a convex outline, by the soak's
+/// own reading: to the nearest point of its edge, negative inside.
+fn outline_gap(corners: &[P2], x: f32, z: f32) -> f32 {
+    let (mut near, mut inside) = (f32::INFINITY, true);
+    for (k, a) in corners.iter().enumerate() {
+        let b = corners[(k + 1) % corners.len()];
+        let (ex, ez) = (b.x - a.x, b.z - a.z);
+        let (px, pz) = (x - a.x, z - a.z);
+        inside &= ex * pz - ez * px >= 0.0;
+        let along = ((px * ex + pz * ez) / (ex * ex + ez * ez)).clamp(0.0, 1.0);
+        near = near.min((px - ex * along).hypot(pz - ez * along));
+    }
+    if inside {
+        -near
+    } else {
+        near
+    }
+}
+
+/// What is wrong with where a body is on a deck, by the soak's own reading of
+/// the design; `None` when nothing is: its circle inside the outline, its
+/// feet on or over the floor, its head under the kind's top, and none of it
+/// in anything that stands there (what it may stand on stops it only from
+/// more than a step below its top on foot, or from under its top in the air,
+/// where what was a step up from the floor it jumped off is still none;
+/// anything else stops it at every height its head reaches).
+fn wrong_on_deck(kind: &VehicleKind, deck: &Deck, body: &OnDeck) -> Option<String> {
+    let (x, y, z) = (body.pos.x, body.pos.y, body.pos.z);
+    let edge = -outline_gap(&deck.outline, x, z);
+    if !(edge >= BODY_RADIUS - 3e-3) {
+        return Some(format!("{edge:.4} m inside the outline"));
+    }
+    if !(y >= deck.floor - EPS) {
+        return Some(format!("under the floor ({})", deck.floor));
+    }
+    if !(y + BODY_HEIGHT <= kind.top + EPS) {
+        return Some(format!("its head over the kind's top ({})", kind.top));
+    }
+    let v = body.vertical;
+    let lift = if !v.airborne {
+        STEP_UP
+    } else if y >= v.from_y {
+        (v.from_y + STEP_UP - y).max(0.0)
+    } else {
+        0.0
+    };
+    for p in deck.standing() {
+        let floor = p.flags & FLAG_STAND != 0;
+        let meets = y + BODY_HEIGHT > p.base + EPS && (!floor || y < p.top - lift - EPS);
+        let gap = outline_gap(&p.corners, x, z);
+        if meets && !(gap >= BODY_RADIUS - 3e-3) {
+            return Some(format!(
+                "{gap:.4} m off something from {} to {} that stands there",
+                p.base, p.top
+            ));
+        }
+    }
+    None
+}
+
 /// Whether a body may be set down at `p`, by the soak's own reading of the
 /// design: on the ground, dry, bare (no standable top over the ground
 /// there), room for a body, and ground a foot reaches from the town.
@@ -1026,10 +1186,24 @@ struct VehicleWas {
     speed_now: f32,
 }
 
+/// What a player sends along with their course: whether they jump on the
+/// way, and whether their Moves are made for a place they are not in.
+#[derive(Clone, Copy, Default)]
+struct Habit {
+    jumps: bool,
+    misframed: bool,
+}
+
 /// A player as they were at some point of a tick.
 #[derive(Clone, Copy)]
 struct ClientWas {
+    /// The vehicle and seat (`ON_DECK` on its deck).
     aboard: Option<(EntityId, u8)>,
+    /// Where on a deck, for one who is on one.
+    deck: Option<OnDeck>,
+    /// What their last Move asked of a deck: a pace (1 a full run), a jump.
+    pace: f32,
+    wants_jump: bool,
     pos: Vec3f,
     hp: f32,
     alive: bool,
@@ -1055,6 +1229,7 @@ struct Voyage {
     /// What each player keeps sending: a direction, a facing, and for how
     /// many more ticks.
     course: [Option<(Vec3, f32, u32)>; N],
+    habit: [Habit; N],
     /// A mission flown instead of the course, while its player is at a helm.
     mission: [Option<Mission>; N],
     /// What this tick's messages asked of the vehicle step.
@@ -1120,8 +1295,8 @@ impl Voyage {
         for id in self.vehicle_ids() {
             if let Some(v) = self.vehicles.get(&id) {
                 out += &format!(
-                    "\n  vehicle {id} ({}) of {} at {:?}, seats {:?}, set-down {:?}",
-                    v.kind.id, v.owner, v.pose, v.seats, v.set_down
+                    "\n  vehicle {id} ({}) of {} at {:?}, seats {:?}, on deck {:?}, set-down {:?}",
+                    v.kind.id, v.owner, v.pose, v.seats, v.walkers, v.set_down
                 );
             }
         }
@@ -1131,7 +1306,7 @@ impl Voyage {
                     "\n  player {cid} at {:?}, hp {}, aboard {:?}",
                     c.pos,
                     c.hp,
-                    c.aboard.map(|a| (a.vehicle, a.seat))
+                    c.aboard.map(|a| (a.vehicle, a.place))
                 );
             }
         }
@@ -1171,15 +1346,37 @@ impl Voyage {
             return;
         };
         let at = conn.pos;
-        let aboard = conn.aboard.map(|a| (a.vehicle, a.seat));
-        let no_seat_for_it = matches!(
+        let aboard = conn.aboard.map(|a| (a.vehicle, a.told_as()));
+        let sat = conn.is_sitting;
+        // A Move made for a place this body is not in, and what must not
+        // change for it.
+        let facings = |c: &PerConnection| {
+            let on_deck = c.aboard.as_ref().and_then(Aboard::on_deck);
+            (c.yaw, on_deck.map(|d| d.yaw), c.jump_wanted)
+        };
+        let misframed = match &msg {
+            ClientWorldMsg::Move {
+                frame,
+                direction: d,
+                yaw,
+                ..
+            } => {
+                // (The dead's Moves, and ones with a number that is none, are
+                // dropped before anything is read of them.)
+                let read =
+                    !conn.death_processed && [d.x, d.y, d.z, *yaw].iter().all(|v| v.is_finite());
+                (read && *frame != conn.move_frame()).then(|| facings(conn))
+            }
+            _ => None,
+        };
+        let sits = matches!(msg, ClientWorldMsg::Sit);
+        let no_place_for_it = matches!(
             msg,
             ClientWorldMsg::DropItem { .. }
                 | ClientWorldMsg::LootItem { .. }
                 | ClientWorldMsg::LootAll { .. }
                 | ClientWorldMsg::LootToCursor { .. }
                 | ClientWorldMsg::BindAtCurrentLocation
-                | ClientWorldMsg::Sit
                 | ClientWorldMsg::Attack { .. }
                 | ClientWorldMsg::CastStartBroadcast { .. }
                 | ClientWorldMsg::CastSpell { .. }
@@ -1195,18 +1392,40 @@ impl Voyage {
             "a message moved player {cid} from {at:?} to {pos:?}"
         );
         assert_eq!(
-            conn.aboard.map(|a| (a.vehicle, a.seat)),
+            conn.aboard.map(|a| (a.vehicle, a.told_as())),
             aboard,
             "a message changed player {cid}'s seat"
         );
+        if let Some(before) = misframed {
+            let d = conn.latest_direction;
+            assert!(
+                d.x == 0.0 && d.y == 0.0 && d.z == 0.0 && facings(conn) == before,
+                "a Move made for another place asked player {cid} for {d:?} and a facing"
+            );
+            if aboard.is_some() {
+                self.report.misframed += 1;
+            }
+        }
         if let Some((_, seat)) = aboard {
             assert!(!conn.is_flying(), "player {cid} took off from a seat");
-            assert!(!conn.is_sitting, "player {cid} sat down in a seat");
+            assert!(
+                seat == ON_DECK || !conn.is_sitting,
+                "player {cid} sat down in a seat"
+            );
+            assert!(
+                !(sits && seat == ON_DECK) || conn.is_sitting,
+                "player {cid} could not sit down on a deck"
+            );
             let d = conn.latest_direction;
             if seat == HELM {
                 assert!(
                     d.length() <= 1.0 + 1e-5,
                     "a helm's direction of {d:?} was stored"
+                );
+            } else if seat == ON_DECK {
+                assert!(
+                    d.length() <= 1.0 + 1e-5 && d.y == 0.0,
+                    "a walker's direction of {d:?} was stored"
                 );
             } else {
                 assert!(
@@ -1214,7 +1433,8 @@ impl Voyage {
                     "a passenger's direction of {d:?} was stored"
                 );
             }
-            if no_seat_for_it {
+            if no_place_for_it || (sits && seat != ON_DECK) {
+                assert_eq!(conn.is_sitting, sat);
                 assert!(
                     matches!(outcome, handlers::Outcome::Continue),
                     "a seat let something through that it refuses"
@@ -1292,7 +1512,10 @@ impl Voyage {
                 (
                     *cid,
                     ClientWas {
-                        aboard: c.aboard.map(|a| (a.vehicle, a.seat)),
+                        aboard: c.aboard.map(|a| (a.vehicle, a.told_as())),
+                        deck: c.aboard.as_ref().and_then(Aboard::on_deck).copied(),
+                        pace: c.latest_direction.length(),
+                        wants_jump: c.jump_wanted,
                         pos: c.pos,
                         hp: c.hp,
                         alive: c.hp > 0.0 && !c.death_processed,
@@ -1371,7 +1594,7 @@ impl Voyage {
                 continue;
             };
             let who = idx(cid);
-            let now_aboard = conn.aboard.map(|a| (a.vehicle, a.seat));
+            let now_aboard = conn.aboard.map(|a| (a.vehicle, a.told_as()));
             match (was.aboard, now_aboard) {
                 (None, None) => {}
                 (Some(a), Some(b)) if a == b => {}
@@ -1516,11 +1739,47 @@ impl Voyage {
                             if was.swimming {
                                 self.report.swam_aboard += 1;
                             }
+                            if let Some(deck) = &v.kind.deck {
+                                // Up the nearest gangway onto the deck, or, for
+                                // its owner, to a free helm.
+                                match conn.aboard.map(|a| a.place) {
+                                    Some(Place::Deck(body)) => {
+                                        let far = |g: P2| {
+                                            let (x, z) = circle_at(vehicle.pose, g.x, g.z);
+                                            (x - was.pos.x).hypot(z - was.pos.z)
+                                        };
+                                        let nearest = deck
+                                            .gangways
+                                            .iter()
+                                            .map(|g| far(g.ground))
+                                            .fold(f32::INFINITY, f32::min);
+                                        assert!(
+                                            deck.gangways.iter().any(|g| {
+                                                (body.pos.x - g.deck.x).abs() <= EPS
+                                                    && (body.pos.z - g.deck.z).abs() <= EPS
+                                                    && far(g.ground) <= nearest + EPS
+                                            }) && body.pos.y == deck.floor
+                                                && !body.vertical.airborne,
+                                            "player {cid} came aboard at {:?}, by no gangway \
+                                             nearest them, {}",
+                                            body.pos,
+                                            self.what()
+                                        );
+                                        self.report.came_aboard += 1;
+                                    }
+                                    _ => assert!(
+                                        seat == HELM && cid == vehicle.owner,
+                                        "player {cid} took seat {seat} of a vehicle with a deck \
+                                         from the ground, {}",
+                                        self.what()
+                                    ),
+                                }
+                            }
                         }
                     }
                     changed.push(who);
                 }
-                (Some((v0, _)), Some((v1, _))) => {
+                (Some((v0, s0)), Some((v1, s1))) => {
                     assert!(
                         v0 == v1,
                         "player {cid} went from one vehicle to another without the ground, {}",
@@ -1533,6 +1792,33 @@ impl Voyage {
                     );
                     self.report.seat_moves += 1;
                     changed.push(who);
+                    let kind = self.vehicles.get(&v1).map(|v| v.kind);
+                    if let Some(kind) = kind.filter(|k| k.deck.is_some()) {
+                        // A seat is taken from beside it, and got up out of
+                        // where it is.
+                        let seat = |n: u8| kind.seats.get(n as usize).copied();
+                        let stood = match was.deck {
+                            Some(body) => Some((body.pos.x, body.pos.z)),
+                            None => seat(s0).map(|s| (s.x, s.z)),
+                        };
+                        let (Some((x, z)), Some(aboard)) = (stood, conn.aboard) else {
+                            panic!("player {cid} was in no place aboard, {}", self.what());
+                        };
+                        let (to, reach) = match aboard.place {
+                            Place::Seat(n) => (seat(n).map(|s| (s.x, s.z)), SEAT_REACH),
+                            Place::Deck(body) => (Some((body.pos.x, body.pos.z)), 0.0),
+                        };
+                        assert!(
+                            to.is_some_and(|(tx, tz)| (tx - x).hypot(tz - z) <= reach + EPS),
+                            "player {cid} went from ({x}, {z}) to {to:?} on a deck, {}",
+                            self.what()
+                        );
+                        if s1 == ON_DECK {
+                            self.report.got_up += 1;
+                        } else if s0 == ON_DECK {
+                            self.report.sat_down += 1;
+                        }
+                    }
                 }
                 (Some((vid, _)), None) => {
                     let Some(v) = was_v.get(&vid) else {
@@ -1551,13 +1837,60 @@ impl Voyage {
                             "player {cid} left a seat nobody asked them out of, {}",
                             self.what()
                         );
+                        if v.kind.medium == Medium::Air {
+                            assert!(
+                                height <= VEHICLE_LAND_HEIGHT + EPS,
+                                "player {cid} got off {height:.2} m up, {}",
+                                self.what()
+                            );
+                        }
+                        // Down the nearest gangway (from where they were
+                        // aboard) whose foot is a place for a body in reach
+                        // of the hull; under its middle where none is.
+                        let stood = match (was.deck, was.aboard) {
+                            (Some(body), _) => P2::of(body.pos),
+                            (None, Some((_, n))) => v
+                                .kind
+                                .seats
+                                .get(n as usize)
+                                .map_or(P2::new(0.0, 0.0), |s| P2::new(s.x, s.z)),
+                            _ => P2::new(0.0, 0.0),
+                        };
+                        let mut gangways = v
+                            .kind
+                            .deck
+                            .as_ref()
+                            .map(|d| d.gangways.clone())
+                            .unwrap_or_default();
+                        gangways.sort_by(|a, b| {
+                            a.deck.dist_to(stood).total_cmp(&b.deck.dist_to(stood))
+                        });
+                        let foot = gangways.iter().find_map(|g| {
+                            let (x, z) = circle_at(v.pose, g.ground.x, g.ground.z);
+                            let at = match v.kind.medium {
+                                Medium::Air => Vec3f {
+                                    x,
+                                    y: terrain.ground(x, z),
+                                    z,
+                                },
+                                Medium::Water => water_spot_at(terrain, x, z)?,
+                            };
+                            (fits(terrain, v.kind.medium, at)
+                                && rules::in_boarding_reach(terrain, v.kind, v.pose, at))
+                            .then_some(at)
+                        });
+                        if foot.is_some() {
+                            self.report.by_gangway += 1;
+                        }
                         match v.kind.medium {
+                            _ if foot.is_some() => {
+                                let at = foot.unwrap_or(v.pose.pos);
+                                self.judge_set_down(cid, at, "by a gangway", v.kind.medium);
+                                if v.kind.medium == Medium::Water {
+                                    self.report.into_the_water += 1;
+                                }
+                            }
                             Medium::Air => {
-                                assert!(
-                                    height <= VEHICLE_LAND_HEIGHT + EPS,
-                                    "player {cid} got off {height:.2} m up, {}",
-                                    self.what()
-                                );
                                 self.judge_set_down(cid, v.pose.pos, "got off", Medium::Air);
                             }
                             Medium::Water => {
@@ -1652,7 +1985,7 @@ impl Voyage {
             let (Some(mid), Some(conn)) = (mid_c.get(&cid), self.connections.get(&cid)) else {
                 continue;
             };
-            let now_aboard = conn.aboard.map(|a| (a.vehicle, a.seat));
+            let now_aboard = conn.aboard.map(|a| (a.vehicle, a.told_as()));
             match (mid.aboard, now_aboard) {
                 (a, b) if a == b => {}
                 (Some((vid, _)), None) => {
@@ -1813,12 +2146,36 @@ impl Voyage {
                     assert!(
                         self.connections
                             .get(cid)
-                            .is_some_and(|c| c.aboard.map(|a| (a.vehicle, a.seat as usize))
+                            .is_some_and(|c| c.aboard.map(|a| (a.vehicle, a.told_as() as usize))
                                 == Some((*vid, n))),
                         "seat {n} of vehicle {vid} holds player {cid}, who is not in it, {}",
                         self.what()
                     );
                 }
+            }
+            // And its deck; and it carries no more than its kind may.
+            for (n, cid) in vehicle.walkers.iter().enumerate() {
+                assert!(
+                    kind.deck.is_some()
+                        && !vehicle.walkers[..n].contains(cid)
+                        && self
+                            .connections
+                            .get(cid)
+                            .is_some_and(|c| c.aboard.map(|a| (a.vehicle, a.told_as()))
+                                == Some((*vid, ON_DECK))),
+                    "vehicle {vid} has player {cid} on its deck, who is not there, {}",
+                    self.what()
+                );
+            }
+            let carried = vehicle.occupants().count();
+            assert!(
+                carried <= kind.capacity(),
+                "vehicle {vid} carries {carried} and may carry {}, {}",
+                kind.capacity(),
+                self.what()
+            );
+            if kind.deck.is_some() && carried == kind.capacity() {
+                self.report.full_decks += 1;
             }
             let occupied = self
                 .connections
@@ -2118,27 +2475,115 @@ impl Voyage {
                     self.what()
                 );
             };
-            assert!(
-                vehicle.seats.get(a.seat as usize) == Some(&Some(cid)),
-                "player {cid} is in a seat that does not hold them, {}",
-                self.what()
-            );
-            let Some(seat) = vehicle.kind.seats.get(a.seat as usize) else {
-                panic!("player {cid} is in a seat the kind has not got");
+            let local = match a.place {
+                Place::Seat(n) => {
+                    assert!(
+                        vehicle.seats.get(n as usize) == Some(&Some(cid)),
+                        "player {cid} is in a seat that does not hold them, {}",
+                        self.what()
+                    );
+                    let Some(seat) = vehicle.kind.seats.get(n as usize) else {
+                        panic!("player {cid} is in a seat the kind has not got");
+                    };
+                    assert!(
+                        !conn.is_sitting,
+                        "player {cid} sits on the floor in a seat, {}",
+                        self.what()
+                    );
+                    (seat.x, seat.y, seat.z)
+                }
+                Place::Deck(body) => {
+                    let Some(deck) = &vehicle.kind.deck else {
+                        panic!("player {cid} is on a deck the kind has not got");
+                    };
+                    assert!(
+                        vehicle.walkers.contains(&cid),
+                        "player {cid} is on a deck that does not hold them, {}",
+                        self.what()
+                    );
+                    if let Some(wrong) = wrong_on_deck(vehicle.kind, deck, &body) {
+                        panic!(
+                            "player {cid} is at {body:?} on a deck: {wrong}, {}",
+                            self.what()
+                        );
+                    }
+                    let facing = rules::wrap_angle(vehicle.pose.yaw + body.yaw - conn.yaw);
+                    assert!(
+                        facing.abs() <= 1e-3,
+                        "player {cid} faces {} in the world and {} on a deck that heads {}, {}",
+                        conn.yaw,
+                        body.yaw,
+                        vehicle.pose.yaw,
+                        self.what()
+                    );
+                    if conn.is_sitting {
+                        self.report.sat_on_deck += 1;
+                    }
+                    if !body.vertical.airborne && body.pos.y > deck.floor + EPS {
+                        self.report.on_a_top += 1;
+                    }
+                    // How it went there, from where the step found it.
+                    let was = mid_c
+                        .get(&cid)
+                        .filter(|c| c.aboard == Some((a.vehicle, ON_DECK)));
+                    if let Some((mid, from)) = was.and_then(|c| Some((c, c.deck?))) {
+                        let flat = (body.pos.x - from.pos.x).hypot(body.pos.z - from.pos.z);
+                        let rise = body.pos.y - from.pos.y;
+                        let asked = if mid.fresh {
+                            mid.pace * RUN_SPEED * dt
+                        } else {
+                            0.0
+                        };
+                        assert!(
+                            flat <= asked * PIECE_STRETCH + EPS,
+                            "player {cid} went {flat:.3} m on a deck in a tick, asked for \
+                             {asked:.3}, from {from:?} to {body:?}, {}",
+                            self.what()
+                        );
+                        assert!(
+                            (-0.7..=STEP_UP + EPS).contains(&rise),
+                            "player {cid} went {rise:.3} m up on a deck in a tick, from \
+                             {from:?} to {body:?}, {}",
+                            self.what()
+                        );
+                        if body.vertical.airborne && !from.vertical.airborne && rise > 0.0 {
+                            assert!(
+                                mid.wants_jump,
+                                "player {cid} jumped on a deck from {from:?}, unasked, {}",
+                                self.what()
+                            );
+                            self.report.deck_jumps += 1;
+                        }
+                        if flat > 1e-4 {
+                            self.report.walked += 1;
+                            let under_way = mid_v.get(&a.vehicle).is_some_and(|v| {
+                                v.pose.pos.distance_to(vehicle.pose.pos) > 1e-4
+                                    || (v.pose.yaw - vehicle.pose.yaw).abs() > 1e-4
+                            });
+                            if under_way {
+                                self.report.walked_under_way += 1;
+                            }
+                        }
+                        if asked > 0.01 && flat < asked * 0.5 {
+                            self.report.deck_held += 1;
+                        }
+                    }
+                    (body.pos.x, body.pos.y, body.pos.z)
+                }
             };
-            let (x, z) = circle_at(vehicle.pose, seat.x, seat.z);
-            let y = vehicle.pose.pos.y + seat.y;
+            let (x, z) = circle_at(vehicle.pose, local.0, local.2);
+            let y = vehicle.pose.pos.y + local.1;
             assert!(
                 (conn.pos.x - x).abs() <= 1e-3
                     && (conn.pos.y - y).abs() <= 1e-3
                     && (conn.pos.z - z).abs() <= 1e-3,
-                "player {cid} is at {:?}, not in their seat at ({x}, {y}, {z}), {}",
+                "player {cid} is at {:?}, not at their place aboard at ({x}, {y}, {z}), {}",
                 conn.pos,
                 self.what()
             );
             assert!(
-                !conn.vertical.airborne && !conn.swimming && !conn.is_sitting && !conn.is_flying(),
-                "player {cid} falls, swims, sits or flies in a seat, {}",
+                !conn.vertical.airborne && !conn.swimming && !conn.is_flying(),
+                "player {cid} falls, swims or flies aboard, {}",
                 self.what()
             );
             assert!(conn.untouchable());
@@ -2187,14 +2632,27 @@ impl Voyage {
             };
             self.sequence[who] += 1;
             let sequence = self.sequence[who];
+            let own = self
+                .connections
+                .get(&cid)
+                .map_or(MoveFrame::World, PerConnection::move_frame);
+            let frame = match (self.habit[who].misframed, own) {
+                (false, own) => own,
+                (true, MoveFrame::World) => MoveFrame::Seat,
+                (true, MoveFrame::Seat) => MoveFrame::Deck,
+                (true, MoveFrame::Deck) => MoveFrame::World,
+            };
             self.hear(
                 cid,
                 ClientWorldMsg::Move {
                     sequence,
                     direction,
-                    jumping: false,
+                    // (The flag's rising edge asks for a jump: one every
+                    // sixteen ticks, about as often as one can be taken.)
+                    jumping: self.habit[who].jumps && self.tick.is_multiple_of(16),
                     yaw,
                     crouching: false,
+                    frame,
                 },
             );
         }
@@ -2377,7 +2835,7 @@ impl Voyage {
             .connections
             .get(&WHO[who])
             .and_then(|c| c.aboard)
-            .filter(|a| a.seat == HELM)
+            .filter(|a| a.seat() == Some(HELM))
             .and_then(|a| self.vehicles.get(&a.vehicle))
         else {
             return Ok(None);
@@ -2549,7 +3007,7 @@ impl Voyage {
                 .connections
                 .get(&WHO[who])?
                 .aboard
-                .filter(|a| a.seat == HELM)?;
+                .filter(|a| a.seat() == Some(HELM))?;
             let vehicle = self.vehicles.get(&a.vehicle)?;
             let left = mission.ticks.checked_sub(1)?;
             let pose = vehicle.pose;
@@ -2831,16 +3289,27 @@ impl Voyage {
     }
 }
 
+/// Whether a course is run with jumps, and with Moves made for a place their
+/// sender is not in.
+fn draw_habit(u: &mut arbitrary::Unstructured) -> arbitrary::Result<Habit> {
+    Ok(Habit {
+        jumps: u.ratio(1u8, 3u8)?,
+        misframed: u.ratio(1u8, 16u8)?,
+    })
+}
+
 fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()> {
     while v.tick < MAX_VOYAGE_TICKS {
         let who = u.int_in_range(0..=N - 1)?;
         let cid = WHO[who];
-        match u.int_in_range(0..=29u8)? {
+        match u.int_in_range(0..=33u8)? {
             // Steer for a while: a helm's flies its vehicle, a walker's
-            // walks, a passenger's does nothing.
+            // walks (on the ground or on a deck), a passenger's does
+            // nothing.
             0..=5 => {
                 let (direction, yaw) = draw_steer(u)?;
                 v.course[who] = Some((direction, yaw, u.int_in_range(1..=60u32)?));
+                v.habit[who] = draw_habit(u)?;
                 v.mission[who] = None;
             }
             // A mission for a helm (above); a course for anyone else.
@@ -2881,11 +3350,7 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
                 let with_room: Vec<EntityId> = ids
                     .iter()
                     .copied()
-                    .filter(|id| {
-                        v.vehicles
-                            .get(id)
-                            .is_some_and(|veh| veh.seats.iter().any(Option::is_none))
-                    })
+                    .filter(|id| v.vehicles.get(id).is_some_and(|veh| !veh.is_full()))
                     .collect();
                 let vehicle = if ids.is_empty() || u.ratio(1u8, 8u8)? {
                     *u.choose(&[VEHICLE_ID_BASE + 5, 0, 2, u64::MAX])?
@@ -2929,7 +3394,8 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
                         _ => {}
                     }
                 }
-                let seat = *u.choose(&[ANY_SEAT, ANY_SEAT, ANY_SEAT, 0, 1, 2, 3, 7, 200])?;
+                let seat =
+                    *u.choose(&[ANY_SEAT, ANY_SEAT, ANY_SEAT, 0, 1, 2, 3, 7, ON_DECK, 200])?;
                 v.hear(cid, ClientWorldMsg::Board { vehicle, seat });
                 if u.ratio(1u8, 30u8)? {
                     v.strike_down(who);
@@ -3058,7 +3524,10 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
             // The slow barge at a wall of water it cannot climb in a tick
             // (the long soak's find of 2026-12-15): summoned under its owner
             // on foot, flown up and across to over the lower water, set down
-            // on it and pushed level at the wall.
+            // on it and pushed level at the wall. Flown to its end here (the
+            // others going on with what they were at): it takes a few hundred
+            // ticks, which the next things drawn for this player would cut
+            // short nearly every time.
             29 => {
                 let barge = soak_kinds().iter().find(|k| k.id == "soak_barge");
                 let on_foot = v
@@ -3077,9 +3546,95 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
                                 ..mission
                             });
                             v.course[who] = None;
+                            v.habit[who] = Habit::default();
+                            while v.mission[who].is_some() && v.tick < MAX_VOYAGE_TICKS {
+                                v.tick_once();
+                            }
                         }
                     }
                 }
+            }
+            // A party on a deck: a vehicle with one is summoned under this
+            // player (the boat on the water, brought to it first), the
+            // others on foot are brought beside it and come aboard, and each
+            // of them sets off across the deck while its owner steers it.
+            30 | 31 => {
+                let decked: Vec<&'static VehicleKind> =
+                    soak_kinds().iter().filter(|k| k.deck.is_some()).collect();
+                if decked.is_empty() {
+                    continue;
+                }
+                let kind = decked[u.choose_index(decked.len())?];
+                let on_foot = |v: &Voyage, c: &ClientId| {
+                    v.connections.get(c).is_some_and(|c| c.aboard.is_none())
+                };
+                if kind.medium == Medium::Water && on_foot(v, &cid) {
+                    v.port_to_water(u, who)?;
+                }
+                v.soak_summons.push((cid, kind));
+                let (direction, yaw) = draw_steer(u)?;
+                v.course[who] = Some((direction, yaw, u.int_in_range(20..=60u32)?));
+                v.habit[who] = Habit::default();
+                v.mission[who] = None;
+                v.tick_once();
+                let ship = v
+                    .vehicles
+                    .values()
+                    .find(|veh| veh.owner == cid && veh.kind.deck.is_some())
+                    .map(|veh| (veh.id, veh.kind, veh.pose));
+                if let Some((vehicle, kind, pose)) = ship {
+                    let feet: Vec<(f32, f32)> = kind
+                        .deck
+                        .iter()
+                        .flat_map(|d| d.gangways.iter())
+                        .map(|g| circle_at(pose, g.ground.x, g.ground.z))
+                        .collect();
+                    for (other, guest) in WHO.into_iter().enumerate() {
+                        if !on_foot(v, &guest) || feet.is_empty() || u.ratio(1u8, 4u8)? {
+                            continue;
+                        }
+                        v.port(other, feet[u.choose_index(feet.len())?]);
+                        v.hear(
+                            guest,
+                            ClientWorldMsg::Board {
+                                vehicle,
+                                seat: *u.choose(&[ANY_SEAT, ON_DECK])?,
+                            },
+                        );
+                        let (direction, yaw) = draw_steer(u)?;
+                        v.course[other] = Some((direction, yaw, u.int_in_range(10..=60u32)?));
+                        v.habit[other] = draw_habit(u)?;
+                        v.mission[other] = None;
+                    }
+                }
+            }
+            // Another place aboard: up out of a seat, or into one near; or,
+            // on a deck, down on it for a while.
+            32 | 33 => {
+                let vehicle = v
+                    .connections
+                    .get(&cid)
+                    .and_then(|c| c.aboard)
+                    .map(|a| a.vehicle);
+                let on_deck = v
+                    .connections
+                    .get(&cid)
+                    .and_then(|c| c.aboard)
+                    .is_some_and(|a| a.on_deck().is_some());
+                if on_deck && u.ratio(1u8, 3u8)? {
+                    v.course[who] = None;
+                    v.mission[who] = None;
+                    v.hear(cid, ClientWorldMsg::Sit);
+                    v.tick_once();
+                    continue;
+                }
+                if let Some(vehicle) = vehicle {
+                    let seat = *u.choose(&[ON_DECK, ON_DECK, ANY_SEAT, ANY_SEAT, 0, 1])?;
+                    v.hear(cid, ClientWorldMsg::Board { vehicle, seat });
+                }
+                let (direction, yaw) = draw_steer(u)?;
+                v.course[who] = Some((direction, yaw, u.int_in_range(1..=60u32)?));
+                v.habit[who] = draw_habit(u)?;
             }
             // The fast boat: launched at the water and, three times in four,
             // rowed off at once flat out (its step tested in pieces all the
@@ -3199,6 +3754,7 @@ pub fn vehicle_voyage(data: &[u8]) -> VoyageReport {
         mob: mob_id,
         sequence: [0; N],
         course: [None; N],
+        habit: [Habit::default(); N],
         mission: [None; N],
         requests: Vec::new(),
         asked_off: [false; N],
@@ -3238,14 +3794,14 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// The soak's own four kinds pass the table's load rules (a kind that
+    /// The soak's own six kinds pass the table's load rules (a kind that
     /// did not would never be flown, and the soak would say nothing).
     #[test]
     fn the_soaks_own_kinds_load() {
         let kinds = super::soak_kinds();
         assert_eq!(
             kinds.len(),
-            4,
+            6,
             "{:?}",
             crate::world::vehicles::parse(super::SOAK_KINDS)
         );
@@ -3304,7 +3860,9 @@ mod tests {
         // wall of water; nor if no boat was launched, rowed, carried by a
         // river, held, swum to and left into the water, rowed further than
         // one piece of its step, or rowed beside a step in the water and
-        // beside something standing in it. (About a third of what
+        // beside something standing in it; nor if no deck was come aboard
+        // of, walked under way, jumped, sat and crowded on, held anyone,
+        // or was left by a gangway. (About a third of what
         // four hundred voyages do: a change to what a voyage draws moves
         // every count, some by half.)
         let enough = total.ticks > 300_000
@@ -3331,7 +3889,7 @@ mod tests {
             && total.turned_away > 700
             && total.rammed > 1_000
             && total.perched > 180
-            && total.skimmed > 29
+            && total.skimmed > 40
             && total.across > 70
             && total.struck > 90
             && total.launches > 100
@@ -3343,7 +3901,19 @@ mod tests {
             && total.into_the_water > 50
             && total.long_rows > 800
             && total.by_a_step > 170
-            && total.by_a_pile > 500;
+            && total.by_a_pile > 500
+            && total.came_aboard > 110
+            && total.got_up > 10
+            && total.sat_down > 7
+            && total.by_gangway > 30
+            && total.walked > 3_000
+            && total.walked_under_way > 1_200
+            && total.deck_held > 2_500
+            && total.on_a_top > 700
+            && total.deck_jumps > 90
+            && total.full_decks > 1_500
+            && total.sat_on_deck > 60
+            && total.misframed > 5_000;
         assert!(
             enough,
             "the voyages did not go where the rules bite: {total:?}"

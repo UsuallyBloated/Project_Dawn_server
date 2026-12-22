@@ -423,9 +423,9 @@ pub enum Outcome {
         requester: ClientId,
         height: f32,
     },
-    /// Vehicles: take a seat on `vehicle` (`seat` may be `ANY_SEAT`), or
-    /// move to another seat of the one already boarded. `tick/vehicles.rs`
-    /// decides, where the vehicles and the enemies are.
+    /// Vehicles: go aboard `vehicle` (`seat` may be `ANY_SEAT`), or to another
+    /// seat, or the deck (`ON_DECK`), of the one already boarded.
+    /// `tick/vehicles.rs` decides, where the vehicles and the enemies are.
     BoardIntent {
         requester: ClientId,
         vehicle: protocol::world::EntityId,
@@ -540,10 +540,10 @@ pub const MAX_FLING_HEIGHT: f32 = 100.0;
 pub const FLYING_REFUSAL: &str = "You cannot do that while flying.";
 
 /// The refusal anyone aboard a vehicle gets for a swing, a cast, a skill, a
-/// `/pet attack`, a drop, a loot, a bind or a seat on the floor: nobody
-/// fights from a vehicle or leaves anything from one (the client repo's
-/// docs/design/vehicles.md, sections 3.7 and 3.8). The client refuses first
-/// with the same words.
+/// `/pet attack`, a drop, a loot or a bind, and anyone in a seat for a `Sit`:
+/// nobody fights from a vehicle or leaves anything from one (the client
+/// repo's docs/design/vehicles.md, sections 3.7 and 3.8). The client refuses
+/// first with the same words.
 pub const ABOARD_REFUSAL: &str = "You cannot do that while aboard.";
 
 /// The speed a `GmCommand` `fly` argument asks for: `Some(None)` to land,
@@ -745,24 +745,26 @@ pub fn handle_message(
         }
     }
     // ── The aboard gate (vehicles, the design's section 3.7) ─────────────
-    // What would leave something behind from a seat, or take something from
-    // one: a dropped bag lands under the dropper (from an airship, on a
-    // perch or the mountains), a bind would be a position in a seat, loot
-    // would be had from where nothing can answer, and a seat is a seat
-    // already. The GM's fling and `fly` are refused in their own arms.
-    if conn.aboard.is_some()
-        && matches!(
-            msg,
+    // What would leave something behind from aboard, or take something from
+    // there: a dropped bag lands under the dropper (from an airship, on a
+    // perch or the mountains), a bind would be a position in the air, and
+    // loot would be had from where nothing can answer. A seat is a seat
+    // already; on a deck a body sits down as it does on the ground. The GM's
+    // fling and `fly` are refused in their own arms.
+    if let Some(aboard) = &conn.aboard {
+        let refused = match msg {
             ClientWorldMsg::DropItem { .. }
-                | ClientWorldMsg::LootItem { .. }
-                | ClientWorldMsg::LootAll { .. }
-                | ClientWorldMsg::LootToCursor { .. }
-                | ClientWorldMsg::BindAtCurrentLocation
-                | ClientWorldMsg::Sit
-        )
-    {
-        send_refusal(server, client_id, ABOARD_REFUSAL);
-        return Outcome::Continue;
+            | ClientWorldMsg::LootItem { .. }
+            | ClientWorldMsg::LootAll { .. }
+            | ClientWorldMsg::LootToCursor { .. }
+            | ClientWorldMsg::BindAtCurrentLocation => true,
+            ClientWorldMsg::Sit => aboard.seat().is_some(),
+            _ => false,
+        };
+        if refused {
+            send_refusal(server, client_id, ABOARD_REFUSAL);
+            return Outcome::Continue;
+        }
     }
     match msg {
         ClientWorldMsg::Connect {
@@ -834,6 +836,7 @@ pub fn handle_message(
             jumping,
             yaw,
             crouching,
+            frame,
         } => {
             // Death lock: a dead player stays put. Without this you could walk
             // your corpse around during the respawn countdown, and worse, keep
@@ -870,6 +873,19 @@ pub fn handle_message(
             }
             conn.last_move_seq = sequence;
 
+            // A Move made for a place the body has left or has not reached
+            // (PD_W0035): the client learns of a seat taken or a deck left
+            // half a round trip after it happened, and its Moves of that
+            // long were made for where it was. Read here, a run along a quay
+            // would be a pull on a boat's helm, and a facing in the world a
+            // facing on a deck. The Move is heard (its sequence is
+            // acknowledged, the body's link is alive) and asks for nothing.
+            if frame != conn.move_frame() {
+                conn.latest_direction = Vec3f::ZERO;
+                conn.last_move_received = Some(now);
+                return Outcome::Continue;
+            }
+
             // Track 6 sub-task 4d — CC gating. Rooted or mezzed players
             // can't move; store a zero direction so the tick loop holds
             // their position. The sequence number still increments so
@@ -879,21 +895,29 @@ pub fn handle_message(
                 || super::buffs::is_stunned(&conn.active_buffs)
             {
                 Vec3f::ZERO
-            } else if conn.aboard.is_some() {
-                // Aboard a vehicle only the helm's Move means anything: it
-                // steers (the vertical too, for an air vehicle), a direction
-                // at most one long, since a vehicle flies at its kind's speed
-                // with no boost. A passenger's direction is nothing. The
-                // vehicle step decides where the vehicle goes.
-                if conn.at_helm() {
-                    Vec3f {
+            } else if let Some(aboard) = &conn.aboard {
+                match aboard.place {
+                    // The helm steers (the vertical too, for an air vehicle),
+                    // a direction at most one long, since a vehicle flies at
+                    // its kind's speed with no boost. The vehicle step
+                    // decides where the vehicle goes.
+                    super::connection::Place::Seat(super::vehicles::HELM) => Vec3f {
                         x: direction.x,
                         y: direction.y,
                         z: direction.z,
                     }
-                    .clamp_length(1.0)
-                } else {
-                    Vec3f::ZERO
+                    .clamp_length(1.0),
+                    // Any other seat goes nowhere.
+                    super::connection::Place::Seat(_) => Vec3f::ZERO,
+                    // On a deck, as on the ground: across it and no more, in
+                    // the deck's own frame. The walk on the deck
+                    // (`world/decks.rs`) decides where that leads.
+                    super::connection::Place::Deck(_) => Vec3f {
+                        x: direction.x,
+                        y: 0.0,
+                        z: direction.z,
+                    }
+                    .clamp_length(1.0),
                 }
             } else if conn.is_flying() {
                 // GM flight: the vertical is the flier's too (climb and
@@ -944,8 +968,13 @@ pub fn handle_message(
             // movement or combat, and a rooted player may still turn. Wrapped
             // into [-PI, PI) (an exact PI reads as -PI, the same facing), so a
             // forged huge value stays a facing and not a 1e30 in the database.
-            conn.yaw = (yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
-                - std::f32::consts::PI;
+            // On a deck it is the facing on the deck; the vehicle step works
+            // out the one in the world from it.
+            let facing = super::vehicles::wrap_angle(yaw);
+            match conn.aboard.as_mut().map(|a| &mut a.place) {
+                Some(super::connection::Place::Deck(body)) => body.yaw = facing,
+                _ => conn.yaw = facing,
+            }
             // The crouch (PD_W0033): cosmetic, read into the pose other
             // players are told (`PerConnection::pose`) and nothing else. The
             // crouch's slower walk is the client's shorter direction.
@@ -1919,11 +1948,13 @@ pub fn handle_message(
             // Memories allows it; the user, 2026-12-17): a caster meditates
             // in the water, and with Enduring Breath under it. The seated
             // body holds its depth, a current still carries it, and drowning
-            // stands it like any hit. (A seat aboard a vehicle is refused by
-            // the aboard gate above. A seat in a boat counts as sitting for
-            // `/camp`, and a camp from one saves the body in the water where
-            // the boat lies, afloat with the air it has: the same as quitting
-            // there, which is allowed.)
+            // stands it like any hit. (In a seat aboard a vehicle it is
+            // refused by the aboard gate above. A seat in a boat counts as
+            // sitting for `/camp`, and a camp from one saves the body in the
+            // water where the boat lies, afloat with the air it has: the same
+            // as quitting there, which is allowed. On a deck a body sits down
+            // like anywhere, for `/camp` and for a spell to memorize; it
+            // gives no seated regen there, `regen::sitting_bonus_applies`.)
             if !conn.is_sitting {
                 conn.sat_at = Some(now);
             }
@@ -2774,36 +2805,86 @@ pub fn send_entity_spawn(server: &mut RenetServer, recipient_id: ClientId, conn:
     if conn.pose_told != protocol::world::Pose::Standing {
         send_player_pose(server, &[recipient_id], conn.char_id as u64, conn.pose_told);
     }
-    // And someone aboard a vehicle is shown in their seat (vehicles): the
-    // seat every other viewer holds, after the spawn. The vehicle's own
-    // spawn went first (the caller's order; both are on the ordered channel).
-    if let Some((vehicle, seat)) = conn.aboard_told {
-        send_player_aboard(
-            server,
-            &[recipient_id],
-            conn.char_id as u64,
-            Some(vehicle),
-            seat,
-        );
+    // And someone aboard a vehicle is shown in their seat or on its deck
+    // (vehicles): the place every other viewer holds, after the spawn. The
+    // vehicle's own spawn went first (the caller's order; both are on the
+    // ordered channel).
+    if conn.aboard_told.is_some() {
+        send_player_aboard(server, &[recipient_id], conn);
     }
 }
 
-/// Which vehicle and seat a player is in (`vehicle` `None`: on foot again)
-/// to `recipients`: the player and the players who can see them.
-pub fn send_player_aboard(
-    server: &mut RenetServer,
-    recipients: &[ClientId],
-    id: u64,
-    vehicle: Option<protocol::world::EntityId>,
-    seat: u8,
-) {
+/// Which vehicle and seat a player was last recorded as told to be in
+/// (`PerConnection::aboard_told`; `None`: on foot again), and where they
+/// stand when that is on its deck, to `recipients`: the player and the
+/// players who can see them.
+pub fn send_player_aboard(server: &mut RenetServer, recipients: &[ClientId], conn: &PerConnection) {
     if recipients.is_empty() {
         return;
     }
-    let msg = ServerWorldMsg::PlayerAboard { id, vehicle, seat };
+    let (vehicle, seat) = conn.aboard_told.unzip();
+    let deck = conn
+        .aboard
+        .as_ref()
+        .filter(|_| seat == Some(protocol::world::ON_DECK))
+        .and_then(|a| a.on_deck());
+    let msg = ServerWorldMsg::PlayerAboard {
+        id: conn.char_id as u64,
+        vehicle,
+        seat: seat.unwrap_or(0),
+        deck_pos: deck.map_or(
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            |d| Vec3 {
+                x: d.pos.x,
+                y: d.pos.y,
+                z: d.pos.z,
+            },
+        ),
+        deck_yaw: deck.map_or(0.0, |d| d.yaw),
+    };
     let Some(bytes) = encode(&msg) else { return };
     for recipient in recipients {
         server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
+    }
+}
+
+/// Where a player on a vehicle's deck is, in the vehicle's frame, to
+/// `recipients` (nothing for a player who is not on one). On the position
+/// channel, like every other position: it may be lost, and the next one
+/// replaces it.
+pub fn send_passenger_position(
+    server: &mut RenetServer,
+    recipients: &[ClientId],
+    conn: &PerConnection,
+) {
+    let Some((vehicle, body)) = conn
+        .aboard
+        .as_ref()
+        .and_then(|a| Some((a.vehicle, a.on_deck()?)))
+    else {
+        return;
+    };
+    if recipients.is_empty() {
+        return;
+    }
+    let msg = ServerWorldMsg::PassengerPosition {
+        id: conn.char_id as u64,
+        vehicle,
+        deck_pos: Vec3 {
+            x: body.pos.x,
+            y: body.pos.y,
+            z: body.pos.z,
+        },
+        deck_yaw: body.yaw,
+        sequence: conn.last_move_seq,
+    };
+    let Some(bytes) = encode(&msg) else { return };
+    for recipient in recipients {
+        server.send_message(*recipient, CHANNEL_POSITION, bytes.clone());
     }
 }
 

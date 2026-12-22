@@ -1,30 +1,35 @@
 //! Vehicles in the world (the client repo's docs/design/vehicles.md, slices
-//! 1a and 1b: seats, in the air and on the water). Three steps of the tick:
+//! 1a to 1c: seats, in the air and on the water, and decks to walk on). Three
+//! steps of the tick:
 //!
 //! - `apply_requests` (step 4hh-vehicle, after the consumables, where a
 //!   deed's use is queued): a deed summons its vehicle or puts it away, a
-//!   player takes a seat, changes seat or leaves;
-//! - `run_vehicles` (step 4z, just before the movement step): seats and
-//!   bodies are made to agree, a vehicle whose owner or deed is gone or that
-//!   stood empty too long ends, each driven vehicle takes its step
-//!   (`world/vehicles.rs`, `step`), and everyone aboard is put where their
-//!   seat is;
+//!   player goes aboard, changes place aboard or leaves;
+//! - `run_vehicles` (step 4z, just before the movement step): the places
+//!   aboard and the bodies in them are made to agree, a vehicle whose owner or
+//!   deed is gone or that stood empty too long ends, each driven vehicle takes
+//!   its step (`world/vehicles.rs`, `step`), everyone on a deck takes theirs
+//!   on it (`world/decks.rs`), and everyone aboard is put where the vehicle
+//!   now has them;
 //! - `fan_out_vehicles` (step 5m, after the pose relay): who is aboard what
-//!   is told when it changes, and each vehicle's position is fanned.
+//!   is told when it changes, and each vehicle's position is fanned, and that
+//!   of everyone on a deck.
 //!
 //! What keeps it honest (the design's sections 3.7 and 5):
 //!
-//! - Nobody takes a seat in a fight, from the air, while held, from out of
-//!   reach or through a wall (nor from the water, except a boat's), and
-//!   taking one settles the world round them as a takeoff does (every mob
+//! - Nobody goes aboard in a fight, from the air, while held, from out of
+//!   reach or through a wall (nor from the water, except aboard a boat), and
+//!   going aboard settles the world round them as a takeoff does (every mob
 //!   forgets them, what they left ticking ends, their pet stands down).
-//! - Nobody leaves a vehicle to wherever their seat happens to be. A body is
-//!   set down only on a spot its vehicle's medium answered for
+//! - A deck is walked in the vehicle's own frame, at the walker's own speed,
+//!   and never off its edge: a step on it is no step in the world.
+//! - Nobody leaves a vehicle to wherever they happen to be aboard it. A body
+//!   is set down only on a spot its vehicle's medium answered for
 //!   (`set_down_spot`: bare ground a foot reaches under an air vehicle, water
-//!   a swimmer reaches under a boat): under the vehicle when it is over one
-//!   (`Disembark`; an air vehicle low over it), else the vehicle's set-down
-//!   spot, the last such spot its middle passed over. `Obstacles::place` is
-//!   never used for it.
+//!   a swimmer reaches under a boat): at the foot of a gangway or under the
+//!   vehicle when it is over one (`Disembark`; an air vehicle low over it),
+//!   else the vehicle's set-down spot, the last such spot its middle passed
+//!   over. `Obstacles::place` is never used for it.
 //! - Every server move of a body takes it off its vehicle first
 //!   (`PerConnection::teleport_to`), a death sets it down before the corpse
 //!   is made (`set_down_the_dying`), and a save writes the set-down spot.
@@ -33,11 +38,13 @@
 //!   is set down. One vehicle a player.
 
 use super::*;
-use crate::world::connection::Aboard;
+use crate::world::connection::{Aboard, Place};
+use crate::world::decks::{Deck, OnDeck};
+use crate::world::obstacles::P2;
 use crate::world::terrain::Terrain;
 use crate::world::vehicles::{self as rules, Medium, Pose, Vehicle, VehicleKind, HELM};
 use crate::world::{fall, VEHICLE_CHANGE_COOLDOWN, VEHICLE_COMBAT_LOCKOUT, VEHICLE_LAND_HEIGHT};
-use protocol::world::ANY_SEAT;
+use protocol::world::{ANY_SEAT, ON_DECK};
 
 /// The refusal for taking a seat, or summoning a vehicle, in a fight.
 pub(crate) const IN_COMBAT: &str = "You cannot board in the middle of a fight.";
@@ -51,6 +58,18 @@ pub(crate) const FROM_WATER: &str = "You cannot board from the water.";
 /// The one answer to a `Board` for a vehicle that is not there and for one
 /// that is out of reach (`board`).
 pub(crate) const NOTHING_IN_REACH: &str = "There is nothing in reach to board.";
+const FULL: &str = "It is full.";
+const NO_SUCH_SEAT: &str = "There is no such seat.";
+const SEAT_TAKEN: &str = "That seat is taken.";
+/// The refusals of a vehicle with a deck: its seats are walked to.
+pub(crate) const COME_ABOARD_FIRST: &str = "Come aboard first.";
+pub(crate) const SEAT_TOO_FAR: &str = "That seat is too far away.";
+pub(crate) const NO_SEAT_NEAR: &str = "There is no free seat beside you.";
+/// The players who can see someone on a deck are told where they are again
+/// once they have moved this far on it, m, or turned this far, rad (and at
+/// `VEHICLE_KEEPALIVE`, since a position may be lost).
+const DECK_MOVED: f32 = 0.005;
+const DECK_TURNED: f32 = 0.001;
 
 /// The pieces of the world the vehicle steps touch. A struct, so the soak
 /// (world/fuzzing/vehicles.rs) drives the same functions the tick does.
@@ -291,44 +310,56 @@ pub(in crate::world) fn set_down_the_dying(
     }
 }
 
-/// Seat `cid` in `seat` of `vehicle`: the body goes where the seat is, and
-/// stops whatever it was doing on foot.
-fn take_seat(
+/// Put `cid` at `place` aboard `vehicle` (a seat that is free, a spot on its
+/// deck), out of whatever place it had aboard: the body goes where that is,
+/// and stops whatever it was doing.
+fn take_place(
     server: &mut RenetServer,
     connections: &mut HashMap<ClientId, PerConnection>,
     in_world: &[ClientId],
     cid: ClientId,
     vehicle: &mut Vehicle,
-    seat: u8,
+    place: Place,
     now: Instant,
 ) {
-    let (Some(conn), Some(place), Some(slot)) = (
-        connections.get_mut(&cid),
-        vehicle.kind.seats.get(seat as usize),
-        vehicle.seats.get_mut(seat as usize),
-    ) else {
+    let Some(conn) = connections.get_mut(&cid) else {
         return;
     };
-    *slot = Some(cid);
+    let at = match place {
+        Place::Seat(n) => match vehicle.kind.seats.get(n as usize) {
+            Some(seat) => vehicle.pose.seat(seat),
+            None => return,
+        },
+        Place::Deck(body) => vehicle.pose.place(body.pos),
+    };
+    vehicle.leave(cid);
+    match place {
+        Place::Seat(n) => {
+            if let Some(slot) = vehicle.seats.get_mut(n as usize) {
+                *slot = Some(cid);
+            }
+        }
+        Place::Deck(_) => vehicle.walkers.push(cid),
+    }
     vehicle.empty_since = None;
     conn.aboard = Some(Aboard {
         vehicle: vehicle.id,
-        seat,
+        place,
         vehicle_pos: vehicle.pose.pos,
         set_down: vehicle.set_down,
     });
-    conn.pos = vehicle.pose.seat(place);
+    conn.pos = at;
     conn.vertical = fall::Vertical::default();
     conn.is_sitting = false;
     conn.swimming = false;
     conn.jump_wanted = false;
-    // What the body was walking toward is no steer: the helm reads the next
-    // Move, which the handler takes as a driver's.
+    // What the body was walking toward is no steer and no step on a deck: the
+    // next Move made for the new place is (the handler reads its `frame`).
     conn.latest_direction = Vec3f::ZERO;
     conn.last_attacked_enemy = None;
     conn.last_attacked_at = None;
     conn.vehicle_changed_at = Some(now);
-    // Taking a seat is a move: it ends a hide or a feign death.
+    // Going aboard is a move: it ends a hide or a feign death.
     if buffs::end_on_move(&mut conn.active_buffs) {
         handlers::fan_out_buff_snapshot(server, in_world, conn);
     }
@@ -352,7 +383,7 @@ pub(in crate::world) fn apply_vehicle_requests(
             VehicleRequest::Disembark { cid } => disembark(parts, cid, now),
         }
     }
-    // Taking a seat settles the world round the boarder as a takeoff does:
+    // Going aboard settles the world round the boarder as a takeoff does:
     // every mob forgets them, what they left ticking ends, their pet stands
     // down and their song stops. A vehicle is no way to keep a fight going
     // from where nothing can answer.
@@ -470,6 +501,7 @@ fn summon(
         deed: item.path.as_str(),
         pose,
         seats: vec![None; kind.seats.len()],
+        walkers: Vec::new(),
         set_down: spot,
         sequence: 0,
         driver_ack: 0,
@@ -483,13 +515,13 @@ fn summon(
         &viewers(parts.connections, parts.aoi, in_world, cell),
         &vehicle,
     );
-    take_seat(
+    take_place(
         &mut *parts.server,
         &mut *parts.connections,
         in_world,
         cid,
         &mut vehicle,
-        HELM,
+        Place::Seat(HELM),
         now,
     );
     boarded.push(cid);
@@ -622,11 +654,19 @@ fn put_away(
     );
 }
 
-/// Why nobody may get off `vehicle` where it is, if they may not: it is
-/// more than `VEHICLE_LAND_HEIGHT` over the floor under its hull, or its
-/// middle is not over a spot a body may be set down on.
+/// Whether an air vehicle is low enough over the floor under its hull for
+/// anyone to get off it (keep-only-when-low: a height that is no number is
+/// not).
+fn is_low(terrain: &Terrain, vehicle: &Vehicle) -> bool {
+    vehicle.height_over_floor(terrain) <= VEHICLE_LAND_HEIGHT
+}
+
+/// Why an air vehicle's owner may not put it away where it is, if they may
+/// not: it is more than `VEHICLE_LAND_HEIGHT` over the floor under its hull,
+/// or its middle is not over a spot a body may be set down on (which is where
+/// everyone aboard is put when it ends).
 fn landing_refusal(terrain: &Terrain, vehicle: &Vehicle) -> Option<&'static str> {
-    if !(vehicle.height_over_floor(terrain) <= VEHICLE_LAND_HEIGHT) {
+    if !is_low(terrain, vehicle) {
         Some(TOO_HIGH)
     } else if rules::landing_spot(terrain, vehicle.pose.pos.x, vehicle.pose.pos.z).is_none() {
         Some(NO_LANDING)
@@ -635,10 +675,10 @@ fn landing_refusal(terrain: &Terrain, vehicle: &Vehicle) -> Option<&'static str>
     }
 }
 
-/// Which seat a `Board` for `seat` gets aboard `vehicle`: the one asked for
-/// when it exists and is free, or (`ANY_SEAT`) the server's pick: the helm
-/// for the owner, a passenger seat for anyone else, the helm when that is
-/// all that is left.
+/// Which seat a `Board` for `seat` gets aboard a `vehicle` that has no deck:
+/// the one asked for when it exists and is free, or (`ANY_SEAT`) the server's
+/// pick: the helm for the owner, a passenger seat for anyone else, the helm
+/// when that is all that is left.
 fn pick_seat(vehicle: &Vehicle, cid: ClientId, seat: u8) -> Result<u8, &'static str> {
     let free = |n: usize| vehicle.seats.get(n).is_some_and(Option::is_none);
     if seat == ANY_SEAT {
@@ -649,18 +689,100 @@ fn pick_seat(vehicle: &Vehicle, cid: ClientId, seat: u8) -> Result<u8, &'static 
                 .find(|&n| free(n))
                 .or_else(|| free(HELM as usize).then_some(HELM as usize))
         };
-        pick.map(|n| n as u8).ok_or("It is full.")
+        pick.map(|n| n as u8).ok_or(FULL)
     } else if seat as usize >= vehicle.seats.len() {
-        Err("There is no such seat.")
+        Err(NO_SUCH_SEAT)
     } else if !free(seat as usize) {
-        Err("That seat is taken.")
+        Err(SEAT_TAKEN)
     } else {
         Ok(seat)
     }
 }
 
-/// `Board`: a seat taken from the ground, or another seat taken by someone
-/// already aboard the same vehicle.
+/// Where a `Board` for `seat` puts a body that stands beside `vehicle`, at
+/// `at` and facing `yaw` in the world. Without a deck, in a seat
+/// (`pick_seat`). With one, up the nearest gangway onto the deck, still
+/// facing the way it faced; its owner straight to the helm when that is free;
+/// and to nobody a seat by name: the seats of a vehicle with a deck are
+/// walked to.
+fn come_aboard(
+    vehicle: &Vehicle,
+    cid: ClientId,
+    seat: u8,
+    at: Vec3f,
+    yaw: f32,
+) -> Result<Place, &'static str> {
+    let Some(deck) = &vehicle.kind.deck else {
+        return pick_seat(vehicle, cid, seat).map(Place::Seat);
+    };
+    if vehicle.is_full() {
+        return Err(FULL);
+    }
+    match seat {
+        ANY_SEAT if cid == vehicle.owner && vehicle.helm().is_none() => Ok(Place::Seat(HELM)),
+        ANY_SEAT | ON_DECK => {
+            let here = vehicle.pose.to_local(at.x, at.z);
+            deck.gangways_by(here, |g| g.ground)
+                .first()
+                .map(|g| Place::Deck(deck.at_gangway(g, rules::wrap_angle(yaw - vehicle.pose.yaw))))
+                .ok_or(FULL)
+        }
+        _ => Err(COME_ABOARD_FIRST),
+    }
+}
+
+/// Where a `Board` for `seat` puts someone already aboard `vehicle` at
+/// `place`, facing `yaw` in the world. Without a deck, in any other free
+/// seat: everyone reaches every seat of a small hull. With one, `ON_DECK`
+/// gets them up out of their seat where it is, and a seat (or, for
+/// `ANY_SEAT`, the nearest free one) is taken from beside it
+/// (`Deck::seat_in_reach`).
+fn change_place(
+    vehicle: &Vehicle,
+    cid: ClientId,
+    place: &Place,
+    seat: u8,
+    yaw: f32,
+) -> Result<Place, &'static str> {
+    let Some(deck) = &vehicle.kind.deck else {
+        return pick_seat(vehicle, cid, seat).map(Place::Seat);
+    };
+    let seats = &vehicle.kind.seats;
+    let standing = match place {
+        Place::Deck(body) => *body,
+        Place::Seat(n) => {
+            let own = seats.get(*n as usize).ok_or(NO_SUCH_SEAT)?;
+            deck.out_of_seat(own, rules::wrap_angle(yaw - vehicle.pose.yaw))
+        }
+    };
+    let free = |n: usize| vehicle.seats.get(n).is_some_and(Option::is_none);
+    match seat {
+        ON_DECK => Ok(Place::Deck(standing)),
+        ANY_SEAT => {
+            let far = |s: &rules::Seat| P2::of(standing.pos).dist_to(P2::new(s.x, s.z));
+            seats
+                .iter()
+                .enumerate()
+                .filter(|(n, s)| free(*n) && deck.seat_in_reach(standing.pos, s))
+                .min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)))
+                .map(|(n, _)| Place::Seat(n as u8))
+                .ok_or(NO_SEAT_NEAR)
+        }
+        _ => {
+            let to = seats.get(seat as usize).ok_or(NO_SUCH_SEAT)?;
+            if !free(seat as usize) {
+                Err(SEAT_TAKEN)
+            } else if !deck.seat_in_reach(standing.pos, to) {
+                Err(SEAT_TOO_FAR)
+            } else {
+                Ok(Place::Seat(seat))
+            }
+        }
+    }
+}
+
+/// `Board`: a vehicle gone aboard from the ground (or a boat from the water),
+/// or another place taken by someone already aboard the same vehicle.
 fn board(
     parts: &mut VehicleParts<'_>,
     cid: ClientId,
@@ -676,13 +798,13 @@ fn board(
     };
     let refuse = |server: &mut RenetServer, why: &str| handlers::send_refusal(server, cid, why);
     if let Some(a) = conn.aboard {
-        // Already aboard: a move to another seat of the same vehicle. Any
+        // Already aboard: a move to another place on the same vehicle. Any
         // other id gets one answer, whether or not it names a vehicle.
         if a.vehicle != vid {
             refuse(&mut *parts.server, handlers::ABOARD_REFUSAL);
             return;
         }
-        if seat == ANY_SEAT || seat == a.seat {
+        if seat == a.told_as() || (seat == ANY_SEAT && a.seat().is_some()) {
             refuse(&mut *parts.server, "You are already aboard.");
             return;
         }
@@ -698,17 +820,14 @@ fn board(
             // body down (`step_vehicles`).
             return;
         };
-        let to = match pick_seat(vehicle, cid, seat) {
+        let to = match change_place(vehicle, cid, &a.place, seat, conn.yaw) {
             Ok(to) => to,
             Err(why) => {
                 refuse(&mut *parts.server, why);
                 return;
             }
         };
-        if let Some(old) = vehicle.seats.get_mut(a.seat as usize) {
-            *old = None;
-        }
-        take_seat(
+        take_place(
             &mut *parts.server,
             &mut *parts.connections,
             in_world,
@@ -732,7 +851,7 @@ fn board(
     // a review finding, 2026-12-15). In reach means within the kind's reach
     // of the hull along a path a body could walk: distance alone would let
     // a hand through a wall.
-    let (at, terrain) = (conn.pos, parts.terrain);
+    let (at, yaw, terrain) = (conn.pos, conn.yaw, parts.terrain);
     let Some(vehicle) = parts
         .vehicles
         .get_mut(&vid)
@@ -752,14 +871,14 @@ fn board(
         refuse(&mut *parts.server, "It is moving too fast to board.");
         return;
     }
-    let to = match pick_seat(vehicle, cid, seat) {
+    let to = match come_aboard(vehicle, cid, seat, at, yaw) {
         Ok(to) => to,
         Err(why) => {
             refuse(&mut *parts.server, why);
             return;
         }
     };
-    take_seat(
+    take_place(
         &mut *parts.server,
         &mut *parts.connections,
         in_world,
@@ -769,24 +888,20 @@ fn board(
         now,
     );
     boarded.push(cid);
-    tracing::info!(char_id = cid, vehicle = vid, seat = to, "vehicle boarded");
-    handlers::send_system_line(
-        &mut *parts.server,
-        cid,
-        &if to == HELM {
-            format!("You take the helm of the {}.", kind.name)
-        } else {
-            format!("You board the {}.", kind.name)
-        },
-    );
+    let line = match to {
+        Place::Seat(HELM) => format!("You take the helm of the {}.", kind.name),
+        Place::Seat(_) => format!("You board the {}.", kind.name),
+        Place::Deck(_) => format!("You come aboard the {}.", kind.name),
+    };
+    tracing::info!(char_id = cid, vehicle = vid, ?to, "vehicle boarded");
+    handlers::send_system_line(&mut *parts.server, cid, &line);
 }
 
-/// `Disembark`. From an air vehicle: let only where the vehicle is low over
-/// a spot a body may be set down on, and then the body is put on that spot:
-/// no drop a body could steer onto a top. A vehicle left by its driver comes
-/// to rest on its floor. From a boat: always let, into the water under the
-/// boat's middle (or, where a body cannot be put there, at the boat's
-/// set-down spot, the last water its middle was over where one could).
+/// `Disembark`: off the vehicle by the way `way_off` finds from where the
+/// body is aboard it: down a gangway, or under the vehicle's middle. From an
+/// air vehicle only where it is low over the ground: no drop a body could
+/// steer onto a top. An air vehicle left by its driver comes to rest on its
+/// floor. From a boat always, into the water.
 fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
     let Some(conn) = parts.connections.get_mut(&cid) else {
         return;
@@ -807,41 +922,40 @@ fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
         handlers::send_refusal(&mut *parts.server, cid, WAIT);
         return;
     }
-    let spot = match vehicle.kind.medium {
-        Medium::Air => {
-            if let Some(why) = landing_refusal(parts.terrain, vehicle) {
-                handlers::send_refusal(&mut *parts.server, cid, why);
-                return;
-            }
-            let Some(spot) =
-                rules::landing_spot(parts.terrain, vehicle.pose.pos.x, vehicle.pose.pos.z)
-            else {
-                return;
-            };
-            spot
-        }
-        // Under the boat or not at all: the last spot that answered may be
-        // far back along the way it came. (A boat lies only where a swimmer
-        // could be, so there is room under it; this is a guard.)
-        Medium::Water => {
-            let Some(spot) =
-                rules::water_spot(parts.terrain, vehicle.pose.pos.x, vehicle.pose.pos.z)
-            else {
-                handlers::send_refusal(&mut *parts.server, cid, NO_ROOM_TO_CLIMB_OUT);
-                return;
-            };
-            spot
-        }
+    if vehicle.kind.medium == Medium::Air && !is_low(parts.terrain, vehicle) {
+        handlers::send_refusal(&mut *parts.server, cid, TOO_HIGH);
+        return;
+    }
+    let from = match a.place {
+        Place::Deck(body) => P2::of(body.pos),
+        Place::Seat(n) => vehicle
+            .kind
+            .seats
+            .get(n as usize)
+            .map_or(P2::new(0.0, 0.0), |s| P2::new(s.x, s.z)),
+    };
+    // By a gangway or under the vehicle, or not at all: the last spot that
+    // answered may be far back along the way it came. (A boat lies only where
+    // a swimmer could be, so there is room under it; its refusal is a guard.)
+    let Some(spot) = rules::way_off(parts.terrain, vehicle.kind, vehicle.pose, from) else {
+        handlers::send_refusal(
+            &mut *parts.server,
+            cid,
+            match vehicle.kind.medium {
+                Medium::Air => NO_LANDING,
+                Medium::Water => NO_ROOM_TO_CLIMB_OUT,
+            },
+        );
+        return;
     };
     set_down(&mut *parts.server, cid, conn, spot);
     conn.vehicle_changed_at = Some(now);
-    if let Some(slot) = vehicle.seats.get_mut(a.seat as usize) {
-        *slot = None;
-    }
+    vehicle.leave(cid);
     if vehicle.is_empty() {
         vehicle.empty_since = Some(now);
     }
-    if a.seat == HELM && vehicle.kind.medium == Medium::Air {
+    let drove = a.seat() == Some(HELM);
+    if drove && vehicle.kind.medium == Medium::Air {
         // Nobody flies it now: it settles onto the floor under it, when the
         // hull fits there (else it hangs where it was left). (A boat left by
         // its driver lies where it is.)
@@ -857,7 +971,7 @@ fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
             vehicle.sequence = vehicle.sequence.wrapping_add(1);
         }
     }
-    if a.seat == HELM {
+    if drove {
         vehicle.speed_now = 0.0;
     }
     tracing::info!(char_id = cid, vehicle = vehicle.id, "vehicle left");
@@ -979,23 +1093,31 @@ pub(in crate::world) fn step_vehicles(
     dt: f32,
     in_world: &[ClientId],
 ) {
-    // 1. Seats and bodies agree. A seat whose body has gone (a port, a
-    //    death, a logout: each takes the body off on its own side) is free
-    //    again; a body aboard a vehicle that is gone, or in a seat that is
-    //    not its own, is set down where it was last told it would be.
+    // 1. The places aboard and the bodies in them agree. A seat whose body
+    //    has gone (a port, a death, a logout: each takes the body off on its
+    //    own side) is free again, and so is a walker's place; a body aboard a
+    //    vehicle that is gone, or in a place that is not its own, is set down
+    //    where it was last told it would be.
     for vehicle in parts.vehicles.values_mut() {
         let id = vehicle.id;
+        let place_of = |cid: ClientId| {
+            parts
+                .connections
+                .get(&cid)
+                .and_then(|c| c.aboard.as_ref())
+                .filter(|a| a.vehicle == id)
+        };
         for (n, seat) in vehicle.seats.iter_mut().enumerate() {
-            let holds = seat.is_some_and(|cid| {
-                parts.connections.get(&cid).is_some_and(|c| {
-                    c.aboard
-                        .is_some_and(|a| a.vehicle == id && a.seat as usize == n)
-                })
-            });
+            let holds = seat
+                .and_then(place_of)
+                .is_some_and(|a| a.seat().is_some_and(|s| s as usize == n));
             if !holds {
                 *seat = None;
             }
         }
+        vehicle
+            .walkers
+            .retain(|cid| place_of(*cid).is_some_and(|a| a.on_deck().is_some()));
         if !vehicle.is_empty() {
             vehicle.empty_since = None;
         } else if vehicle.empty_since.is_none() {
@@ -1006,15 +1128,18 @@ pub(in crate::world) fn step_vehicles(
         let Some(a) = conn.aboard else {
             continue;
         };
-        let seated = parts
+        let held = parts
             .vehicles
             .get(&a.vehicle)
-            .is_some_and(|v| v.seats.get(a.seat as usize) == Some(&Some(*cid)));
-        if !seated {
+            .is_some_and(|v| match a.place {
+                Place::Seat(n) => v.seats.get(n as usize) == Some(&Some(*cid)),
+                Place::Deck(_) => v.kind.deck.is_some() && v.walkers.contains(cid),
+            });
+        if !held {
             tracing::error!(
                 char_id = conn.char_id,
                 vehicle = a.vehicle,
-                seat = a.seat,
+                seat = a.told_as(),
                 "aboard a vehicle that does not hold them; set down"
             );
             let spot = checked_set_down(parts.terrain, None, a.set_down);
@@ -1110,9 +1235,16 @@ pub(in crate::world) fn step_vehicles(
             vehicle.cell = cell;
         }
     }
-    // 4. Everyone aboard is where their seat is, and knows where they would
-    //    be set down.
+    // 4. Everyone aboard is where their seat is, or where their own step on
+    //    the deck takes them, and knows where they would be set down.
     for vehicle in parts.vehicles.values() {
+        if let Some(deck) = &vehicle.kind.deck {
+            for cid in &vehicle.walkers {
+                if let Some(conn) = parts.connections.get_mut(cid) {
+                    walk_the_deck(&mut *parts.server, conn, vehicle, deck, now, dt, in_world);
+                }
+            }
+        }
         for (n, seat) in vehicle.seats.iter().enumerate() {
             let (Some(cid), Some(place)) = (seat, vehicle.kind.seats.get(n)) else {
                 continue;
@@ -1120,11 +1252,7 @@ pub(in crate::world) fn step_vehicles(
             let Some(conn) = parts.connections.get_mut(cid) else {
                 continue;
             };
-            if let Some(a) = conn
-                .aboard
-                .as_mut()
-                .filter(|a| a.vehicle == vehicle.id && a.seat as usize == n)
-            {
+            if let Some(a) = conn.aboard.as_mut().filter(|a| a.vehicle == vehicle.id) {
                 a.vehicle_pos = vehicle.pose.pos;
                 a.set_down = vehicle.set_down;
                 conn.pos = vehicle.pose.seat(place);
@@ -1134,36 +1262,95 @@ pub(in crate::world) fn step_vehicles(
     }
 }
 
+/// One body's tick on a deck: the direction its last Move carried, in the
+/// deck's frame, at the speed it would walk at on the ground, as the deck
+/// takes it (`Deck::step`); then its place and facing in the world, from the
+/// vehicle's pose of this same tick. A body whose Moves have stopped coming,
+/// or whose link is down, stands where it is (and comes down from a jump).
+fn walk_the_deck(
+    server: &mut RenetServer,
+    conn: &mut PerConnection,
+    vehicle: &Vehicle,
+    deck: &Deck,
+    now: Instant,
+    dt: f32,
+    in_world: &[ClientId],
+) {
+    let fresh = conn.linkdead_since.is_none()
+        && conn
+            .last_move_received
+            .is_some_and(|t| now.saturating_duration_since(t) < STALE_MOVE_THRESHOLD);
+    let dir = if fresh {
+        conn.latest_direction
+    } else {
+        Vec3f::ZERO
+    };
+    let held = buffs::is_rooted(&conn.active_buffs)
+        || buffs::is_stunned(&conn.active_buffs)
+        || buffs::is_mezzed(&conn.active_buffs);
+    let jump = std::mem::take(&mut conn.jump_wanted) && !held && conn.hp > 0.0;
+    let moving = dir.x != 0.0 || dir.z != 0.0;
+    let reach = if moving {
+        // A step stands a body up, as on the ground (`movement::move_body`).
+        conn.is_sitting = false;
+        if buffs::end_on_move(&mut conn.active_buffs) {
+            handlers::fan_out_buff_snapshot(server, in_world, conn);
+        }
+        movement::run_speed(conn) * dt
+    } else {
+        0.0
+    };
+    let Some(aboard) = conn.aboard.as_mut() else {
+        return;
+    };
+    let Place::Deck(body) = &mut aboard.place else {
+        return;
+    };
+    let jumped = deck.step(body, (dir.x * reach, dir.z * reach), jump, dt);
+    let OnDeck { pos, yaw, .. } = *body;
+    aboard.vehicle_pos = vehicle.pose.pos;
+    aboard.set_down = vehicle.set_down;
+    conn.pos = vehicle.pose.place(pos);
+    conn.yaw = rules::wrap_angle(vehicle.pose.yaw + yaw);
+    // Its jump and its fall are the deck's: in the world it is carried.
+    conn.vertical = fall::Vertical::default();
+    conn.swimming = false;
+    if jumped {
+        conn.is_sitting = false;
+        conn.jump_taken = true;
+    }
+}
+
 pub(in crate::world) fn relay_vehicles(
     parts: &mut VehicleParts<'_>,
     now: Instant,
     in_world: &[ClientId],
 ) {
-    // Whoever's seat changed since they and the players in view were last
-    // told is told now (taking one, leaving one, moving to another).
+    // Whoever's place aboard changed since they and the players in view were
+    // last told is told now (going aboard, leaving, moving to another seat,
+    // getting up).
     for cid in in_world {
         let Some(conn) = parts.connections.get_mut(cid) else {
             continue;
         };
-        let aboard = conn.aboard.map(|a| (a.vehicle, a.seat));
+        let aboard = conn.aboard.map(|a| (a.vehicle, a.told_as()));
         if aboard == conn.aboard_told {
             continue;
         }
         conn.aboard_told = aboard;
-        let (id, cell) = (conn.char_id as u64, conn.aoi_cell);
-        let visible = parts.aoi.entities_visible_from(cell);
+        // (The telling carries where on the deck they stand.)
+        conn.deck_sent = conn
+            .aboard
+            .as_ref()
+            .and_then(Aboard::on_deck)
+            .map(|body| (body.pos, body.yaw, now));
+        let visible = parts.aoi.entities_visible_from(conn.aoi_cell);
         let recipients: Vec<ClientId> = in_world
             .iter()
             .filter(|peer| *peer == cid || visible.contains(*peer))
             .copied()
             .collect();
-        handlers::send_player_aboard(
-            &mut *parts.server,
-            &recipients,
-            id,
-            aboard.map(|a| a.0),
-            aboard.map_or(0, |a| a.1),
-        );
+        handlers::send_player_aboard(&mut *parts.server, &recipients, conn);
     }
     // Where each vehicle is, to the players who can see it: every tick while
     // someone is at the helm, a keepalive while it is parked.
@@ -1182,6 +1369,45 @@ pub(in crate::world) fn relay_vehicles(
         vehicle.last_sent_at = Some(now);
         handlers::send_vehicle_position(&mut *parts.server, &recipients, vehicle);
     }
+    // Where everyone on a deck is on it. To themself every tick, as on the
+    // ground (their client checks its own walk against it); to the players
+    // who can see them when they have moved or turned on it, with a
+    // keepalive: a crowd that stands on a deck while it flies across the zone
+    // sends next to nothing.
+    for vehicle in parts.vehicles.values() {
+        if vehicle.walkers.is_empty() {
+            continue;
+        }
+        let watching = viewers(parts.connections, parts.aoi, in_world, vehicle.cell);
+        for cid in &vehicle.walkers {
+            let Some(conn) = parts.connections.get_mut(cid) else {
+                continue;
+            };
+            let Some(&OnDeck { pos, yaw, .. }) = conn.aboard.as_ref().and_then(Aboard::on_deck)
+            else {
+                continue;
+            };
+            let due = conn.deck_sent.is_none_or(|(sent, facing, at)| {
+                pos.distance_to(sent) > DECK_MOVED
+                    || rules::wrap_angle(yaw - facing).abs() > DECK_TURNED
+                    || now.saturating_duration_since(at) >= rules::VEHICLE_KEEPALIVE
+            });
+            let to: &[ClientId] = if due {
+                conn.deck_sent = Some((pos, yaw, now));
+                &watching
+            } else {
+                &[]
+            };
+            handlers::send_passenger_position(&mut *parts.server, to, conn);
+            if conn.in_world && !to.contains(cid) {
+                handlers::send_passenger_position(
+                    &mut *parts.server,
+                    std::slice::from_ref(cid),
+                    conn,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1196,7 +1422,7 @@ mod tests {
     fn seated(conn: &mut PerConnection) {
         conn.aboard = Some(Aboard {
             vehicle: protocol::world::VEHICLE_ID_BASE,
-            seat: 1,
+            place: Place::Seat(1),
             vehicle_pos: conn.pos,
             set_down: conn.pos,
         });
@@ -1341,7 +1567,7 @@ mod tests {
         };
         conn.aboard = Some(Aboard {
             vehicle: protocol::world::VEHICLE_ID_BASE,
-            seat: 0,
+            place: Place::Seat(HELM),
             vehicle_pos: Vec3f {
                 x: 300.0,
                 y: 90.0,
@@ -1407,7 +1633,7 @@ mod tests {
         conn.latest_direction = ahead;
         assert!(!conn.steering(), "a passenger steers nothing");
         if let Some(a) = conn.aboard.as_mut() {
-            a.seat = HELM;
+            a.place = Place::Seat(HELM);
         }
         assert!(conn.steering());
         conn.latest_direction = Vec3f {
@@ -1441,6 +1667,7 @@ mod tests {
                 yaw: 0.0,
             },
             seats: vec![None; kind.seats.len()],
+            walkers: Vec::new(),
             set_down: Vec3f::ZERO,
             sequence: 0,
             driver_ack: 0,

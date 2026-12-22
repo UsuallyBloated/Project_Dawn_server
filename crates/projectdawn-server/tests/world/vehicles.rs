@@ -54,9 +54,9 @@ const TOO_HIGH: &str = "You are too high to get off. Fly lower first.";
 fn aboard_of(msgs: &[ServerWorldMsg], who: i64) -> Vec<(Option<u64>, u8)> {
     msgs.iter()
         .filter_map(|m| match m {
-            ServerWorldMsg::PlayerAboard { id, vehicle, seat } if *id == who as u64 => {
-                Some((*vehicle, *seat))
-            }
+            ServerWorldMsg::PlayerAboard {
+                id, vehicle, seat, ..
+            } if *id == who as u64 => Some((*vehicle, *seat)),
             _ => None,
         })
         .collect()
@@ -438,7 +438,7 @@ async fn a_newcomer_is_shown_the_vehicle_then_who_sits_on_it() {
         .iter()
         .position(|m| matches!(m, ServerWorldMsg::EntitySpawn { id, .. } if *id == a_id));
     let seat_at = w_msgs.iter().position(|m| {
-        matches!(m, ServerWorldMsg::PlayerAboard { id, vehicle: Some(_), seat: 0 } if *id == a_id)
+        matches!(m, ServerWorldMsg::PlayerAboard { id, vehicle: Some(_), seat: 0, .. } if *id == a_id)
     });
     assert!(
         vehicle_at.is_some() && body_at.is_some() && seat_at.is_some(),

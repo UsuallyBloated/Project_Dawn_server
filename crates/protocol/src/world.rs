@@ -224,8 +224,10 @@ use serde::{Deserialize, Serialize};
 /// its own (`VEHICLE_ID_BASE`; the pet range now ends below it). `Board` and
 /// `Disembark` are appended at the end of `ClientWorldMsg` (a deed item's
 /// `UseConsumable` summons or puts away the vehicle), and `VehicleSpawn`,
-/// `VehiclePosition` and `PlayerAboard` at the end of `ServerWorldMsg`.
-/// `BreathUpdate` loses its `fatigue` flag. Both sides move together.
+/// `VehiclePosition`, `PlayerAboard` and `PassengerPosition` at the end of
+/// `ServerWorldMsg`. `Move` gains a trailing `frame`: what the mover's
+/// direction and facing are measured against. `BreathUpdate` loses its
+/// `fatigue` flag. Both sides move together.
 pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3335; // "PD_W0035"
 
 pub type EntityId = u64;
@@ -613,6 +615,24 @@ pub enum SlotRef {
 
 // ─── Client → Server ─────────────────────────────────────────────────────
 
+/// Where the sender of a `Move` has its own body, which is what the Move's
+/// direction and facing are measured against (PD_W0035). The server decides
+/// where every body is; for about a round trip after that has changed (a
+/// seat taken, a deck left) the Moves made for the old place are still on
+/// their way, and the server takes no direction and no facing from one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub enum MoveFrame {
+    /// On its feet, swimming or in the air: the world's frame.
+    #[default]
+    World,
+    /// In a seat aboard a vehicle, the helm among them: the world's frame.
+    Seat,
+    /// On its feet on a vehicle's deck: the vehicle's own frame (-z ahead of
+    /// it, the facing 0 when the body looks the way the vehicle heads).
+    Deck,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ClientWorldMsg {
@@ -637,6 +657,8 @@ pub enum ClientWorldMsg {
         /// the pose it tells other players (`PlayerPose`) and into nothing
         /// else; the crouch's slower walk is already a shorter `direction`.
         crouching: bool,
+        /// PD_W0035: what `direction` and `yaw` are measured against.
+        frame: MoveFrame,
     },
 
     // Combat (intent only — server resolves outcomes)
@@ -1236,12 +1258,13 @@ pub enum ClientWorldMsg {
         inner_slot: Option<u32>,
         to_cursor: bool,
     },
-    /// PD_W0035 — take a seat on a vehicle: `vehicle` is its entity id and
-    /// `seat` the seat wanted (0 is the helm, whose occupant drives), or
-    /// `ANY_SEAT` for the server's choice. Sent while aboard that vehicle it
-    /// moves to another free seat. The server refuses out of reach or through
-    /// a wall, in a fight, onto a full or fast-moving vehicle, and answers
-    /// with `PlayerAboard` or a refusal line. Appended last.
+    /// PD_W0035 — go aboard a vehicle, or to another place aboard it:
+    /// `vehicle` is its entity id and `seat` the seat wanted (0 is the helm,
+    /// whose occupant drives), `ANY_SEAT` for the server's choice, or
+    /// `ON_DECK` to get up out of a seat onto the deck of a vehicle that has
+    /// one. The server refuses out of reach or through a wall, in a fight,
+    /// onto a full or fast-moving vehicle, and answers with `PlayerAboard` or
+    /// a refusal line. Appended last.
     Board {
         vehicle: EntityId,
         seat: u8,
@@ -1255,6 +1278,8 @@ pub enum ClientWorldMsg {
 
 /// `Board::seat` for "whichever seat the server picks".
 pub const ANY_SEAT: u8 = 255;
+/// `Board::seat` and `PlayerAboard::seat` for "on the deck, in no seat".
+pub const ON_DECK: u8 = 254;
 
 // ─── Server → Client ─────────────────────────────────────────────────────
 
@@ -1938,14 +1963,34 @@ pub enum ServerWorldMsg {
         driver_ack: u32,
     },
     /// PD_W0035 — which vehicle a player is aboard and in which seat (0 the
-    /// helm), or `vehicle: None` when they are on foot again. To the player
-    /// and to the players who can see them, when it changes, and after the
-    /// `EntitySpawn` that shows someone aboard to a newcomer. While aboard, a
-    /// player has no `Position` of their own: they are where their seat is.
+    /// helm, `ON_DECK` on its deck), or `vehicle: None` when they are on foot
+    /// again. To the player and to the players who can see them, when it
+    /// changes, and after the `EntitySpawn` that shows someone aboard to a
+    /// newcomer. While aboard, a player has no `Position` of their own: they
+    /// are where their seat is, or at `deck_pos` facing `deck_yaw` on the deck
+    /// (in the vehicle's frame, as `PassengerPosition` carries on from here;
+    /// zeros for a seat).
     PlayerAboard {
         id: EntityId,
         vehicle: Option<EntityId>,
         seat: u8,
+        deck_pos: Vec3,
+        deck_yaw: f32,
+    },
+    /// PD_W0035 — where a player on a vehicle's deck is, in place of a
+    /// `Position`: `deck_pos` and `deck_yaw` in the vehicle's own frame (+x to
+    /// its right, -z ahead, y up from its hull's base), so a passenger stays
+    /// on the deck on every screen however the vehicle moves. To the players
+    /// who can see them when it changes, with a keepalive; to the player
+    /// themself every tick. `sequence` is that of their last Move the server
+    /// has heard, as `Position`'s is. On the position channel: it may arrive
+    /// before the `PlayerAboard` it belongs to. Appended last.
+    PassengerPosition {
+        id: EntityId,
+        vehicle: EntityId,
+        deck_pos: Vec3,
+        deck_yaw: f32,
+        sequence: u32,
     },
 }
 

@@ -59,8 +59,9 @@ const SWAM_M: f32 = 0.002;
 /// A body's run speed this tick, metres a second: the server's own speed buff
 /// (Spirit of Wolf, Selos' Melody), snare (floored at 10% so the player can
 /// still inch along) and encumbrance over `RUN_SPEED`. A swimmer's speed is a
-/// share of it (world/water.rs).
-fn run_speed(conn: &PerConnection) -> f32 {
+/// share of it (world/water.rs). A body on a vehicle's deck walks at it too
+/// (tick/vehicles.rs).
+pub(super) fn run_speed(conn: &PerConnection) -> f32 {
     let speed_buff = buffs::speed_mult(&conn.active_buffs);
     let snare = buffs::snare_amount(&conn.active_buffs);
     let snare_mult = (1.0 - snare).max(0.1);
@@ -83,10 +84,10 @@ fn move_body(
     dt: f32,
     in_world_recipients_now: &[ClientId],
 ) {
-    // A body aboard a vehicle is where its seat is: the vehicle step
-    // (tick/vehicles.rs), which runs just before this one, put it there. It
-    // takes no step of its own, and a jump asked for in a seat is dropped,
-    // not kept for the ground.
+    // A body aboard a vehicle is where its seat is, or where its walk on the
+    // deck took it: the vehicle step (tick/vehicles.rs), which runs just
+    // before this one, put it there. It takes no step here, and a jump asked
+    // for in a seat is dropped, not kept for the ground.
     if conn.aboard.is_some() {
         conn.jump_wanted = false;
         conn.swimming = false;

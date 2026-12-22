@@ -101,10 +101,14 @@ pub fn natural_regen_allowed(hunger_secs: f32, thirst_secs: f32) -> (bool, bool,
 /// Does the *sitting* regen rate apply right now? Only when seated AND out of
 /// combat: a player who dealt or took damage within `COMBAT_REGEN_LOCKOUT`
 /// regens at the standing rate even while seated. Closes the free-in-combat-regen
-/// exploit (a seated auto-attacker keeping the sit rate mid-fight).
+/// exploit (a seated auto-attacker keeping the sit rate mid-fight). And only
+/// with the ground under them: nothing can touch anyone aboard a vehicle, so a
+/// deck high over a camp would be a place to rest between pulls that no mob
+/// ever finds; sitting there is sitting to look at, to camp out and to
+/// memorize a spell, as a seat is.
 pub(super) fn sitting_bonus_applies(conn: &PerConnection, now: Instant) -> bool {
     sitting_bonus_from(
-        conn.is_sitting,
+        conn.is_sitting && conn.aboard.is_none(),
         conn.last_damaged_at,
         conn.last_attack_at,
         now,

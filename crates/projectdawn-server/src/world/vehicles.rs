@@ -1,15 +1,16 @@
-//! Vehicles (the client repo's docs/design/vehicles.md, slices 1a and 1b):
-//! things with seats that carry players. This module is the data and the
-//! pure rules: the kinds table (`data/vehicles.toml`) and its load checks, a
-//! vehicle's pose (where its hull circles and seats are in the world), the
-//! step a vehicle takes in a tick (`step_air` through the air, `step_water`
-//! on the water), and where a body may be set down. `tick/vehicles.rs` holds
-//! the vehicles themselves and runs them.
+//! Vehicles (the client repo's docs/design/vehicles.md, slices 1a to 1c):
+//! things with seats, and some with a deck, that carry players. This module
+//! is the data and the pure rules: the kinds table (`data/vehicles.toml`) and
+//! its load checks, a vehicle's pose (where its hull circles, its seats and
+//! everything on its deck are in the world), the step a vehicle takes in a
+//! tick (`step_air` through the air, `step_water` on the water), and where a
+//! body may be set down. `decks.rs` is the deck and the walk on it;
+//! `tick/vehicles.rs` holds the vehicles themselves and runs them.
 //!
 //! A vehicle is the server's. Its speed is its kind's, its position and
 //! heading are worked out here from the driver's Move (a direction and a
-//! facing, nothing more), and a passenger is where their seat is. Nothing a
-//! client sends is a position.
+//! facing, nothing more), and a passenger is where their seat is or where the
+//! walk on the deck has taken them. Nothing a client sends is a position.
 //!
 //! Only the hull meets the world: a few circles in the vehicle's own frame,
 //! each as tall as the kind's `top`. A step moves all of them together or
@@ -25,6 +26,7 @@
 //! the vertical by `yaw` exactly as a body's `rotation.y` turns it.
 
 use super::connection::Vec3f;
+use super::decks::{Deck, RawDeck};
 use super::obstacles::{Span, BODY_HEIGHT, BODY_RADIUS, P2};
 use super::terrain::Terrain;
 use super::{aoi, FLY_CEILING, TICK_DT, VEHICLE_MAX_HEIGHT};
@@ -49,8 +51,9 @@ pub const MAX_HULL_CIRCLES: usize = 8;
 pub const MIN_HULL_RADIUS: f32 = BODY_RADIUS;
 pub const MAX_HULL_RADIUS: f32 = 20.0;
 pub const MAX_HULL_OFFSET: f32 = 40.0;
-/// The most seats a kind may have. Far under the server's 64 connections
-/// (`MAX_CLIENTS`); raised only on measured cost (the design's section 4).
+/// The most a kind may carry, in its seats and on its deck together. Far
+/// under the server's 64 connections (`MAX_CLIENTS`); raised only on measured
+/// cost (the design's section 4).
 pub const MAX_VEHICLE_CAPACITY: usize = 12;
 /// The tallest a kind may be, m.
 pub const MAX_VEHICLE_TOP: f32 = 40.0;
@@ -131,7 +134,7 @@ pub struct Seat {
 pub const HELM: u8 = 0;
 
 /// A row of `data/vehicles.toml`, checked (`VehicleKind::check`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct VehicleKind {
     pub id: String,
     pub name: String,
@@ -146,6 +149,9 @@ pub struct VehicleKind {
     pub park_secs: u32,
     pub hull: Vec<HullCircle>,
     pub seats: Vec<Seat>,
+    /// The deck the people aboard walk about on, for a kind that has one
+    /// (`world/decks.rs`).
+    pub deck: Option<Deck>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +169,8 @@ struct RawKind {
     park_secs: u32,
     hull: Vec<[f32; 3]>,
     seats: Vec<[f32; 3]>,
+    #[serde(default)]
+    deck: Option<RawDeck>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,6 +180,11 @@ struct VehiclesFile {
 }
 
 impl VehicleKind {
+    /// How many it carries at once: its deck's number, or a body a seat.
+    pub fn capacity(&self) -> usize {
+        self.deck.as_ref().map_or(self.seats.len(), |d| d.capacity)
+    }
+
     /// The smallest radius in the hull.
     pub fn min_radius(&self) -> f32 {
         self.hull.iter().map(|c| c.r).fold(f32::INFINITY, f32::min)
@@ -317,6 +330,10 @@ impl VehicleKind {
                 }
             }
         }
+        if let Some(deck) = &self.deck {
+            deck.check(&self.hull, &self.seats, self.top, self.draft)
+                .map_err(|e| format!("{id}: {e}"))?;
+        }
         let pieces = (self.max_travel_per_tick() / (SWEEP_PIECE * self.min_radius())).ceil();
         if !(pieces <= MAX_SWEEP_PIECES as f32) {
             return Err(format!(
@@ -333,6 +350,10 @@ pub fn parse(text: &str) -> Result<Vec<VehicleKind>, String> {
     let file: VehiclesFile = toml::from_str(text).map_err(|e| e.to_string())?;
     let mut out: Vec<VehicleKind> = Vec::with_capacity(file.vehicle.len());
     for raw in file.vehicle {
+        let deck = match &raw.deck {
+            Some(deck) => Some(Deck::build(deck).map_err(|e| format!("{}: {e}", raw.id))?),
+            None => None,
+        };
         let kind = VehicleKind {
             id: raw.id,
             name: raw.name,
@@ -353,6 +374,7 @@ pub fn parse(text: &str) -> Result<Vec<VehicleKind>, String> {
                 .iter()
                 .map(|&[x, y, z]| Seat { x, y, z })
                 .collect(),
+            deck,
         };
         kind.check()?;
         if out.iter().any(|k| k.id == kind.id) {
@@ -400,14 +422,30 @@ impl Pose {
         )
     }
 
-    /// Where a body in `seat` is.
-    pub fn seat(&self, seat: &Seat) -> Vec3f {
-        let (x, z) = self.to_world(seat.x, seat.z);
+    /// A point of the world's ground plane, in the vehicle's frame.
+    pub fn to_local(&self, x: f32, z: f32) -> P2 {
+        let (sin, cos) = self.yaw.sin_cos();
+        let (dx, dz) = (x - self.pos.x, z - self.pos.z);
+        P2::new(dx * cos - dz * sin, dx * sin + dz * cos)
+    }
+
+    /// Where a point of the vehicle's frame (a seat, a body on the deck) is.
+    pub fn place(&self, local: Vec3f) -> Vec3f {
+        let (x, z) = self.to_world(local.x, local.z);
         Vec3f {
             x,
-            y: self.pos.y + seat.y,
+            y: self.pos.y + local.y,
             z,
         }
+    }
+
+    /// Where a body in `seat` is.
+    pub fn seat(&self, seat: &Seat) -> Vec3f {
+        self.place(Vec3f {
+            x: seat.x,
+            y: seat.y,
+            z: seat.z,
+        })
     }
 
     fn at_height(self, y: f32) -> Self {
@@ -913,8 +951,31 @@ pub fn set_down_spot(terrain: &Terrain, medium: Medium, x: f32, z: f32) -> Optio
     }
 }
 
-/// Whether a body at `at` is near enough to a vehicle at `pose` to take a
-/// seat: within the kind's reach of the hull (the nearest point of any hull
+/// Where a body leaving a vehicle of this kind at `pose` from `from` (a point
+/// of its frame: where on the deck it stands, the seat it sits in) is put,
+/// when there is anywhere: down the nearest gangway whose foot is a spot of
+/// the vehicle's medium (`set_down_spot`) from which the vehicle could be
+/// boarded (so a gangway leads through no wall and onto no ledge out of
+/// reach), else under the vehicle's middle, which is where everyone leaves a
+/// vehicle that has no deck.
+pub fn way_off(terrain: &Terrain, kind: &VehicleKind, pose: Pose, from: P2) -> Option<Vec3f> {
+    let gangways = kind
+        .deck
+        .as_ref()
+        .map(|deck| deck.gangways_by(from, |g| g.deck))
+        .unwrap_or_default();
+    gangways
+        .iter()
+        .find_map(|g| {
+            let (x, z) = pose.to_world(g.ground.x, g.ground.z);
+            set_down_spot(terrain, kind.medium, x, z)
+                .filter(|spot| in_boarding_reach(terrain, kind, pose, *spot))
+        })
+        .or_else(|| set_down_spot(terrain, kind.medium, pose.pos.x, pose.pos.z))
+}
+
+/// Whether a body at `at` is near enough to a vehicle at `pose` to go aboard
+/// it: within the kind's reach of the hull (the nearest point of any hull
 /// circle's rim, and the height between them), along a run a body could make
 /// to that circle (distance alone would let a hand through a wall), and with
 /// no floor or roof between the body's height and the hull's at the point of
@@ -1023,7 +1084,7 @@ pub fn boat_berth(
     None
 }
 
-/// A vehicle in the world (slice 1a: seats only).
+/// A vehicle in the world.
 #[derive(Debug, Clone)]
 pub struct Vehicle {
     pub id: EntityId,
@@ -1035,6 +1096,9 @@ pub struct Vehicle {
     pub pose: Pose,
     /// Who sits where; the first seat is the helm.
     pub seats: Vec<Option<ClientId>>,
+    /// Who is on its deck, in no seat (nobody ever is on a vehicle without
+    /// one). Where on the deck is the body's own (`connection::Place::Deck`).
+    pub walkers: Vec<ClientId>,
     /// The last spot under the hull's middle a body could be set down on
     /// (`landing_spot`): where everyone aboard goes when the vehicle ends,
     /// and where anyone aboard is saved.
@@ -1059,19 +1123,31 @@ impl Vehicle {
         self.seats.first().copied().flatten()
     }
 
+    /// Everyone aboard: in a seat, then on the deck.
     pub fn occupants(&self) -> impl Iterator<Item = ClientId> + '_ {
-        self.seats.iter().filter_map(|s| *s)
+        self.seats
+            .iter()
+            .filter_map(|s| *s)
+            .chain(self.walkers.iter().copied())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.seats.iter().all(Option::is_none)
+        self.occupants().next().is_none()
     }
 
-    pub fn seat_of(&self, cid: ClientId) -> Option<u8> {
-        self.seats
-            .iter()
-            .position(|s| *s == Some(cid))
-            .map(|i| i as u8)
+    /// Whether it carries as many as its kind may.
+    pub fn is_full(&self) -> bool {
+        self.occupants().count() >= self.kind.capacity()
+    }
+
+    /// Take a body out of whatever place it has aboard.
+    pub fn leave(&mut self, cid: ClientId) {
+        for seat in &mut self.seats {
+            if *seat == Some(cid) {
+                *seat = None;
+            }
+        }
+        self.walkers.retain(|w| *w != cid);
     }
 
     /// How high the hull's base is over the floor under it.
@@ -1155,6 +1231,7 @@ pub(crate) mod tests {
                     z: 3.0,
                 },
             ],
+            deck: None,
         };
         kind.check().expect("the test barge is a valid kind");
         kind
@@ -2690,6 +2767,7 @@ seats = [[0.0, 0.0, 0.0]]
                     z: 1.5,
                 },
             ],
+            deck: None,
         };
         kind.check().expect("the test raft is a valid kind");
         kind
@@ -2718,6 +2796,7 @@ seats = [[0.0, 0.0, 0.0]]
                 y: 0.3,
                 z: 0.0,
             }],
+            deck: None,
         };
         kind.check().expect("the test punt is a valid kind");
         kind
@@ -2746,6 +2825,7 @@ seats = [[0.0, 0.0, 0.0]]
                 y: 0.3,
                 z: 0.0,
             }],
+            deck: None,
         };
         kind.check().expect("the test skiff is a valid kind");
         kind
@@ -2768,6 +2848,7 @@ seats = [[0.0, 0.0, 0.0]]
             park_secs: 300,
             hull: vec![circle(-1.1, 0.0), circle(1.1, 0.0), circle(0.0, 1.8)],
             seats: vec![seat(-1.1, 0.0), seat(1.1, 0.0), seat(0.0, 1.8)],
+            deck: None,
         };
         kind.check().expect("the test scow is a valid kind");
         kind

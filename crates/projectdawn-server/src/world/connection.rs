@@ -61,15 +61,24 @@ pub struct Flight {
     pub ground_y: f32,
 }
 
+/// Where aboard a vehicle a body is: in one of its seats (0 is the helm,
+/// whose occupant drives), or on its deck (`world/decks.rs`), at a place in
+/// the vehicle's own frame.
+#[derive(Debug, Clone, Copy)]
+pub enum Place {
+    Seat(u8),
+    Deck(super::decks::OnDeck),
+}
+
 /// A body aboard a vehicle (the client repo's docs/design/vehicles.md): which
-/// vehicle, and which seat (0 is the helm, whose occupant drives). The body's
-/// `pos` stays its place in the world, set from the vehicle every tick, so
-/// everything that reads a position keeps working. Never persisted: every
-/// login starts on foot, at `set_down`.
+/// vehicle, and where on it. The body's `pos` (and on a deck its `yaw`) stays
+/// its place in the world, set from the vehicle every tick, so everything
+/// that reads a position keeps working. Never persisted: every login starts
+/// on foot, at `set_down`.
 #[derive(Debug, Clone, Copy)]
 pub struct Aboard {
     pub vehicle: protocol::world::EntityId,
-    pub seat: u8,
+    pub place: Place,
     /// The vehicle's own position as of the last vehicle step. The AOI reads
     /// it in place of the seat's, so a vehicle and everyone aboard it change
     /// cell in the same tick.
@@ -78,6 +87,29 @@ pub struct Aboard {
     /// a foot reaches, where this body is put when it leaves the vehicle any
     /// way but by landing, and what a save writes (never a seat in the air).
     pub set_down: Vec3f,
+}
+
+impl Aboard {
+    /// The seat the body is in, unless it is on the deck.
+    pub fn seat(&self) -> Option<u8> {
+        match self.place {
+            Place::Seat(n) => Some(n),
+            Place::Deck(_) => None,
+        }
+    }
+
+    /// The body on the deck, unless it is in a seat.
+    pub fn on_deck(&self) -> Option<&super::decks::OnDeck> {
+        match &self.place {
+            Place::Seat(_) => None,
+            Place::Deck(body) => Some(body),
+        }
+    }
+
+    /// The seat as the wire says it: its number, or `ON_DECK`.
+    pub fn told_as(&self) -> u8 {
+        self.seat().unwrap_or(protocol::world::ON_DECK)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -435,11 +467,15 @@ pub struct PerConnection {
     /// the vehicle step (tick/vehicles.rs) and by `teleport_to`: every server
     /// move of the body takes it off the vehicle first.
     pub aboard: Option<Aboard>,
-    /// The vehicle and seat the player and the players in view were last
-    /// told (`PlayerAboard`), and when this player last took or left a seat
-    /// (a new change waits `VEHICLE_CHANGE_COOLDOWN`).
+    /// The vehicle and seat (or `ON_DECK`) the player and the players in view
+    /// were last told (`PlayerAboard`), and when this player last took or
+    /// left a place aboard (a new change waits `VEHICLE_CHANGE_COOLDOWN`).
     pub aboard_told: Option<(protocol::world::EntityId, u8)>,
     pub vehicle_changed_at: Option<Instant>,
+    /// Where on a deck the players in view were last told this one is
+    /// (`PassengerPosition`), and when: the next telling waits for a move or
+    /// the keepalive.
+    pub deck_sent: Option<(Vec3f, f32, Instant)>,
 
     /// Track 6: authoritative resources. Seeded from DB at spawn, mutated
     /// by the regen tick + future combat / heal / damage paths, fanned out
@@ -864,6 +900,7 @@ impl PerConnection {
             pose_told_at: None,
             aboard: None,
             aboard_told: None,
+            deck_sent: None,
             vehicle_changed_at: None,
             hp: spawn.hp,
             max_hp: spawn.max_hp,
@@ -1101,8 +1138,9 @@ impl PerConnection {
             Pose::Standing
         } else if self.is_flying() {
             Pose::Flying
-        } else if self.aboard.is_some() {
-            // A seat is a seat on every screen.
+        } else if self.aboard.is_some_and(|a| a.seat().is_some()) {
+            // A seat is a seat on every screen. (On a deck a body sits,
+            // crouches and stands as it does on the ground.)
             Pose::Sitting
         } else if self.swimming {
             Pose::Swimming
@@ -1235,21 +1273,35 @@ impl PerConnection {
         self.flight.is_some() || self.aboard.is_some()
     }
 
-    /// Whether this body is seated as `/camp` asks: sitting on the ground,
-    /// or in a seat aboard a vehicle.
+    /// Whether this body is seated as `/camp` asks: sitting on the ground or
+    /// on a deck, or in a seat aboard a vehicle.
     pub fn seated_for_camp(&self) -> bool {
-        self.is_sitting || self.aboard.is_some()
+        self.is_sitting || self.aboard.is_some_and(|a| a.seat().is_some())
     }
 
     /// True while this body sits at a vehicle's helm: its Move steers.
     pub fn at_helm(&self) -> bool {
-        self.aboard.is_some_and(|a| a.seat == super::vehicles::HELM)
+        self.aboard
+            .is_some_and(|a| a.seat() == Some(super::vehicles::HELM))
+    }
+
+    /// What this body's Move is measured against: where the server has it. A
+    /// Move made for anywhere else (`ClientWorldMsg::Move::frame`) is for a
+    /// place the body has left or not yet reached.
+    pub fn move_frame(&self) -> protocol::world::MoveFrame {
+        use protocol::world::MoveFrame;
+        match self.aboard.map(|a| a.place) {
+            None => MoveFrame::World,
+            Some(Place::Seat(_)) => MoveFrame::Seat,
+            Some(Place::Deck(_)) => MoveFrame::Deck,
+        }
     }
 
     /// True while this body, at a vehicle's helm, asks the vehicle to go
     /// somewhere: its last Move carries a direction. A camp is thirty seconds
     /// of sitting still, and a helm that flies is not that (`tick/camp.rs`);
-    /// a passenger is carried and steers nothing.
+    /// a passenger is carried and steers nothing (one who walks the deck is
+    /// not sitting at all).
     pub fn steering(&self) -> bool {
         let d = self.latest_direction;
         self.at_helm() && (d.x != 0.0 || d.y != 0.0 || d.z != 0.0)

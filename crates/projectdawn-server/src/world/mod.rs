@@ -22,6 +22,7 @@ mod clock;
 mod combat;
 mod connection;
 mod corpses;
+pub mod decks;
 pub mod encumbrance;
 mod entity;
 pub mod factions;

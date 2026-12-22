@@ -1261,6 +1261,7 @@ impl Walk {
             jumping: facing.1,
             yaw: facing.0,
             crouching: false,
+            frame: protocol::world::MoveFrame::World,
         });
     }
 

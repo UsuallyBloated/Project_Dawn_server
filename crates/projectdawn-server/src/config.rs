@@ -68,11 +68,16 @@ use std::env;
 /// of the smithy's doorway, carts and lobster pots on the quay, milestones as
 /// slabs. A 0.9.2 client draws the old ones where this server has none.
 ///
+/// 0.9.4: the camps, dens and lairs rebuilt (2026-12-20): caves a body walks
+/// into, the bandits' palisade, the Festering Mound, the spiders' catch and the
+/// Crawler's burrow. A 0.9.3 client draws solid heaps where this server has a
+/// way in, and open ground where it has walls.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.9.3";
+pub const MIN_CLIENT_VERSION: &str = "0.9.4";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -404,5 +409,14 @@ mod tests {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.9.3")), "{compiled}");
         assert!(!v("0.9.2").at_least(&compiled), "0.9.2 would still log in");
+    }
+
+    /// The last build with the old camps says 0.9.3: it would be stopped by a
+    /// palisade it does not draw and see a closed hill where there is a cave.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_with_the_old_camps() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.4")), "{compiled}");
+        assert!(!v("0.9.3").at_least(&compiled), "0.9.3 would still log in");
     }
 }

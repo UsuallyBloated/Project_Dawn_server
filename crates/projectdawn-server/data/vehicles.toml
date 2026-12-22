@@ -26,6 +26,24 @@
 # rider on its back, so its top (the rider's head) is the seat's height and
 # a body's 2 m. The client draws each kind to these numbers
 # (scripts/vehicle_model.gd).
+#
+# A kind with a `[vehicle.deck]` under its row carries people on their feet:
+# they walk about on it while it goes where the helm takes it
+# (`world/decks.rs`). They come aboard by a gangway and take a seat from
+# beside it.
+#
+#   floor           the deck's height over the hull's base, m
+#   capacity        how many may be aboard at once, seated and standing
+#   outline         corners [x, z] of the deck: convex, counter-clockwise with
+#                   x to the right and z up the page (the stern at the top).
+#                   Nobody walks or jumps over it, whatever is drawn there
+#   gangways        [deck x, deck z, ground x, ground z]: where someone coming
+#                   aboard stands, and where someone leaving is put
+#   boxes           [x0, z0, x1, z1, base, top] of what stands on the deck: a
+#                   step where its top is 0.5 m or less over the feet, a jump
+#                   up to 2 m over the deck's floor, a wall when it is taller,
+#                   something to walk under where its base is over the head
+#   posts           [x, z, radius, base, top], the same but round
 
 [[vehicle]]
 id = "griffon"
@@ -82,3 +100,51 @@ boarding_reach = 4.0
 park_secs = 300
 hull = [[0.0, -1.8, 1.0], [0.0, -0.6, 1.0], [0.0, 0.6, 1.0], [0.0, 1.8, 1.0]]
 seats = [[0.0, 0.35, 1.9], [-0.45, 0.35, 0.6], [0.45, 0.35, 0.6], [-0.45, 0.35, -0.6], [0.45, 0.35, -0.6], [0.0, 0.35, -1.9]]
+
+# A ship under a gas envelope: the first vehicle to walk about on. The wheel is
+# on the raised deck at the stern, up one step from the waist, where the two
+# gangways are; forward of that a cabin with a door, a bench and a chart
+# table; then the foredeck with a bench along each rail, the mast the envelope
+# hangs from, barrels, and crates to climb. Its hull is the envelope's shadow:
+# 22 m long and 6.6 m wide, 12.6 m tall, so it flies over the woods and not
+# among them, and it comes about slowly.
+[[vehicle]]
+id = "airship"
+name = "Airship"
+medium = "air"
+speed = 12.0
+turn_rate = 0.6
+top = 12.6
+boarding_reach = 5.0
+park_secs = 300
+hull = [[0.0, -7.7, 3.3], [0.0, -5.5, 3.3], [0.0, -3.3, 3.3], [0.0, -1.1, 3.3], [0.0, 1.1, 3.3], [0.0, 3.3, 3.3], [0.0, 5.5, 3.3], [0.0, 7.7, 3.3]]
+seats = [[0.0, 2.5, 5.9], [-1.8, 2.05, -2.45], [1.8, 2.05, -2.45], [-1.8, 2.05, -3.2], [1.8, 2.05, -3.2], [-0.5, 2.05, -0.84], [0.5, 2.05, -0.84], [-0.6, 2.95, 7.05], [0.6, 2.95, 7.05]]
+[vehicle.deck]
+floor = 1.6
+capacity = 12
+outline = [[1.9, 7.5], [-1.9, 7.5], [-2.3, 5.5], [-2.3, -3.0], [-1.6, -5.8], [-0.6, -7.5], [0.6, -7.5], [1.6, -5.8], [2.3, -3.0], [2.3, 5.5]]
+gangways = [[1.8, 3.0, 4.3, 3.0], [-1.8, 3.0, -4.3, 3.0]]
+boxes = [
+  [-2.3, 4.3, 2.3, 7.5, 1.6, 2.5],     # the raised deck at the stern
+  [-0.9, 3.7, 0.9, 4.3, 1.6, 2.05],    # the step up to it
+  [-0.35, 4.95, 0.35, 5.15, 2.5, 3.7], # the wheel
+  [-1.4, 6.85, 1.4, 7.5, 2.5, 2.95],   # the bench at the stern rail
+  [-1.2, -1.4, 1.2, -1.25, 1.6, 4.15], # the cabin: its forward wall
+  [-1.2, -1.25, -1.05, 1.85, 1.6, 4.15], # its port wall
+  [1.05, -1.25, 1.2, 1.85, 1.6, 4.15], # its starboard wall
+  [-1.2, 1.85, -0.6, 2.0, 1.6, 4.15],  # beside its door
+  [0.6, 1.85, 1.2, 2.0, 1.6, 4.15],    # beside its door
+  [-0.6, 1.85, 0.6, 2.0, 3.75, 4.15],  # over its door
+  [-1.35, -1.55, 1.35, 2.15, 4.15, 4.3], # its roof
+  [-1.05, -1.25, 1.05, -0.62, 1.6, 2.05], # the bench in it
+  [0.45, 0.2, 1.05, 1.2, 1.6, 2.4],    # the chart table
+  [-2.1, -3.7, -1.5, -2.1, 1.6, 2.05], # the bench at the port rail
+  [1.5, -3.7, 2.1, -2.1, 1.6, 2.05],   # the bench at the starboard rail
+  [0.1, -5.0, 1.0, -4.1, 1.6, 2.5],    # a crate
+  [1.0, -5.0, 1.75, -4.1, 1.6, 3.3],   # two more, one on the other
+]
+posts = [
+  [0.0, -3.0, 0.14, 1.6, 7.2],         # the mast
+  [-1.45, -4.4, 0.35, 1.6, 2.6],       # a barrel
+  [-1.4, -5.15, 0.3, 1.6, 2.45],       # a keg
+]

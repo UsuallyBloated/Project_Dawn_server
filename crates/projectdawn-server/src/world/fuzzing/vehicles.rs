@@ -105,6 +105,7 @@ use crate::world::vehicles::{self as rules, Medium, Pose, Vehicle, VehicleKind, 
 use crate::world::water::{FLOAT_DRAFT, WATER_REACH};
 use crate::world::{
     VEHICLE_CHANGE_COOLDOWN, VEHICLE_COMBAT_LOCKOUT, VEHICLE_LAND_HEIGHT, VEHICLE_MAX_HEIGHT,
+    VEHICLE_PLACE_COOLDOWN,
 };
 use protocol::world::{EntityId, MoveFrame, SlotRef, ANY_SEAT, ON_DECK, VEHICLE_ID_BASE};
 use renet::ClientId;
@@ -1538,9 +1539,11 @@ impl Voyage {
 
     /// The wait after a seat change, by the soak's book.
     fn waited(&self, who: usize) -> bool {
-        self.changed_at[who].is_none_or(|t| {
-            Self::secs(self.tick - t) + 1e-4 >= VEHICLE_CHANGE_COOLDOWN.as_secs_f32()
-        })
+        self.waited_for(who, VEHICLE_CHANGE_COOLDOWN)
+    }
+
+    fn waited_for(&self, who: usize, wait: std::time::Duration) -> bool {
+        self.changed_at[who].is_none_or(|t| Self::secs(self.tick - t) + 1e-4 >= wait.as_secs_f32())
     }
 
     /// Out of a fight, by the soak's book: not hurt inside the lockout.
@@ -1785,14 +1788,20 @@ impl Voyage {
                         "player {cid} went from one vehicle to another without the ground, {}",
                         self.what()
                     );
+                    let kind = self.vehicles.get(&v1).map(|v| v.kind);
+                    // (Shorter between two places on one deck.)
+                    let wait = if kind.is_some_and(|k| k.deck.is_some()) {
+                        VEHICLE_PLACE_COOLDOWN
+                    } else {
+                        VEHICLE_CHANGE_COOLDOWN
+                    };
                     assert!(
-                        self.waited(who),
+                        self.waited_for(who, wait),
                         "player {cid} changed seat inside the wait, {}",
                         self.what()
                     );
                     self.report.seat_moves += 1;
                     changed.push(who);
-                    let kind = self.vehicles.get(&v1).map(|v| v.kind);
                     if let Some(kind) = kind.filter(|k| k.deck.is_some()) {
                         // A seat is taken from beside it, and got up out of
                         // where it is.
@@ -3554,13 +3563,17 @@ fn play(u: &mut arbitrary::Unstructured, v: &mut Voyage) -> arbitrary::Result<()
                     }
                 }
             }
-            // A party on a deck: a vehicle with one is summoned under this
-            // player (the boat on the water, brought to it first), the
+            // A party on a deck: a vehicle with one (the soak's two, and the
+            // shipped ones) is summoned under this player (a boat on the
+            // water, brought to it first), the
             // others on foot are brought beside it and come aboard, and each
             // of them sets off across the deck while its owner steers it.
             30 | 31 => {
-                let decked: Vec<&'static VehicleKind> =
-                    soak_kinds().iter().filter(|k| k.deck.is_some()).collect();
+                let decked: Vec<&'static VehicleKind> = soak_kinds()
+                    .iter()
+                    .chain(crate::world::vehicles::kinds())
+                    .filter(|k| k.deck.is_some())
+                    .collect();
                 if decked.is_empty() {
                     continue;
                 }

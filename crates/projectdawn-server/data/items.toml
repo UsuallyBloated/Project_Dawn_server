@@ -22,6 +22,16 @@ vendor_price = 150
 weight = 0.5
 
 [[item]]
+path = "res://data/loot/items/airship_bell.tres"
+name = "Airship Bell"
+item_type = "misc"
+rarity = 3
+stack_size = 1
+vendor_price = 12000
+weight = 1.0
+vehicle_kind = "airship"
+
+[[item]]
 path = "res://data/loot/items/antidote.tres"
 name = "Antidote"
 item_type = "consumable"

@@ -18,17 +18,17 @@ use projectdawn_server::world::water::{Water, Waters, FLOAT_DRAFT};
 use protocol::world::{ANY_SEAT, VEHICLE_ID_BASE};
 use std::sync::Arc;
 
-const ZERO: Vec3 = Vec3 {
+pub(crate) const ZERO: Vec3 = Vec3 {
     x: 0.0,
     y: 0.0,
     z: 0.0,
 };
-const UP: Vec3 = Vec3 {
+pub(crate) const UP: Vec3 = Vec3 {
     x: 0.0,
     y: 1.0,
     z: 0.0,
 };
-const DOWN: Vec3 = Vec3 {
+pub(crate) const DOWN: Vec3 = Vec3 {
     x: 0.0,
     y: -1.0,
     z: 0.0,
@@ -40,7 +40,7 @@ const EAST: Vec3 = Vec3 {
 };
 /// The height of the ground these tests stand on: the harness's plate lies at the
 /// town's level.
-const GROUND: f32 = projectdawn_server::world::TOWN_LEVEL;
+pub(crate) const GROUND: f32 = projectdawn_server::world::TOWN_LEVEL;
 const FEATHER: &str = "res://data/loot/items/griffon_feather.tres";
 const GYRO_KEY: &str = "res://data/loot/items/gyrocopter_key.tres";
 const OAR: &str = "res://data/loot/items/rowboat_oar.tres";
@@ -48,10 +48,10 @@ const ABOARD: &str = "You cannot do that while aboard.";
 /// The one answer to a `Board` for a vehicle that is not there and for one out of reach.
 const NOTHING: &str = "There is nothing in reach to board.";
 const IN_A_FIGHT: &str = "You cannot board in the middle of a fight.";
-const TOO_HIGH: &str = "You are too high to get off. Fly lower first.";
+pub(crate) const TOO_HIGH: &str = "You are too high to get off. Fly lower first.";
 
 /// The seat changes told about `who`, in order: (vehicle, seat).
-fn aboard_of(msgs: &[ServerWorldMsg], who: i64) -> Vec<(Option<u64>, u8)> {
+pub(crate) fn aboard_of(msgs: &[ServerWorldMsg], who: i64) -> Vec<(Option<u64>, u8)> {
     msgs.iter()
         .filter_map(|m| match m {
             ServerWorldMsg::PlayerAboard {
@@ -63,7 +63,7 @@ fn aboard_of(msgs: &[ServerWorldMsg], who: i64) -> Vec<(Option<u64>, u8)> {
 }
 
 /// The vehicles shown, in order: (id, kind, owner).
-fn vehicle_spawns(msgs: &[ServerWorldMsg]) -> Vec<(u64, String, u64)> {
+pub(crate) fn vehicle_spawns(msgs: &[ServerWorldMsg]) -> Vec<(u64, String, u64)> {
     msgs.iter()
         .filter_map(|m| match m {
             ServerWorldMsg::VehicleSpawn {
@@ -74,12 +74,12 @@ fn vehicle_spawns(msgs: &[ServerWorldMsg]) -> Vec<(u64, String, u64)> {
         .collect()
 }
 
-fn despawned(msgs: &[ServerWorldMsg], what: u64) -> bool {
+pub(crate) fn despawned(msgs: &[ServerWorldMsg], what: u64) -> bool {
     msgs.iter()
         .any(|m| matches!(m, ServerWorldMsg::EntityDespawn { id } if *id == what))
 }
 
-fn teleports(msgs: &[ServerWorldMsg]) -> Vec<Vec3> {
+pub(crate) fn teleports(msgs: &[ServerWorldMsg]) -> Vec<Vec3> {
     msgs.iter()
         .filter_map(|m| match m {
             ServerWorldMsg::Teleport { pos } => Some(*pos),
@@ -88,13 +88,13 @@ fn teleports(msgs: &[ServerWorldMsg]) -> Vec<Vec3> {
         .collect()
 }
 
-fn says(msgs: &[ServerWorldMsg], prefix: &str) -> bool {
+pub(crate) fn says(msgs: &[ServerWorldMsg], prefix: &str) -> bool {
     system_lines(msgs).iter().any(|l| l.starts_with(prefix))
 }
 
 /// Keep the links of clients that have nothing to say up through a stretch where
 /// another acts: the server drops a client it has not heard from in ten seconds.
-fn beat(clients: &mut [&mut WorldClient]) {
+pub(crate) fn beat(clients: &mut [&mut WorldClient]) {
     for c in clients.iter_mut() {
         c.send_heartbeat();
         tick_one(&mut c.client, &mut c.transport);
@@ -102,7 +102,7 @@ fn beat(clients: &mut [&mut WorldClient]) {
 }
 
 /// Steer along `dir` for `ticks` Moves, then a zero Move.
-async fn steer(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: u32) {
+pub(crate) async fn steer(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: u32) {
     for _ in 0..ticks {
         c.send_move(*seq, dir);
         *seq += 1;
@@ -116,7 +116,7 @@ async fn steer(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: u32) {
 }
 
 /// Wait up to 3 s for a system line beginning `prefix`, keeping everything seen.
-async fn until_says(c: &mut WorldClient, prefix: &str) -> Vec<ServerWorldMsg> {
+pub(crate) async fn until_says(c: &mut WorldClient, prefix: &str) -> Vec<ServerWorldMsg> {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut out = Vec::new();
     while Instant::now() < deadline {

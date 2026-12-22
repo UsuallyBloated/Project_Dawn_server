@@ -69,7 +69,7 @@ fn jump_rise() -> f32 {
 
 /// A way on and off: a place on the deck's floor, where someone coming aboard
 /// by it is stood, and a place beside the hull, where someone leaving by it is
-/// put (when a body may be put there: `vehicles::way_ashore`).
+/// put (when a body may be put there: `vehicles::way_off`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gangway {
     pub deck: P2,
@@ -977,6 +977,430 @@ posts = [[0.0, -4.4, 0.2, 1.0, 6.0]]
         assert!(!deck.seat_in_reach(at(0.0, 1.5), &behind), "through a wall");
         assert_eq!(deck.out_of_seat(&SEATS[0], 0.0).pos.y, 1.0);
         assert_eq!(deck.out_of_seat(&SEATS[1], 0.0).pos.y, 1.45);
+    }
+
+    /// Everywhere the real step takes a body that starts at `start` and walks,
+    /// without a jump: places it stands, 0.2 m apart.
+    fn walked_from(deck: &Deck, start: OnDeck) -> Vec<Vec3f> {
+        let cell = |p: Vec3f| {
+            (
+                (p.x / 0.2).round() as i32,
+                (p.y / 0.1).round() as i32,
+                (p.z / 0.2).round() as i32,
+            )
+        };
+        let mut seen = std::collections::HashSet::from([cell(start.pos)]);
+        let mut out = vec![start.pos];
+        let mut next = 0;
+        while next < out.len() {
+            let at = out[next];
+            next += 1;
+            for k in 0..12 {
+                let a = k as f32 * std::f32::consts::TAU / 12.0;
+                let mut body = OnDeck {
+                    pos: at,
+                    yaw: 0.0,
+                    vertical: Vertical::default(),
+                };
+                deck.step(&mut body, (a.cos() * 0.21, a.sin() * 0.21), false, DT);
+                for _ in 0..40 {
+                    if !body.vertical.airborne {
+                        break;
+                    }
+                    deck.step(&mut body, (0.0, 0.0), false, DT);
+                }
+                assert!(!body.vertical.airborne, "never landed from {at:?}");
+                if seen.insert(cell(body.pos)) {
+                    out.push(body.pos);
+                }
+            }
+        }
+        out
+    }
+
+    /// The decks people walk on: from every gangway the real step reaches every
+    /// other one and comes beside every seat, from every seat it gets back to a
+    /// gangway, and a jump from somewhere it walked to takes it onto every top
+    /// (a crate nobody can get onto would be a wall drawn as a crate).
+    #[test]
+    fn a_shipped_deck_is_walked_from_end_to_end() {
+        let decked: Vec<_> = crate::world::vehicles::kinds()
+            .iter()
+            .filter_map(|k| k.deck.as_ref().map(|d| (k, d)))
+            .collect();
+        assert!(!decked.is_empty(), "no kind has a deck");
+        for (kind, deck) in decked {
+            let id = &kind.id;
+            let near = |walked: &[Vec3f], p: P2| {
+                walked
+                    .iter()
+                    .any(|w| P2::of(*w).dist_to(p) <= 0.3 && (w.y - deck.floor).abs() < 1e-3)
+            };
+            for (n, from) in deck.gangways.iter().enumerate() {
+                let walked = walked_from(deck, deck.at_gangway(from, 0.0));
+                for (m, to) in deck.gangways.iter().enumerate() {
+                    assert!(
+                        near(&walked, to.deck),
+                        "{id}: no way from gangway {n} to {m}"
+                    );
+                }
+                for (s, seat) in kind.seats.iter().enumerate() {
+                    assert!(
+                        walked.iter().any(|w| deck.seat_in_reach(*w, seat)),
+                        "{id}: seat {s} is in reach of nowhere gangway {n} leads"
+                    );
+                }
+                // Onto everything that can be stood on, a jump at most from
+                // somewhere the last one led.
+                let mut stood = walked;
+                let mut left: Vec<Prism> = deck
+                    .standing()
+                    .filter(|p| p.flags & FLAG_STAND != 0)
+                    .collect();
+                let middle = |p: &Prism| {
+                    let n = p.corners.len() as f32;
+                    P2::new(
+                        p.corners.iter().map(|c| c.x).sum::<f32>() / n,
+                        p.corners.iter().map(|c| c.z).sum::<f32>() / n,
+                    )
+                };
+                loop {
+                    let before = left.len();
+                    left.retain(|p| {
+                        if stood.iter().any(|w| (w.y - p.top).abs() < 1e-3) {
+                            return false;
+                        }
+                        let to = middle(p);
+                        let mut got = None;
+                        for w in stood.iter().filter(|w| P2::of(**w).dist_to(to) <= 1.8) {
+                            let mut body = OnDeck {
+                                pos: *w,
+                                yaw: 0.0,
+                                vertical: Vertical::default(),
+                            };
+                            for tick in 0..24 {
+                                let here = P2::of(body.pos);
+                                let far = here.dist_to(to).max(1e-4);
+                                let pace = STEP.min(far) / far;
+                                let way = ((to.x - here.x) * pace, (to.z - here.z) * pace);
+                                deck.step(&mut body, way, tick == 0, DT);
+                                sound(deck, &body, "climbing");
+                            }
+                            if (body.pos.y - p.top).abs() < 1e-3 {
+                                got = Some(body.pos);
+                                break;
+                            }
+                        }
+                        stood.extend(got);
+                        got.is_none()
+                    });
+                    if left.len() == before {
+                        break;
+                    }
+                }
+                // (What stands under a low roof is no place to stand.)
+                left.retain(|p| deck.room_at(middle(p), p.top));
+                assert!(left.is_empty(), "{id}: nobody gets onto {left:?}");
+            }
+            for (s, seat) in kind.seats.iter().enumerate() {
+                let walked = walked_from(deck, deck.out_of_seat(seat, 0.0));
+                assert!(
+                    deck.gangways.iter().any(|g| near(&walked, g.deck)),
+                    "{id}: no way ashore from seat {s}"
+                );
+            }
+        }
+    }
+
+    /// How far a held answer may be from the one asked for again, m (and m/s).
+    const FIXTURE_NEAR: f32 = 5e-4;
+    /// How many cases of each sort the answers file holds, by name: a body
+    /// that went where it asked, was held or turned aside, stepped up, came
+    /// down or stayed up at an edge, jumped, was going up, was coming down,
+    /// landed, was stopped by an underside, was turned aside in the air, and
+    /// began inside something.
+    const FIXTURE_SORTS: [(&str, usize); 11] = [
+        ("free", 30),
+        ("held", 120),
+        ("up", 60),
+        ("edge", 60),
+        ("jump", 50),
+        ("rising", 50),
+        ("falling", 60),
+        ("landing", 60),
+        ("under", 40),
+        ("turned", 60),
+        ("inside", 40),
+    ];
+    const FIXTURE_HEADER: &str = "\
+# Written by `cargo test` (world/decks.rs, step_fixtures); do not edit.
+# Regenerate with PD_WRITE_FIXTURES=1 after a deliberate change to the step.
+# What a body's step on a deck answers, for the client's
+# tools/check_deck_step.gd to replay through its copy (scripts/deck_walk.gd).
+# deck name floor  (what follows, to the next deck, is of it)
+# outline x z ...  (its corners)
+# box x0 z0 x1 z1 base top
+# post x z radius base top
+# step deck sort x y z airborne vy from_y dx dz jump dt -> x y z airborne vy from_y jumped
+";
+
+    /// The decks the answers are made on, with their tables as written: the
+    /// test's own, and every shipped one.
+    fn fixture_decks() -> Vec<(String, RawDeck, Deck)> {
+        #[derive(Deserialize)]
+        struct Row {
+            id: String,
+            deck: Option<RawDeck>,
+        }
+        #[derive(Deserialize)]
+        struct Rows {
+            vehicle: Vec<Row>,
+        }
+        let shipped: Rows =
+            toml::from_str(include_str!("../../data/vehicles.toml")).expect("the table reads");
+        std::iter::once(("test".to_string(), raw()))
+            .chain(
+                shipped
+                    .vehicle
+                    .into_iter()
+                    .filter_map(|r| r.deck.map(|d| (r.id, d))),
+            )
+            .map(|(id, raw)| {
+                let deck = Deck::build(&raw).expect("a deck that loads builds");
+                (id, raw, deck)
+            })
+            .collect()
+    }
+
+    fn describe(decks: &[(String, RawDeck, Deck)]) -> String {
+        use std::fmt::Write;
+        let mut out = String::from(FIXTURE_HEADER);
+        for (id, raw, _) in decks {
+            writeln!(out, "deck {id} {:?}", raw.floor).unwrap();
+            out.push_str("outline");
+            for [x, z] in &raw.outline {
+                write!(out, " {x:?} {z:?}").unwrap();
+            }
+            out.push('\n');
+            for b in &raw.boxes {
+                out.push_str("box");
+                b.iter().for_each(|v| write!(out, " {v:?}").unwrap());
+                out.push('\n');
+            }
+            for p in &raw.posts {
+                out.push_str("post");
+                p.iter().for_each(|v| write!(out, " {v:?}").unwrap());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    fn same_body(a: &OnDeck, b: &OnDeck) -> bool {
+        let (v, w) = (a.vertical, b.vertical);
+        a.pos.distance_to(b.pos) <= FIXTURE_NEAR
+            && v.airborne == w.airborne
+            && (!v.airborne
+                || ((v.vy - w.vy).abs() <= FIXTURE_NEAR
+                    && (v.from_y - w.from_y).abs() <= FIXTURE_NEAR))
+    }
+
+    /// The step's answers on random walks over the fixture decks, as the text
+    /// the client's `tools/check_deck_step.gd` replays through
+    /// `scripts/deck_walk.gd`: so many of each sort of case, and only those
+    /// whose answer does not hang on the last bit (each is asked again from a
+    /// start and a step nudged a little each way, and dropped unless every
+    /// answer agrees).
+    fn step_fixtures(decks: &[(String, RawDeck, Deck)]) -> String {
+        use std::fmt::Write;
+        const NUDGE: f32 = 3e-5;
+        let mut out = describe(decks);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0xDECC);
+        let mut left: std::collections::BTreeMap<(&str, usize), usize> = FIXTURE_SORTS
+            .iter()
+            .flat_map(|&(sort, n)| (0..decks.len()).map(move |d| ((sort, d), n / 2)))
+            .collect();
+        let mut walks = 0;
+        while left.values().any(|n| *n > 0) {
+            walks += 1;
+            assert!(walks < 60_000, "the deck fixtures do not fill: {left:?}");
+            let n = walks % decks.len();
+            let (id, _, deck) = &decks[n];
+            let far = deck.outline.iter().fold(0.0f32, |f, p| f.max(p.z.abs()));
+            // Anywhere on the deck, now and then inside something by less than
+            // a body's radius (where a client's body is put when the server's
+            // word moves it).
+            let p = P2::new(rng.gen_range(-3.0..3.0), rng.gen_range(-far..far));
+            let y = deck.floor_at(p, f32::MAX);
+            let inside = !deck.room_at(p, y);
+            if inside && !(deck.holds(p) && rng.gen_bool(0.2)) {
+                continue;
+            }
+            let mut body = OnDeck {
+                pos: Vec3f { x: p.x, y, z: p.z },
+                yaw: 0.0,
+                vertical: Vertical::default(),
+            };
+            let (mut a, mut pace) = (0.0f32, 0.0f32);
+            for tick in 0..60 {
+                if tick % 9 == 0 {
+                    a = rng.gen_range(0.0..std::f32::consts::TAU);
+                    pace = [0.0, 2.5, 5.0, 5.0, 8.25][rng.gen_range(0..5)];
+                }
+                let dt = [DT, DT, 1.0 / 60.0, 1.0 / 144.0][rng.gen_range(0..4)];
+                let (dx, dz) = (a.cos() * pace * dt, a.sin() * pace * dt);
+                let jump = rng.gen_bool(0.12);
+                let from = body;
+                let jumped = deck.step(&mut body, (dx, dz), jump, dt);
+                let turned =
+                    P2::of(body.pos).dist_to(P2::new(from.pos.x + dx, from.pos.z + dz)) > 2e-3;
+                let rise = body.pos.y - from.pos.y;
+                // (How high the jump's own arc goes in this step.)
+                let arc = from.vertical.vy * dt - 0.5 * fall::GRAVITY * dt * dt;
+                let sort = if tick == 0 && inside {
+                    "inside"
+                } else if jumped {
+                    "jump"
+                } else if !from.vertical.airborne {
+                    if rise > 1e-3 {
+                        "up"
+                    } else if rise < -1e-3 || body.vertical.airborne || {
+                        // (Held up over an edge: no floor of its own under it.)
+                        deck.floor_at(P2::of(body.pos), body.pos.y + 1e-3) < body.pos.y - 1e-3
+                    } {
+                        "edge"
+                    } else if turned {
+                        "held"
+                    } else {
+                        "free"
+                    }
+                } else if !body.vertical.airborne {
+                    "landing"
+                } else if arc > 1e-3 && rise < arc - 1e-3 {
+                    "under"
+                } else if turned {
+                    "turned"
+                } else if rise > 0.0 {
+                    "rising"
+                } else {
+                    "falling"
+                };
+                let wanted = left.get_mut(&(sort, n)).expect("every sort is counted");
+                if *wanted == 0 {
+                    continue;
+                }
+                let steady = [
+                    (NUDGE, 0.0, 0.0, 0.0),
+                    (-NUDGE, 0.0, 0.0, 0.0),
+                    (0.0, NUDGE, 0.0, 0.0),
+                    (0.0, -NUDGE, 0.0, 0.0),
+                    (0.0, 0.0, NUDGE, 0.0),
+                    (0.0, 0.0, -NUDGE, 0.0),
+                    (0.0, 0.0, 0.0, NUDGE),
+                    (0.0, 0.0, 0.0, -NUDGE),
+                ]
+                .iter()
+                .all(|(nx, nz, na, nb)| {
+                    let mut other = from;
+                    other.pos.x += nx;
+                    other.pos.z += nz;
+                    let j = deck.step(&mut other, (dx + na, dz + nb), jump, dt);
+                    j == jumped && same_body(&other, &body)
+                });
+                if !steady {
+                    continue;
+                }
+                *wanted -= 1;
+                let said = |b: &OnDeck| {
+                    let v = b.vertical;
+                    format!(
+                        "{:?} {:?} {:?} {} {:?} {:?}",
+                        b.pos.x,
+                        b.pos.y,
+                        b.pos.z,
+                        u8::from(v.airborne),
+                        v.vy,
+                        v.from_y
+                    )
+                };
+                writeln!(
+                    out,
+                    "step {id} {sort} {} {dx:?} {dz:?} {} {dt:?} -> {} {}",
+                    said(&from),
+                    u8::from(jump),
+                    said(&body),
+                    u8::from(jumped)
+                )
+                .unwrap();
+            }
+        }
+        out
+    }
+
+    /// `data/deck_step_fixtures.txt` holds what the step answers. The client's
+    /// check replays the file through its own copy (`scripts/deck_walk.gd`), so
+    /// a change to the rule on one side alone fails here or there. After a
+    /// deliberate change, run once with PD_WRITE_FIXTURES=1 and commit the file.
+    #[test]
+    fn the_deck_fixtures_are_current() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/data/deck_step_fixtures.txt");
+        let decks = fixture_decks();
+        if std::env::var("PD_WRITE_FIXTURES").as_deref() == Ok("1") {
+            std::fs::write(path, step_fixtures(&decks)).unwrap();
+        }
+        let held = std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        const STALE: &str = "data/deck_step_fixtures.txt is not what the step answers now; if \
+             a deck or the step was changed on purpose, rerun with PD_WRITE_FIXTURES=1, commit \
+             the file, and make the same change in the client's scripts/deck_walk.gd";
+        let tables: String = held
+            .lines()
+            .filter(|l| !l.starts_with("step "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(
+            tables == describe(&decks),
+            "the decks in the file are not the decks. {STALE}"
+        );
+        let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+        for line in held.lines().filter(|l| l.starts_with("step ")) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            assert!(f.len() == 21 && f[13] == "->", "a line reads wrong: {line}");
+            let num = |i: usize| -> f32 {
+                f[i].parse()
+                    .unwrap_or_else(|_| panic!("the fixtures hold {:?} for a number", f[i]))
+            };
+            let body = |i: usize| OnDeck {
+                pos: Vec3f {
+                    x: num(i),
+                    y: num(i + 1),
+                    z: num(i + 2),
+                },
+                yaw: 0.0,
+                vertical: Vertical {
+                    airborne: f[i + 3] == "1",
+                    vy: num(i + 4),
+                    from_y: num(i + 5),
+                    harmless: false,
+                },
+            };
+            let (_, _, deck) = decks
+                .iter()
+                .find(|(id, ..)| id == f[1])
+                .unwrap_or_else(|| panic!("no deck {}", f[1]));
+            let (mut got, want) = (body(3), body(14));
+            let jumped = deck.step(&mut got, (num(9), num(10)), f[11] == "1", num(12));
+            assert!(
+                same_body(&got, &want) && jumped == (f[20] == "1"),
+                "{line}\n  the step answers {got:?}. {STALE}"
+            );
+            *counts.entry(f[2]).or_default() += 1;
+        }
+        for (sort, n) in FIXTURE_SORTS {
+            let held = counts.get(sort).copied().unwrap_or(0);
+            assert!(held >= n, "{held} cases of {sort}. {STALE}");
+        }
     }
 
     /// Every load rule refuses a deck planted to break it.

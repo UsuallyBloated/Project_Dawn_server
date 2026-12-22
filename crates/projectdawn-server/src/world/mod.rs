@@ -201,6 +201,10 @@ pub const VEHICLE_COMBAT_LOCKOUT: Duration = Duration::from_secs(10);
 /// moving seat, summoning, putting away): what a stream of forged toggles
 /// can make peers' screens draw.
 pub const VEHICLE_CHANGE_COOLDOWN: Duration = Duration::from_secs(2);
+/// The same between two places aboard one deck (into a seat, up out of it):
+/// people sit down and get up as they walk about, so it is shorter, and as
+/// long as the pose relay's own interval, which holds the same thing back.
+pub const VEHICLE_PLACE_COOLDOWN: Duration = Duration::from_millis(500);
 /// The least time between two relayed jumps from one player. An honest
 /// client cannot jump again until it lands (0.7 s at its 7 m/s and 20 m/s²),
 /// so this never clips a real jump, and it caps what a forged stream of

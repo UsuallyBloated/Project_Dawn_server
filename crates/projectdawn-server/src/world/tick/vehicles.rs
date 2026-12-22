@@ -43,7 +43,10 @@ use crate::world::decks::{Deck, OnDeck};
 use crate::world::obstacles::P2;
 use crate::world::terrain::Terrain;
 use crate::world::vehicles::{self as rules, Medium, Pose, Vehicle, VehicleKind, HELM};
-use crate::world::{fall, VEHICLE_CHANGE_COOLDOWN, VEHICLE_COMBAT_LOCKOUT, VEHICLE_LAND_HEIGHT};
+use crate::world::{
+    fall, VEHICLE_CHANGE_COOLDOWN, VEHICLE_COMBAT_LOCKOUT, VEHICLE_LAND_HEIGHT,
+    VEHICLE_PLACE_COOLDOWN,
+};
 use protocol::world::{ANY_SEAT, ON_DECK};
 
 /// The refusal for taking a seat, or summoning a vehicle, in a fight.
@@ -808,18 +811,23 @@ fn board(
             refuse(&mut *parts.server, "You are already aboard.");
             return;
         }
-        if conn
-            .vehicle_changed_at
-            .is_some_and(|t| now.saturating_duration_since(t) < VEHICLE_CHANGE_COOLDOWN)
-        {
-            refuse(&mut *parts.server, WAIT);
-            return;
-        }
         let Some(vehicle) = parts.vehicles.get_mut(&vid) else {
             // Aboard a vehicle that is gone: the next vehicle step sets the
             // body down (`step_vehicles`).
             return;
         };
+        let wait = if vehicle.kind.deck.is_some() {
+            VEHICLE_PLACE_COOLDOWN
+        } else {
+            VEHICLE_CHANGE_COOLDOWN
+        };
+        if conn
+            .vehicle_changed_at
+            .is_some_and(|t| now.saturating_duration_since(t) < wait)
+        {
+            refuse(&mut *parts.server, WAIT);
+            return;
+        }
         let to = match change_place(vehicle, cid, &a.place, seat, conn.yaw) {
             Ok(to) => to,
             Err(why) => {

@@ -355,7 +355,11 @@ pub async fn run(
         // measured at the top so every path out of the body (a `continue`
         // included) is counted.
         if let Some(started) = tick_started {
-            world.tick_health.record_tick(started.elapsed());
+            let took = started.elapsed();
+            world.tick_health.record_tick(took);
+            if let Some(Ok(mut times)) = world.cfg.tick_times.as_ref().map(|t| t.lock()) {
+                times.push(super::health::micros(took));
+            }
         }
         interval.tick().await;
         let now = Instant::now();

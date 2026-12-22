@@ -56,20 +56,28 @@ pub async fn start_both() -> Harness {
 }
 
 pub async fn start_both_opts(fizzles: bool) -> Harness {
-    start_with(fizzles, None, None, None, None).await
+    start_with(fizzles, None, None, None, None, None).await
+}
+
+/// A server that also hands back how long each of its ticks' work took, in
+/// microseconds (`Config::tick_times`). Fizzles off, as `start_both`.
+pub async fn start_timed() -> (Harness, Arc<std::sync::Mutex<Vec<u32>>>) {
+    let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let h = start_with(false, None, None, None, None, Some(Arc::clone(&times))).await;
+    (h, times)
 }
 
 /// A server where saying `line` panics the speaker's message handler
 /// (`Config::panic_probe`), for the panic containment test.
 pub async fn start_with_panic_probe(line: &str) -> Harness {
-    start_with(false, Some(line.to_string()), None, None, None).await
+    start_with(false, Some(line.to_string()), None, None, None, None).await
 }
 
 /// A server on a ground of the test's own (`Config::terrain`, the height
 /// model): a ramp or a ridge in place of the flat default. Fizzles off, as
 /// `start_both`.
 pub async fn start_with_terrain(terrain: projectdawn_server::world::terrain::Terrain) -> Harness {
-    start_with(false, None, Some(Arc::new(terrain)), None, None).await
+    start_with(false, None, Some(Arc::new(terrain)), None, None, None).await
 }
 
 /// A server on a flat plate at the floor, height 0, the ground the tests
@@ -97,6 +105,7 @@ pub async fn start_with_obstacles(
         Some(Arc::new(floor_plate())),
         None,
         Some(Arc::new(obstacles)),
+        None,
     )
     .await
 }
@@ -116,6 +125,7 @@ pub async fn start_with_roamers(
         Some(Arc::new(terrain)),
         Some(roam_table.to_string()),
         None,
+        None,
     )
     .await
 }
@@ -126,6 +136,7 @@ async fn start_with(
     terrain: Option<Arc<projectdawn_server::world::terrain::Terrain>>,
     roam_table: Option<String>,
     obstacles: Option<Arc<projectdawn_server::world::obstacles::Obstacles>>,
+    tick_times: Option<Arc<std::sync::Mutex<Vec<u32>>>>,
 ) -> Harness {
     // Opt-in server tracing for triage: RUST_LOG=info cargo test ... --nocapture
     // makes the in-process server's tracing lines visible. try_init so the
@@ -185,6 +196,7 @@ async fn start_with(
             })),
             roamers: roam_table.is_some(),
             roam_table,
+            tick_times,
         });
 
     let pool = db::open(&url).await.expect("open pool");

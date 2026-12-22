@@ -12,6 +12,7 @@ mod common;
 
 mod admin;
 mod death;
+mod deck_load;
 mod decks;
 mod durability;
 mod falls;

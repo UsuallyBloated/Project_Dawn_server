@@ -144,6 +144,11 @@ pub struct Config {
     /// The roam table to run in place of the compiled `zone_roam.toml`. None
     /// for a running server; only the integration harness hands one in.
     pub roam_table: Option<String>,
+    /// Where the world loop also writes how long each tick's work took, in
+    /// microseconds, beside its own once-a-minute report (`world::health`).
+    /// None for a running server; only the integration harness hands one in,
+    /// to time a crowded ship with real clients aboard.
+    pub tick_times: Option<std::sync::Arc<std::sync::Mutex<Vec<u32>>>>,
 }
 
 /// The 32-byte renet netcode private key. A newtype so its `Debug` can never
@@ -224,6 +229,7 @@ impl Config {
             obstacles: None,
             roamers: env::var("PD_NO_ROAMERS").as_deref() != Ok("1"),
             roam_table: None,
+            tick_times: None,
         })
     }
 }
@@ -274,6 +280,7 @@ mod tests {
             obstacles: None,
             roamers: true,
             roam_table: None,
+            tick_times: None,
         };
         let shown = format!("{cfg:?}");
         assert!(shown.contains("<redacted>"), "{shown}");

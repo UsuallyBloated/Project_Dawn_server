@@ -1419,6 +1419,9 @@ pub(in crate::world) fn relay_vehicles(
 }
 
 #[cfg(test)]
+mod cost;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::world::connection::Flight;

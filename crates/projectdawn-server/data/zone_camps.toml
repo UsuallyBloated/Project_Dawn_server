@@ -27,45 +27,52 @@
 #
 # Coordinates are world-space (Vector3 in Godot: y is up, north is -z and east
 # +x, and the y written here is a placeholder the ground overrides). Spawn-point offsets at runtime
-# apply a random XZ jitter within `radius`. The town is the 150 m of flat
-# ground round the origin; the nearest spawn is 180 m from it.
+# apply a random XZ jitter within `radius`. The town is Coldrun on the
+# Sundered Bay (its market at world (-822, 739)); its nearest spawn is about
+# 180 m from the market.
 
 default_radius = 3.0
 default_respawn = 35.0
 
 # ── Ring 1 · 200-350 m · lvl 1-2 ──────────────────────────────────────
+# MOVED 2026-12-17 with the town (docs/design/harbour_town_plan.md in the
+# client repo): the town is Coldrun on the Sundered Bay, its market at world
+# (-822, 739), and ring 1 (with the Shallow Graves) stands in the country
+# between it and the Old Watch at the old crossroads; ring 2 and beyond are
+# where they were, round the Old Watch.
+#
 # The integration harness aims its camp-pull tests at the Bonepile's
-# [-216, -54] spawn (`tests/world/common`, CAMP_PULL_SPAWN): the one spawn whose
-# aggro circle overlaps no other, 78 m from the rest of its camp, so exactly
+# [-1060, 660] spawn (`tests/world/common`, CAMP_PULL_SPAWN): the one spawn whose
+# aggro circle overlaps no other, 72 m from the rest of its camp, so exactly
 # one slow level 1 skeleton pulls. Move it and that constant together.
 [[camp]]
-desc = "Bonepile — decrepit skeletons lurking west of the safe area"
+desc = "Bonepile — decrepit skeletons lurking on the dunes west of Coldrun"
 mob = { name = "Decrepit Skeleton", level = 1, hp = 16.0, dmg = 3, xp = 10, speed = 1.8, aggro = 8.0, faction = "restless_dead", alignment = "undead" }
 spawns = [
-    [-222.0, 0.0, -132.0],
-    [-240.0, 0.0, -138.0],
-    [-216.0, 0.0, -54.0],
-    [-204.0, 0.0, -156.0],
+    [-1000.0, 0.0, 700.0],
+    [-1014.0, 0.0, 692.0],
+    [-1060.0, 0.0, 660.0],
+    [-992.0, 0.0, 715.0],
 ]
 
 [[camp]]
-desc = "Wolf Run — the pack that hunts south of the eastern road (wolf_threat)"
+desc = "Wolf Run — the pack that hunts the slopes north of the harbour road (wolf_threat)"
 mob = { name = "Grey Wolf", level = 1, hp = 16.0, dmg = 3, xp = 10, speed = 4.0, aggro = 12.0, faction = "wildlife", alignment = "neutral" }
 spawns = [
-    [274.0, 0.0, 190.0],
-    [292.0, 0.0, 202.0],
-    [268.0, 0.0, 214.0],
-    [286.0, 0.0, 196.0],
+    [-706.0, 0.0, 424.0],
+    [-688.0, 0.0, 436.0],
+    [-712.0, 0.0, 448.0],
+    [-694.0, 0.0, 418.0],
 ]
 
 [[camp]]
-desc = "Rat Warrens — plague rats out the back of Brom's cellar (rat_infestation)"
+desc = "Rat Warrens — plague rats in the sawmill's log yard east of Coldrun (rat_infestation)"
 mob = { name = "Plague Rat", level = 2, hp = 26.0, dmg = 5, xp = 18, speed = 4.2, aggro = 14.0, faction = "wildlife", alignment = "neutral" }
 spawns = [
-    [140.0, 0.0, -116.0],
-    [154.0, 0.0, -116.0],
-    [146.0, 0.0, -128.0],
-    [160.0, 0.0, -119.0],
+    [-625.0, 0.0, 734.0],
+    [-611.0, 0.0, 734.0],
+    [-619.0, 0.0, 722.0],
+    [-605.0, 0.0, 731.0],
 ]
 
 # ── Ring 2 · 450-700 m · lvl 3-4 ───────────────────────────────────────
@@ -73,9 +80,9 @@ spawns = [
 desc = "Shallow Graves — rotting skeletons clawing out of the earth"
 mob = { name = "Rotting Skeleton", level = 3, hp = 38.0, dmg = 7, xp = 28, speed = 2.2, aggro = 10.0, faction = "restless_dead", alignment = "undead" }
 spawns = [
-    [398.0, 0.0, -324.0],
-    [422.0, 0.0, -306.0],
-    [380.0, 0.0, -360.0],
+    [-562.0, 0.0, 476.0],
+    [-538.0, 0.0, 494.0],
+    [-580.0, 0.0, 440.0],
 ]
 
 [[camp]]

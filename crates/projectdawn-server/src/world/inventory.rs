@@ -1592,6 +1592,13 @@ impl PlayerInventory {
             return Err(MoveError::TooFewToSplit);
         }
         let src_path = src_entry.item_path.clone();
+        // A bag is a stack of one, so "split one off" moves the whole bag, and
+        // a split does not carry the contents with it: `ensure_bag_init` below
+        // would drop them. MoveItem is how a full bag moves. Our client never
+        // sends this; a modified one could, and would break the ledger's books.
+        if self.bag_key_is_nonempty(src as u8) {
+            return Err(MoveError::BagNotEmpty);
+        }
         // Validate dst before mutating either slot.
         // Not collapsible, whatever clippy says: folding the stack check into
         // the guard sends a same-item stack under the cap to the `Some(_)` arm,
@@ -3823,6 +3830,29 @@ mod tests {
         });
         inv.ensure_bag_init(3);
         assert!(!inv.bags.contains_key(&3u8));
+    }
+
+    #[test]
+    fn splitting_a_bag_never_loses_what_it_holds() {
+        let mut inv = PlayerInventory::new();
+        inv.base[0] = Some(InventoryEntry {
+            item_path: POUCH.into(),
+            count: 1,
+        });
+        inv.ensure_bag_init(0);
+        inv.bags.get_mut(&0u8).expect("bag init")[2] = Some(InventoryEntry {
+            item_path: POTION.into(),
+            count: 3,
+        });
+        let before = inv.all_stacks();
+        assert_eq!(inv.split_base(0, 1, 1), Err(MoveError::BagNotEmpty));
+        assert_eq!(inv.all_stacks(), before, "a refused split moves nothing");
+        assert!(inv.base[1].is_none());
+        // Empty, there is nothing to lose: it goes across whole.
+        inv.bags.get_mut(&0u8).expect("bag")[2] = None;
+        inv.split_base(0, 1, 1).expect("an empty bag splits across");
+        assert!(inv.base[0].is_none() && !inv.bags.contains_key(&0u8));
+        assert_eq!(inv.bags.get(&1u8).expect("its slots came along").len(), 4);
     }
 
     #[test]

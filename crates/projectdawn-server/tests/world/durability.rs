@@ -767,6 +767,7 @@ async fn a_death_after_an_unsaved_bank_withdrawal_leaves_the_item_in_one_place()
         .expect("seed the vault");
     }
     let token = gm_world_token(&h.auth_url, &h.db_url, "bankdeath", &session, char_id).await;
+    stand_beside(&h.db_url, char_id, "thalia").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::InventorySnapshot { .. })
@@ -867,7 +868,9 @@ async fn a_stop_signal_saves_everyone_and_tells_them() {
     let (b_session, b_char, b_token) =
         provision_client(&h.auth_url, "stopb", "Stander", "Human", "Warrior").await;
     fund_char(&h.db_url, a_char).await;
+    stand_beside(&h.db_url, a_char, "elara").await;
     let mut a = WorldClient::start(a_token, &a_session, a_char).await;
+    stand_beside(&h.db_url, b_char, "elara").await;
     let mut b = WorldClient::start(b_token, &b_session, b_char).await;
 
     a.send_buy_item(0, "Bread Loaf", 1);
@@ -909,7 +912,7 @@ async fn a_stop_signal_saves_everyone_and_tells_them() {
         .await
         .expect("position row");
     assert!(
-        pos_x.unwrap_or(0.0) > 3.0,
+        pos_x.unwrap_or(0.0) > beside("elara").x + 3.0,
         "the walk was not saved: pos_x = {pos_x:?}"
     );
     let loaves = count_item_rows(
@@ -933,6 +936,7 @@ async fn a_failed_logout_save_holds_the_relogin_until_it_lands() {
     let (session, char_id, token) =
         provision_client(&h.auth_url, "savefail", "Unsaved", "Human", "Warrior").await;
     fund_char(&h.db_url, char_id).await;
+    stand_beside(&h.db_url, char_id, "elara").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     a.send_buy_item(0, "Bread Loaf", 1);
     a.wait_for(
@@ -1035,6 +1039,7 @@ async fn a_quest_turn_in_saves_its_reward_xp_with_the_completion() {
             .expect("seed a finished quest");
     }
     let before = char_xp_level(&h.db_url, char_id).await;
+    stand_beside(&h.db_url, char_id, "brom").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
 
     send_msg(

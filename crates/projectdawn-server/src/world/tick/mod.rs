@@ -209,17 +209,18 @@ pub async fn run(
     tracing::info!(
         waters = %terrain.waters().describe(),
         rivers = %terrain.waters().describe_rivers(),
+        seas = %terrain.waters().describe_seas(),
         "water"
     );
     let terrain = Arc::new((*terrain).clone().with_obstacles(obstacles));
     // Wandering wildlife (world/roam.rs): the roam map is the ground an
-    // animal may stand on, flooded once from the town (the starter spawn)
-    // over this server's own terrain. With `Config::roamers` off
-    // (`PD_NO_ROAMERS=1`) the roam table is not loaded and only the camps
+    // animal may stand on, flooded once from the settlements (the Old Watch
+    // and Coldrun) over this server's own terrain. With `Config::roamers`
+    // off (`PD_NO_ROAMERS=1`) the roam table is not loaded and only the camps
     // spawn.
-    let roam_map = Arc::new(super::roam_map::RoamMap::build(
+    let roam_map = Arc::new(super::roam_map::RoamMap::build_from(
         &terrain,
-        (super::STARTER_SPAWN.x, super::STARTER_SPAWN.z),
+        &super::roam::SETTLEMENTS,
     ));
     let spawner = if cfg.roamers {
         Spawner::with_roamers(

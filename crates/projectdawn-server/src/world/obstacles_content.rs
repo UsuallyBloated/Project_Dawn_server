@@ -1,7 +1,8 @@
 //! The zone's compiled obstacles held to the content that stands among them
 //! (`docs/design/obstacle_collision.md`): the town's people, the arrival
-//! points and every camp's spawns on free ground, the town's four gates open
-//! and its wall shut everywhere else, and no pocket: no free ground a body
+//! points and every camp's spawns on free ground, Coldrun's four gates open
+//! and its walls shut everywhere else, its people walked to from the arrival
+//! point, and no pocket: no free ground a body
 //! could be put on and never leave. The
 //! client's exporter bakes the scenery; these hold it on the server side, so
 //! a wall drawn across a gate, a tent pitched on a spawn or a fence closed
@@ -23,22 +24,39 @@ const POCKET_CELL: f32 = 0.2;
 /// walks between them.
 const BODY_WIDTH: f32 = 2.0 * BODY_RADIUS;
 
-/// How far the town's wall stands from the arrival point on each side (100 m
-/// wall to wall since 2026-11-30; 180 m before). LOCKSTEP with the client's
-/// `ZoneLayout.TOWN_HALF`, which draws the wall: `check_constant_lockstep.gd`
-/// holds the two together, and the gate test below walks the compiled wall.
-const TOWN_WALL_HALF: f32 = 50.0;
+/// Coldrun's walls, world coordinates (`tools/blender/build_coldrun.py`,
+/// client repo, where map y is -z): the west wall stands on x = `COLDRUN_WEST`,
+/// the east on `COLDRUN_EAST`, the north along z = `COLDRUN_NORTH`; the town's
+/// fourth side is the harbour, and the wall's two sea towers stand at
+/// z = `COLDRUN_FRONT`. The gate and seal tests below walk the compiled walls,
+/// which the client bakes from that script, so a wall moved there without
+/// these fails here.
+const COLDRUN_WEST: f32 = -905.0;
+const COLDRUN_EAST: f32 = -735.0;
+const COLDRUN_NORTH: f32 = 650.0;
+const COLDRUN_FRONT: f32 = 800.0;
+/// Coldrun's four gates: the name, the middle of the way through, and the
+/// way out (a unit step on x or z).
+const COLDRUN_GATES: [(&str, f32, f32, f32, f32); 4] = [
+    ("the Shore Gate", -905.0, 782.0, -1.0, 0.0),
+    ("the Water Gate", -735.0, 782.0, 1.0, 0.0),
+    ("the Charter Gate", -735.0, 676.0, 1.0, 0.0),
+    ("the Keep postern", -884.0, 650.0, 0.0, -1.0),
+];
 /// The plug the seal test puts in each gate: this far either side of the
-/// gate's middle along the wall (the opening is 9 m, between piers 3.4 m
-/// wide, so the plug ends inside the piers), and this far in front of and
-/// behind the wall's line.
+/// gate's middle along the wall (the widest gap left in a wall for a gate is
+/// 8.4 m, between gatehouse towers 3.4 m wide, so the plug ends inside them),
+/// and this far in front of and behind the wall's line.
 const GATE_PLUG_HALF: f32 = 6.0;
 const GATE_PLUG_DEPTH: f32 = 4.0;
 /// The seal test's cell, metres: a gap a body passes with less than this to
 /// spare reads as shut.
 const SEAL_CELL: f32 = 0.1;
-/// How far outside the wall's line the seal test looks for a way out.
+/// How far outside a wall's line the seal test looks for a way out, and how
+/// far past the line a body must get to count as out (the wall is 2.2 m
+/// thick).
 const SEAL_MARGIN: f32 = 12.0;
+const SEAL_OUT: f32 = 3.0;
 
 fn walk_prisms(o: &Obstacles) -> Vec<Prism> {
     (0..o.len())
@@ -309,11 +327,11 @@ fn every_camp_spawn_is_on_or_beside_free_ground() {
     assert!(bad.is_empty(), "camp spawns buried in scenery: {bad:?}");
 }
 
-/// A body walks out of the square through each of the four gates and back in,
+/// A body walks out of Coldrun through each of its four gates and back in,
 /// with the real step on the real ground and the real obstacles, and a body
 /// walked at the wall beside each gate is held outside it.
 #[test]
-fn the_four_gates_are_open_and_the_wall_beside_them_is_not() {
+fn coldruns_four_gates_are_open_and_the_wall_beside_them_is_not() {
     let o = compiled();
     let t = terrain::compiled();
     let walk = |from: P2, to: P2| -> P2 {
@@ -342,66 +360,72 @@ fn the_four_gates_are_open_and_the_wall_beside_them_is_not() {
         }
         xz(at)
     };
-    // The town's wall is a square `TOWN_WALL_HALF` from the middle, a gate in
-    // the middle of each side.
-    let wall = TOWN_WALL_HALF;
-    for (name, out) in [
-        ("east", (1.0f32, 0.0f32)),
-        ("west", (-1.0, 0.0)),
-        ("south", (0.0, 1.0)),
-        ("north", (0.0, -1.0)),
-    ] {
-        let inside = P2::new(out.0 * (wall - 25.0), out.1 * (wall - 25.0));
-        let outside = P2::new(out.0 * (wall + 25.0), out.1 * (wall + 25.0));
+    for (name, gx, gz, ox, oz) in COLDRUN_GATES {
+        let inside = P2::new(gx - ox * 14.0, gz - oz * 14.0);
+        let outside = P2::new(gx + ox * 14.0, gz + oz * 14.0);
         let reached = walk(inside, outside);
         assert!(
             reached.dist_to(outside) < 0.5,
-            "the {name} gate is shut going out: stopped at {reached:?}"
+            "{name} is shut going out: stopped at {reached:?}"
         );
         let back = walk(outside, inside);
         assert!(
             back.dist_to(inside) < 0.5,
-            "the {name} gate is shut coming in: stopped at {back:?}"
+            "{name} is shut coming in: stopped at {back:?}"
         );
-        // 30 m along the wall from the gate: no way through.
-        let side = (out.1, out.0);
-        let a = P2::new(outside.x + side.0 * 30.0, outside.z + side.1 * 30.0);
-        let b = P2::new(inside.x + side.0 * 30.0, inside.z + side.1 * 30.0);
+        // 20 m along the wall from the gate, the side away from the sea
+        // (or west, for the postern): no way through.
+        let side = if oz == 0.0 { (0.0, -1.0) } else { (1.0, 0.0) };
+        let a = P2::new(outside.x + side.0 * 20.0, outside.z + side.1 * 20.0);
+        let b = P2::new(inside.x + side.0 * 20.0, inside.z + side.1 * 20.0);
         let held = walk(a, b);
-        let from_middle = held.x * out.0 + held.z * out.1;
+        let past = (held.x - gx) * ox + (held.z - gz) * oz;
         assert!(
-            from_middle > wall,
-            "a body walked through the {name} wall: reached {held:?}"
+            past > 0.0,
+            "a body walked through the wall beside {name}: reached {held:?}"
         );
     }
 }
 
-/// How far from the middle (the larger of |x| and |z|) a body can get, and
-/// where, walking the free ground from the middle of a square walled `half`
-/// from it on each side, looking no further than `margin` past the wall. With
-/// `plugged`, the middle of each side (a gate) is stopped up first. Two free
-/// points a cell apart have no solid between them: a solid is grown by the
-/// body's radius, so the thinnest wall bars a band wider than a cell.
-fn furthest_walk(o: &Obstacles, half: f32, margin: f32, cell: f32, plugged: bool) -> (f32, P2) {
-    let n = ((half + margin) / cell) as i32;
-    let side = (2 * n + 1) as usize;
-    let index = |i: i32, j: i32| (i + n) as usize * side + (j + n) as usize;
-    let at = |i: i32, j: i32| P2::new(i as f32 * cell, j as f32 * cell);
-    let open = |p: P2| {
-        let in_a_gate = |along: f32, across: f32| {
-            along.abs() <= GATE_PLUG_HALF && (across.abs() - half).abs() <= GATE_PLUG_DEPTH
-        };
-        !(plugged && (in_a_gate(p.z, p.x) || in_a_gate(p.x, p.z))) && o.is_free(p, BODY_RADIUS)
+/// The free ground a body reaches from `start` in steps of `cell`, kept
+/// inside `window` (x0, z0, x1, z1), with each of `plugs` (a gate's middle
+/// and whether its wall runs along x) stopped up: the first point reached
+/// that `escaped` calls out, or None. Two free points a cell apart have no
+/// solid between them: a solid is grown by the body's radius, so the
+/// thinnest wall bars a band wider than a cell.
+fn seal_flood(
+    o: &Obstacles,
+    start: P2,
+    window: (f32, f32, f32, f32),
+    cell: f32,
+    plugs: &[(P2, bool)],
+    escaped: impl Fn(P2) -> bool,
+) -> Option<P2> {
+    let (x0, z0, x1, z1) = window;
+    let nx = ((x1 - x0) / cell) as i32;
+    let nz = ((z1 - z0) / cell) as i32;
+    let index = |i: i32, j: i32| i as usize * (nz as usize + 1) + j as usize;
+    let at = |i: i32, j: i32| P2::new(x0 + i as f32 * cell, z0 + j as f32 * cell);
+    let plugged = |p: P2| {
+        plugs.iter().any(|&(g, along_x)| {
+            let (along, across) = if along_x {
+                (p.x - g.x, p.z - g.z)
+            } else {
+                (p.z - g.z, p.x - g.x)
+            };
+            along.abs() <= GATE_PLUG_HALF && across.abs() <= GATE_PLUG_DEPTH
+        })
     };
-    let mut seen = vec![false; side * side];
-    let mut queue = std::collections::VecDeque::from([(0i32, 0i32)]);
-    seen[index(0, 0)] = true;
-    let mut furthest = (0.0f32, at(0, 0));
+    let open = |p: P2| !plugged(p) && o.is_free(p, BODY_RADIUS);
+    let mut seen = vec![false; (nx as usize + 1) * (nz as usize + 1)];
+    let si = ((start.x - x0) / cell).round() as i32;
+    let sj = ((start.z - z0) / cell).round() as i32;
+    let mut queue = std::collections::VecDeque::from([(si, sj)]);
+    seen[index(si, sj)] = true;
     while let Some((i, j)) = queue.pop_front() {
         let here = at(i, j);
-        let out = here.x.abs().max(here.z.abs());
-        if out > furthest.0 {
-            furthest = (out, here);
+        if escaped(here) {
+            return Some(here);
         }
         for (di, dj) in [
             (1, 0),
@@ -414,7 +438,7 @@ fn furthest_walk(o: &Obstacles, half: f32, margin: f32, cell: f32, plugged: bool
             (-1, -1),
         ] {
             let (a, b) = (i + di, j + dj);
-            if a.abs() > n || b.abs() > n || seen[index(a, b)] {
+            if a < 0 || b < 0 || a > nx || b > nz || seen[index(a, b)] {
                 continue;
             }
             seen[index(a, b)] = true;
@@ -423,33 +447,44 @@ fn furthest_walk(o: &Obstacles, half: f32, margin: f32, cell: f32, plugged: bool
             }
         }
     }
-    furthest
+    None
 }
 
-/// The town's wall lets a body through at its four gates and nowhere else:
-/// with the gates stopped up, nobody walking from the square gets as far as
-/// the wall's own line, anywhere round it. A run of wall that stops short of
-/// a tower, a gate pier set a body's width off its wall or a corner left open
-/// fails here; the gate test above tries one spot on each side.
+/// Coldrun's walls let a body through at their four gates and nowhere else:
+/// with the gates stopped up, nobody walking from the arrival point gets
+/// past a wall's line, anywhere along the west, north and east walls
+/// (the fourth side is the harbour; the search stops at the line of the two
+/// sea towers). A run of wall that stops short of a tower, a gate tower set
+/// a body's width off its wall or a corner left open fails here; the gate
+/// test above tries one spot beside each gate.
 #[test]
-fn the_towns_wall_is_shut_everywhere_but_at_its_gates() {
+fn coldruns_walls_are_shut_everywhere_but_at_their_gates() {
     let o = compiled();
+    let window = (
+        COLDRUN_WEST - SEAL_MARGIN,
+        COLDRUN_NORTH - SEAL_MARGIN,
+        COLDRUN_EAST + SEAL_MARGIN,
+        COLDRUN_FRONT,
+    );
+    let escaped = |p: P2| {
+        p.x < COLDRUN_WEST - SEAL_OUT
+            || p.x > COLDRUN_EAST + SEAL_OUT
+            || p.z < COLDRUN_NORTH - SEAL_OUT
+    };
+    let start = xz(super::STARTER_SPAWN);
+    let plugs: Vec<(P2, bool)> = COLDRUN_GATES
+        .iter()
+        .map(|&(_, x, z, _, oz)| (P2::new(x, z), oz != 0.0))
+        .collect();
     // The search can get out at all: on a coarse grid, the gates open.
-    let (out, _) = furthest_walk(o, TOWN_WALL_HALF, SEAL_MARGIN, 0.4, false);
     assert!(
-        out > TOWN_WALL_HALF + SEAL_MARGIN - 1.0,
-        "with its gates open a body walks out of the town: got {out:.1} m from the middle"
+        seal_flood(o, start, window, 0.4, &[], escaped).is_some(),
+        "with its gates open a body walks out of Coldrun"
     );
-    let (reached, at) = furthest_walk(o, TOWN_WALL_HALF, SEAL_MARGIN, SEAL_CELL, true);
-    println!(
-        "gates stopped up: a body gets {reached:.2} m from the middle, at ({:.1}, {:.1})",
-        at.x, at.z
-    );
+    let out = seal_flood(o, start, window, SEAL_CELL, &plugs, escaped);
     assert!(
-        reached < TOWN_WALL_HALF,
-        "a way through the town's wall that is no gate: a body reached ({:.1}, {:.1}),          {reached:.1} m from the middle",
-        at.x,
-        at.z
+        out.is_none(),
+        "a way through Coldrun's walls that is no gate: a body reached {out:?}"
     );
 }
 
@@ -480,18 +515,240 @@ fn the_seal_search_finds_a_slit_in_a_wall_and_passes_one_too_narrow() {
         }
         Obstacles::from_prisms(&walls).unwrap()
     };
-    let (open, _) = furthest_walk(&yard(0.0), half, 4.0, SEAL_CELL, false);
-    assert!(open > half + 3.0, "the yard's gates are open: {open:.1}");
-    let (shut, _) = furthest_walk(&yard(0.0), half, 4.0, SEAL_CELL, true);
-    assert!(shut < half, "a whole wall holds: {shut:.1}");
-    // A body is 0.8 m wide: a 1 m slit lets it out, a 0.7 m one does not.
-    let (through, at) = furthest_walk(&yard(1.0), half, 4.0, SEAL_CELL, true);
+    let window = (-half - 4.0, -half - 4.0, half + 4.0, half + 4.0);
+    let plugs = [
+        (P2::new(0.0, half), true),
+        (P2::new(0.0, -half), true),
+        (P2::new(half, 0.0), false),
+        (P2::new(-half, 0.0), false),
+    ];
+    let out = |p: P2| p.x.abs() > half + 3.0 || p.z.abs() > half + 3.0;
+    let start = P2::new(0.0, 0.0);
     assert!(
-        through > half + 3.0,
-        "a 1 m slit is a way out: {through:.1} at {at:?}"
+        seal_flood(&yard(0.0), start, window, SEAL_CELL, &[], out).is_some(),
+        "the yard's gates are open"
     );
-    let (held, _) = furthest_walk(&yard(0.7), half, 4.0, SEAL_CELL, true);
-    assert!(held < half, "a 0.7 m slit holds a body: {held:.1}");
+    assert!(
+        seal_flood(&yard(0.0), start, window, SEAL_CELL, &plugs, out).is_none(),
+        "a whole wall holds"
+    );
+    // A body is 0.8 m wide: a 1 m slit lets it out, a 0.7 m one does not.
+    assert!(
+        seal_flood(&yard(1.0), start, window, SEAL_CELL, &plugs, out).is_some(),
+        "a 1 m slit is a way out"
+    );
+    assert!(
+        seal_flood(&yard(0.7), start, window, SEAL_CELL, &plugs, out).is_none(),
+        "a 0.7 m slit holds a body"
+    );
+}
+
+/// Every one of the town's people can be walked to from the arrival point,
+/// and back, by the real step on the real ground among the real obstacles:
+/// up and down the stairs between Coldrun's terraces and along its streets.
+/// No fall is taken (a move that drops further than `STAIR_DROP` ends), so a
+/// shopkeeper reached only by stepping off a terrace's edge fails here; so
+/// does one whose service range reaches nothing a body can stand on.
+#[test]
+fn every_one_of_the_towns_people_is_walked_to_from_the_arrival_point_and_back() {
+    let t = terrain::compiled()
+        .clone()
+        .with_obstacles(std::sync::Arc::clone(compiled()));
+    let window = (
+        COLDRUN_WEST - 4.0,
+        COLDRUN_NORTH - 4.0,
+        COLDRUN_EAST + 4.0,
+        COLDRUN_FRONT + 14.0,
+    );
+    let from_arrival = walk_reach(&t, super::STARTER_SPAWN, window, WALK_CELL);
+    let near = |reach: &HashMap<(i32, i32), Vec3f>, target: Vec3f| {
+        reach
+            .values()
+            .any(|p| p.distance_to(target) <= npcs::NPC_SERVICE_RANGE - 3.0)
+    };
+    let mut bad = Vec::new();
+    for n in npcs::all() {
+        let at = n.position();
+        if !near(&from_arrival, at) {
+            bad.push(format!("{} is not reached from the arrival point", n.name));
+            continue;
+        }
+        // And back: from the nearest spot to them the arrival is reached.
+        let start = from_arrival
+            .values()
+            .copied()
+            .min_by(|a, b| a.distance_to(at).total_cmp(&b.distance_to(at)))
+            .expect("reached");
+        let back = walk_reach(&t, start, window, WALK_CELL);
+        if !near(&back, super::STARTER_SPAWN) {
+            bad.push(format!("no way back to the arrival point from {}", n.name));
+        }
+    }
+    println!(
+        "{} cells of Coldrun are walked to from the arrival point",
+        from_arrival.len()
+    );
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// The Abstention, the merchant ship at Coldrun's middle pier
+/// (`tools/blender/place_abstention.py` in the client repo), is boarded on
+/// foot: from the quay along the pier, up the gangplank to her main deck, up
+/// her stairs to the stern and the bow decks, and from each of them back to the
+/// quay. Her keel clears the basin's bed by a swimmer's height, so a diver
+/// passes under her, and her hull stops one at the surface.
+#[test]
+fn the_abstention_is_boarded_from_the_quay_and_left_again() {
+    let t = terrain::compiled()
+        .clone()
+        .with_obstacles(std::sync::Arc::clone(compiled()));
+    let window = (-836.0, 800.0, -812.0, 852.0);
+    let quay = Vec3f {
+        x: -824.0,
+        y: 2.5,
+        z: 804.0,
+    };
+    let decks = [
+        (
+            "main deck",
+            Vec3f {
+                x: -817.5,
+                y: 2.7,
+                z: 834.0,
+            },
+        ),
+        (
+            "stern deck",
+            Vec3f {
+                x: -818.0,
+                y: 5.1,
+                z: 820.0,
+            },
+        ),
+        (
+            "bow deck",
+            Vec3f {
+                x: -819.5,
+                y: 4.2,
+                z: 844.0,
+            },
+        ),
+    ];
+    let spot = |reach: &HashMap<(i32, i32), Vec3f>, at: Vec3f| {
+        reach.values().copied().find(|p| p.distance_to(at) <= 0.8)
+    };
+    let aboard = walk_reach(&t, quay, window, SHIP_WALK_CELL);
+    for (name, at) in decks {
+        let there = spot(&aboard, at).unwrap_or_else(|| panic!("the {name} is not reached"));
+        let back = walk_reach(&t, there, window, SHIP_WALK_CELL);
+        assert!(spot(&back, quay).is_some(), "no way off from the {name}");
+    }
+
+    let keel = P2::new(-819.495, 832.0);
+    let bed = t.ground(keel.x, keel.z);
+    let o = t.obstacles();
+    let held = |feet: f32| {
+        let got = o.resolve_at(keel, keel, BODY_RADIUS, Span::in_air(feet));
+        (got.x - keel.x).hypot(got.z - keel.z) > 0.01
+    };
+    assert!(!held(bed), "a diver on the bed ({bed}) passes under her");
+    assert!(held(-1.3), "her hull stops a swimmer at the surface");
+}
+
+/// Her stairs are 1.5 m between their rails, so her walk is searched finer.
+const SHIP_WALK_CELL: f32 = 0.5;
+
+/// The walk search's cell, metres, and the most a move may drop (a stair's
+/// riser is 0.44 m; a terrace's retaining wall is 5 m and more).
+const WALK_CELL: f32 = 1.0;
+const STAIR_DROP: f32 = 0.6;
+/// The most short steps a one-cell move may take (a slope as steep as the
+/// slope rule allows halves a step).
+const WALK_STEPS: usize = 16;
+
+/// The cells (`cell` apart, inside `window`) a body walks to from `start`,
+/// each with where it stands there: four neighbours a cell, each move taken
+/// in short steps by the movement step's own rules (`Terrain::foot_step`,
+/// then the obstacles' `resolve_at` on the body's span), and refused when a
+/// step is refused, turned aside, puts the head into a deck, drops further
+/// than `STAIR_DROP` or ends afloat.
+fn walk_reach(
+    t: &terrain::Terrain,
+    start: Vec3f,
+    window: (f32, f32, f32, f32),
+    cell: f32,
+) -> HashMap<(i32, i32), Vec3f> {
+    let o = t.obstacles();
+    let (x0, z0, x1, z1) = window;
+    let key = |p: Vec3f| {
+        (
+            ((p.x - x0) / cell).round() as i32,
+            ((p.z - z0) / cell).round() as i32,
+        )
+    };
+    let centre = |k: (i32, i32)| P2::new(x0 + k.0 as f32 * cell, z0 + k.1 as f32 * cell);
+    let inside = |p: P2| p.x >= x0 && p.x <= x1 && p.z >= z0 && p.z <= z1;
+    let mut first = t.footing(start, start);
+    let k0 = key(first);
+    // Onto the start cell's middle.
+    let c0 = centre(k0);
+    if let Some(p) = walk_move(t, o, first, c0) {
+        first = p;
+    }
+    let mut seen = HashMap::from([(k0, first)]);
+    let mut queue = std::collections::VecDeque::from([k0]);
+    while let Some(k) = queue.pop_front() {
+        let here = seen[&k];
+        for d in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let n = (k.0 + d.0, k.1 + d.1);
+            if seen.contains_key(&n) || !inside(centre(n)) {
+                continue;
+            }
+            if let Some(p) = walk_move(t, o, here, centre(n)) {
+                seen.insert(n, p);
+                queue.push_back(n);
+            }
+        }
+    }
+    seen
+}
+
+/// One move of the walk search: from `from` toward `to` in steps no longer
+/// than a quarter metre (a body holding a key, so a step shortened up a slope
+/// is made up by the next), at most `WALK_STEPS` of them; where the body
+/// stands at the end, or None (see `walk_reach`).
+fn walk_move(t: &terrain::Terrain, o: &Obstacles, from: Vec3f, to: P2) -> Option<Vec3f> {
+    let mut at = from;
+    for _ in 0..WALK_STEPS {
+        let (dx, dz) = (to.x - at.x, to.z - at.z);
+        let left = (dx * dx + dz * dz).sqrt();
+        if left < 0.05 {
+            return Some(at);
+        }
+        let k = (0.25 / left).min(1.0);
+        let step = t.foot_step(at, dx * k, dz * k);
+        if step.refused {
+            return None;
+        }
+        let r = o.resolve_at(
+            P2::of(at),
+            P2::of(step.pos),
+            BODY_RADIUS,
+            Span::on_foot(at.y),
+        );
+        if r.deflected || t.head_meets_underside(at, step.pos) {
+            return None;
+        }
+        // Over the water on a pier or a ship's deck is not in it.
+        let afloat = t
+            .float_height(step.pos.x, step.pos.z)
+            .is_some_and(|h| step.pos.y <= h);
+        if step.pos.y < at.y - STAIR_DROP || afloat {
+            return None;
+        }
+        at = step.pos;
+    }
+    None
 }
 
 /// No ground a body can be put on is closed off. Thousands of scattered

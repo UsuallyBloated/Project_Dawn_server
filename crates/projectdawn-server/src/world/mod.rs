@@ -38,7 +38,7 @@ mod items;
 pub mod ledger;
 mod loot;
 mod named;
-mod npcs;
+pub mod npcs;
 pub mod obstacles;
 #[cfg(test)]
 mod obstacles_content;
@@ -139,17 +139,25 @@ pub const ENEMY_POSITION_KEEPALIVE: Duration = Duration::from_millis(500);
 /// with nobody in world only when a tick ran past its budget or a step was
 /// refused.
 pub const ENEMY_FAN_REPORT_INTERVAL: Duration = Duration::from_secs(60);
-/// Where a character with no bind point respawns, and the position a freshly
-/// created character starts at (`create_character` leaves `pos_*` NULL, which
-/// loads as 0,0,0). Keeping the fallback identical to the new-character spawn
-/// means an unbound player always wakes up somewhere known-safe rather than
-/// beside whatever just killed them. It stands on the town's level.
+/// Where a character with no bind point respawns, and where a freshly created
+/// character starts (`create_character` leaves `pos_*` NULL, which loads as
+/// this point, and binds it here). Keeping the fallback identical to the
+/// new-character spawn means an unbound player always wakes up somewhere
+/// known-safe rather than beside whatever just killed them. It is the middle
+/// of Coldrun's market square, the harbour town under the Anvil (since
+/// 2026-12-17; the crossroads at the origin before, now the Old Watch), on
+/// the market's terrace. LOCKSTEP with the client's
+/// `ZoneLayout.COLDRUN_ARRIVAL` (map x, map y = -world z) and
+/// `COLDRUN_ARRIVAL_LEVEL`.
 pub const STARTER_SPAWN: connection::Vec3f = connection::Vec3f {
-    x: 0.0,
-    y: TOWN_LEVEL,
-    z: 0.0,
+    x: -822.0,
+    y: ARRIVAL_LEVEL,
+    z: 739.0,
 };
-/// How far the town stands over the floor, metres: it is built on a low rise
+/// The height of Coldrun's market terrace, where the starter spawn stands.
+pub const ARRIVAL_LEVEL: f32 = 8.0;
+/// The height the Old Watch stands at, metres (sea level is 0): the old
+/// crossroads town, now a watchtower and waystation, built on a low rise
 /// (the client's data/terrain_features.toml `town_level`) so the Coldrun can
 /// run past it lower down. `terrain_content` holds the compiled ground to it.
 pub const TOWN_LEVEL: f32 = 10.0;

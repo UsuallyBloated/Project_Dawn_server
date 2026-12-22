@@ -22,7 +22,7 @@ const NPCS_TOML: &str = include_str!("../../data/npcs.toml");
 /// gate. This is a backstop against *remote* abuse (tens to hundreds of
 /// metres away), not a UI: it must never refuse an honest player over
 /// position interpolation or a step of drift, so it is sized to the town
-/// plaza — the starter spawn sits ~12 m from the banker, and every NPC is
+/// plaza — the starter spawn sat ~12 m from the banker, and every NPC was
 /// within 15 m of it. An exploiter's position is not 12 m out; it is 50+.
 pub const NPC_SERVICE_RANGE: f32 = 15.0;
 
@@ -179,13 +179,15 @@ mod tests {
         assert!(lookup("thalia").expect("thalia").has_kind("banker"));
     }
 
-    /// The starter spawn must be inside the service range of every town NPC,
-    /// or a fresh character standing at spawn would be refused — and the
-    /// integration tests, which buy and sell from spawn, would refuse with
-    /// them. This is the constraint that sized NPC_SERVICE_RANGE.
+    /// Every town NPC stands in Coldrun, inside its safe area: each keeps a
+    /// trade where it belongs (the bank on the quay, the chapel up the hill),
+    /// so they are no longer all within reach of the arrival point (the rule
+    /// until 2026-12-17). That each can be walked to from there, and back, is
+    /// `obstacles_content`'s walk test.
     #[test]
-    fn starter_spawn_reaches_every_town_npc() {
-        let spawn = crate::world::STARTER_SPAWN;
+    fn every_town_npc_stands_in_coldruns_safe_area() {
+        let town = crate::world::safe_areas::containing(crate::world::STARTER_SPAWN)
+            .expect("the arrival point is in a safe area");
         for id in [
             "brom",
             "aldric",
@@ -195,9 +197,10 @@ mod tests {
             "hadrik",
         ] {
             let n = lookup(id).unwrap();
-            assert!(
-                n.position().distance_to(spawn) <= NPC_SERVICE_RANGE,
-                "{id} is out of service range from the starter spawn"
+            assert_eq!(
+                crate::world::safe_areas::containing(n.position()).map(|a| &a.name),
+                Some(&town.name),
+                "{id} is not in Coldrun's safe area"
             );
         }
     }
@@ -253,21 +256,15 @@ mod tests {
             vendor_stocking_within_range("Bread Loaf", at_brom, |_| true).map(|n| n.id.as_str()),
             Some("brom")
         );
-        // Hadrik is within service range of the spawn; Brom is not the one who
-        // sells swords.
-        assert!(vendor_stocking_within_range(
-            "Iron Short Sword",
-            crate::world::STARTER_SPAWN,
-            |_| true
-        )
-        .is_some());
+        // Hadrik sells swords; Brom is not the one who does.
+        let at_hadrik = lookup("hadrik").expect("hadrik").position();
+        assert!(vendor_stocking_within_range("Iron Short Sword", at_hadrik, |_| true).is_some());
+        assert!(vendor_stocking_within_range("Iron Short Sword", at_brom, |_| true).is_none());
         // The only vendor who stocks it refuses the buyer (faction): not for sale.
-        assert!(vendor_stocking_within_range(
-            "Iron Short Sword",
-            crate::world::STARTER_SPAWN,
-            |n| n.id != "hadrik"
-        )
-        .is_none());
+        assert!(
+            vendor_stocking_within_range("Iron Short Sword", at_hadrik, |n| n.id != "hadrik")
+                .is_none()
+        );
         // A named drop with a sell-back price.
         assert!(crate::world::items::lookup_by_name("Predator's Collar")
             .is_some_and(|i| i.vendor_price > 0));

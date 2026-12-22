@@ -68,8 +68,11 @@ fn v(x: f32, y: f32, z: f32) -> Vec3 {
 }
 
 /// A walker goes down the bank into the lake and is afloat at the floating height over
-/// the middle, not on the bed; a vertical it sends dives it to the bed and no further;
-/// it cannot sit there. On dry ground the same vertical moved nobody.
+/// the middle, not on the bed; a vertical it sends dives it to the bed and no further.
+/// Down on the bed it sits, as Monsters and Memories allows (the user, 2026-12-17: a
+/// caster meditates under water with Enduring Breath): the seated body holds its depth
+/// and a /camp, which needs the server's seated flag, is accepted. On dry ground the
+/// same vertical moved nobody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_walker_swims_the_lake_and_dives_to_its_bed() {
     let h = start_with_terrain(lake()).await;
@@ -124,14 +127,31 @@ async fn a_walker_swims_the_lake_and_dives_to_its_bed() {
         "risen to the floating height, not above it: {risen:?}"
     );
 
-    // Nobody sits in swimming-depth water.
+    // Back down to the bed, and it sits there: no refusal, it stays at its depth,
+    // and the camp that needs the seated flag is accepted.
+    steer(&mut c, &mut seq, v(0.0, -1.0, 0.0), 60).await;
+    // The last stroke stands a body for as long as it is the latest Move (half a
+    // second), as a held key would; then it sits.
+    c.pump_for(Duration::from_millis(700)).await;
     c.send_sit();
-    let line = c
-        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+    let refused = c
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(1), |m| {
             matches!(m, ServerWorldMsg::ChatMessage { text, .. } if text == "You cannot sit while swimming.")
         })
         .await;
-    assert!(line.is_some(), "the sit is refused with its line");
+    assert!(refused.is_none(), "a sit in the water is not refused");
+    let seated = own_position_now(&mut c, char_id).await;
+    assert!(
+        (seated.y - BED).abs() < 0.02,
+        "seated on the bed, it holds its depth: {seated:?}"
+    );
+    c.send_camp();
+    let camp = c
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::CampUpdate { active: true, .. })
+        })
+        .await;
+    assert!(camp.is_some(), "seated under water, /camp is accepted");
 }
 
 // --- Air (slice 2) ---------------------------------------------------------------------
@@ -181,6 +201,7 @@ fn air_of(m: &ServerWorldMsg) -> Option<(f32, f32)> {
         ServerWorldMsg::BreathUpdate {
             air_secs,
             full_secs,
+            ..
         } => Some((*air_secs, *full_secs)),
         _ => None,
     }

@@ -544,7 +544,9 @@ async fn a_traded_bank_withdrawal_leaves_the_givers_saved_vault() {
         .await
         .expect("seed the vault");
     }
+    stand_beside(&h.db_url, a_char, "thalia").await;
     let mut a = WorldClient::start(a_token, &a_session, a_char).await;
+    stand_beside(&h.db_url, b_char, "thalia").await;
     let mut b = WorldClient::start(b_token, &b_session, b_char).await;
 
     a.send_bank_withdraw_item(0);
@@ -751,8 +753,15 @@ async fn a_trade_writes_both_sides_of_the_ledger_and_balances() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_negative_coin_amount_moves_nothing() {
     let h = start_both().await;
-    let (mut a, _a_char_id, mut b, b_char_id, _bread_loc, _bread_slot) =
-        trade_pair(&h, "negcoina", "Negcoina", "negcoinb", "Negcoinb").await;
+    let (mut a, _a_char_id, mut b, b_char_id, _bread_loc, _bread_slot) = trade_pair_at(
+        &h,
+        "negcoina",
+        "Negcoina",
+        "negcoinb",
+        "Negcoinb",
+        Some("thalia"),
+    )
+    .await;
     let forged = protocol::world::Coins {
         platinum: 0,
         gold: 0,

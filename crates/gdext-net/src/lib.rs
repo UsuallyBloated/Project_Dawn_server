@@ -385,7 +385,7 @@ impl NetClient {
     #[signal]
     fn player_pose(id: i64, pose: GString);
 
-    /// PD_W0034 — a vehicle in view (vehicles, the client repo's
+    /// PD_W0035 — a vehicle in view (vehicles, the client repo's
     /// docs/design/vehicles.md): its id (the vehicle range, from
     /// 4,000,000,000), its kind's id in the vehicle table ("griffon",
     /// "ornithopter", "gyrocopter"), its owner, where its hull's middle is
@@ -394,7 +394,7 @@ impl NetClient {
     #[signal]
     fn vehicle_spawn(id: i64, kind: GString, owner: i64, pos: Vector3, yaw: f32);
 
-    /// PD_W0034 — where a vehicle is: every tick while someone is at its
+    /// PD_W0035 — where a vehicle is: every tick while someone is at its
     /// helm, a keepalive while it is parked. `sequence` only rises;
     /// `driver_ack` is the sequence of the driver's last Move the server
     /// took into this position (the driver's own prediction), 0 with nobody
@@ -403,7 +403,7 @@ impl NetClient {
     #[signal]
     fn vehicle_position(id: i64, pos: Vector3, yaw: f32, sequence: i64, driver_ack: i64);
 
-    /// PD_W0034 — which vehicle a player is aboard and in which seat (0 the
+    /// PD_W0035 — which vehicle a player is aboard and in which seat (0 the
     /// helm); `vehicle` is 0 when they are on foot again. For your own
     /// character too, and after the `entity_spawn` that shows someone aboard
     /// to a newcomer. While aboard a player has no `position` of their own:
@@ -1047,7 +1047,7 @@ impl NetClient {
         self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::StopSong)
     }
 
-    /// PD_W0034 — ask for a seat on a vehicle (vehicles): `seat` 255 for
+    /// PD_W0035 — ask for a seat on a vehicle (vehicles): `seat` 255 for
     /// whichever the server picks, or a seat's number (0 the helm); aboard
     /// that vehicle already, a move to another free seat. The server answers
     /// with `player_aboard` or a refusal line.
@@ -1062,7 +1062,7 @@ impl NetClient {
         self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::Board { vehicle, seat })
     }
 
-    /// PD_W0034 — leave the vehicle you are aboard. The server lets it only
+    /// PD_W0035 — leave the vehicle you are aboard. The server lets it only
     /// where the vehicle is low over ground a body may stand on, and answers
     /// with a `teleport` and `player_aboard` (vehicle 0) or a refusal line.
     #[func]

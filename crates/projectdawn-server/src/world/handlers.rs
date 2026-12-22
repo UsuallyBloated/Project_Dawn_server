@@ -1915,16 +1915,15 @@ pub fn handle_message(
             if !conn.ready {
                 return Outcome::Continue;
             }
-            // Nobody sits in swimming-depth water (so nobody meditates or
-            // camps there): swim to a bank first. (A seat aboard a vehicle is
-            // refused by the aboard gate above. A seat in a boat counts as
-            // sitting for `/camp`, and a camp from one saves the body in the
-            // water where the boat lies, afloat with the air it has: the
-            // same as quitting there, which is allowed.)
-            if conn.swimming {
-                send_refusal(server, client_id, "You cannot sit while swimming.");
-                return Outcome::Continue;
-            }
+            // A swimmer sits too, afloat or down at any depth (Monsters and
+            // Memories allows it; the user, 2026-12-17): a caster meditates
+            // in the water, and with Enduring Breath under it. The seated
+            // body holds its depth, a current still carries it, and drowning
+            // stands it like any hit. (A seat aboard a vehicle is refused by
+            // the aboard gate above. A seat in a boat counts as sitting for
+            // `/camp`, and a camp from one saves the body in the water where
+            // the boat lies, afloat with the air it has: the same as quitting
+            // there, which is allowed.)
             if !conn.is_sitting {
                 conn.sat_at = Some(now);
             }

@@ -213,15 +213,20 @@ use serde::{Deserialize, Serialize};
 /// trailing `crouching` flag, the one stance only the client knows.
 /// Both sides move together.
 ///
-/// PD_W0034: vehicles (the client repo's docs/design/vehicles.md, slice 1a,
-/// user 2026-12-12 to 12-14; player flight's `Dismount` and `PlayerMount`
+/// PD_W0034: the sea's fatigue (the client repo's docs/design/coast_and_ocean.md,
+/// slice 3). `BreathUpdate` gained a trailing `fatigue` flag, always false from
+/// 2026-12-17 on (nothing tires a swimmer) and gone again in PD_W0035.
+///
+/// PD_W0035: vehicles (the client repo's docs/design/vehicles.md, slices 1a to
+/// 1c, user 2026-12-12 to 12-14; player flight's `Dismount` and `PlayerMount`
 /// never shipped and are replaced here, one bump). A vehicle is a server
-/// entity with seats, in an id range of its own (`VEHICLE_ID_BASE`; the pet
-/// range now ends below it). `Board` and `Disembark` are appended at the end
-/// of `ClientWorldMsg` (a deed item's `UseConsumable` summons or puts away
-/// the vehicle), and `VehicleSpawn`, `VehiclePosition` and `PlayerAboard` at
-/// the end of `ServerWorldMsg`. Both sides move together.
-pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3334; // "PD_W0034"
+/// entity with seats and, for some kinds, a deck to walk on, in an id range of
+/// its own (`VEHICLE_ID_BASE`; the pet range now ends below it). `Board` and
+/// `Disembark` are appended at the end of `ClientWorldMsg` (a deed item's
+/// `UseConsumable` summons or puts away the vehicle), and `VehicleSpawn`,
+/// `VehiclePosition` and `PlayerAboard` at the end of `ServerWorldMsg`.
+/// `BreathUpdate` loses its `fatigue` flag. Both sides move together.
+pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3335; // "PD_W0035"
 
 pub type EntityId = u64;
 
@@ -1231,7 +1236,7 @@ pub enum ClientWorldMsg {
         inner_slot: Option<u32>,
         to_cursor: bool,
     },
-    /// PD_W0034 — take a seat on a vehicle: `vehicle` is its entity id and
+    /// PD_W0035 — take a seat on a vehicle: `vehicle` is its entity id and
     /// `seat` the seat wanted (0 is the helm, whose occupant drives), or
     /// `ANY_SEAT` for the server's choice. Sent while aboard that vehicle it
     /// moves to another free seat. The server refuses out of reach or through
@@ -1241,7 +1246,7 @@ pub enum ClientWorldMsg {
         vehicle: EntityId,
         seat: u8,
     },
-    /// PD_W0034 — leave the vehicle this player is aboard. The server lets
+    /// PD_W0035 — leave the vehicle this player is aboard. The server lets
     /// it only where the vehicle is low over a spot a body may be set down
     /// on, puts the body there (a `Teleport`), and answers with `PlayerAboard`
     /// (no vehicle) or a refusal line. Appended last.
@@ -1906,7 +1911,7 @@ pub enum ServerWorldMsg {
         id: EntityId,
         pose: Pose,
     },
-    /// PD_W0034 — a vehicle comes into view (or is summoned in view): its id
+    /// PD_W0035 — a vehicle comes into view (or is summoned in view): its id
     /// (at or above `VEHICLE_ID_BASE`), its kind (a row of the vehicle table
     /// both sides hold: "griffon", "ornithopter", "gyrocopter"), its owner's
     /// character id, and where it is: `pos` is the centre of its hull's base
@@ -1919,7 +1924,7 @@ pub enum ServerWorldMsg {
         pos: Vec3,
         yaw: f32,
     },
-    /// PD_W0034 — where a vehicle is, to the players who can see it: every
+    /// PD_W0035 — where a vehicle is, to the players who can see it: every
     /// tick while it is driven, a keepalive while it is parked. `sequence`
     /// only rises (a watcher's interpolation); `driver_ack` is the sequence
     /// of the driver's last Move the server took into this position (the
@@ -1932,7 +1937,7 @@ pub enum ServerWorldMsg {
         sequence: u32,
         driver_ack: u32,
     },
-    /// PD_W0034 — which vehicle a player is aboard and in which seat (0 the
+    /// PD_W0035 — which vehicle a player is aboard and in which seat (0 the
     /// helm), or `vehicle: None` when they are on foot again. To the player
     /// and to the players who can see them, when it changes, and after the
     /// `EntitySpawn` that shows someone aboard to a newcomer. While aboard, a
@@ -1997,7 +2002,7 @@ pub const LOOT_BAG_ID_BASE: EntityId = 2_000_000_000;
 /// (player < 1B, enemy < 2B, bag < 3B, pet < 4B, vehicle ≥ 4B) cover the
 /// id space the client routes on.
 pub const PET_ID_BASE: EntityId = 3_000_000_000;
-/// First entity id reserved for vehicles (PD_W0034). The pet range ends
+/// First entity id reserved for vehicles (PD_W0035). The pet range ends
 /// here: a pet id is never minted at or above it, on either side, or a
 /// client would make a pet of every vehicle.
 pub const VEHICLE_ID_BASE: EntityId = 4_000_000_000;

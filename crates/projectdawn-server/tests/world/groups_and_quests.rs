@@ -58,9 +58,9 @@ async fn an_xp_share_stops_past_200_m() {
 }
 
 /// Ledger item 4 (user call D2): a caster may bind a GROUP MEMBER only while
-/// that member stands in a safe area. B, grouped and 75 m out (the town's
-/// safe area is the 60 m round the origin), is refused; C, grouped and inside
-/// it, is bound where they stand.
+/// that member stands in a safe area. B, grouped and 45 m out (the Old
+/// Watch's safe area is the 30 m round the origin), is refused; C, grouped and
+/// inside it, is bound where they stand.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_group_member_is_bound_only_in_a_safe_area() {
     let h = start_both().await;
@@ -70,13 +70,13 @@ async fn a_group_member_is_bound_only_in_a_safe_area() {
         provision_client(&h.auth_url, "farbound", "Farwell", "Human", "Warrior").await;
     let (c_session, c_char_id, c_token) =
         provision_client(&h.auth_url, "nearbound", "Nearby", "Human", "Warrior").await;
-    // A stands at 52 (inside the safe area, 23 m from B and 12 m from C, so
-    // both are in a friendly spell's reach), so a bind written from the
-    // CASTER's position would read as 52 and one left at birth as 0: the DB
-    // check below tells all three apart.
-    set_char_pos(&h.db_url, a_char_id, 52.0, 0.0).await;
-    set_char_pos(&h.db_url, b_char_id, 75.0, 0.0).await;
-    set_char_pos(&h.db_url, c_char_id, 40.0, 0.0).await;
+    // A stands at 32 (13 m from B and 12 m from C, so both are in a friendly
+    // spell's reach), so a bind written from the CASTER's position would read
+    // as 32 and one left at birth as 0: the DB check below tells all three
+    // apart.
+    set_char_pos(&h.db_url, a_char_id, 32.0, 0.0).await;
+    set_char_pos(&h.db_url, b_char_id, 45.0, 0.0).await;
+    set_char_pos(&h.db_url, c_char_id, 20.0, 0.0).await;
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
     let mut b = WorldClient::start(b_token, &b_session, b_char_id).await;
     let mut c = WorldClient::start(c_token, &c_session, c_char_id).await;
@@ -137,8 +137,8 @@ async fn a_group_member_is_bound_only_in_a_safe_area() {
         .expect("C is bound")
         .pos;
     assert!(
-        (c_bind.0 - 40.0).abs() < 0.5 && c_bind.2.abs() < 0.5,
-        "C is bound where C stood (40, 0), not at the caster (52, 0) or the spawn: got {c_bind:?}"
+        (c_bind.0 - 20.0).abs() < 0.5 && c_bind.2.abs() < 0.5,
+        "C is bound where C stood (20, 0), not at the caster (32, 0) or the spawn: got {c_bind:?}"
     );
     let b_bind = db::load_character(&pool, b_char_id)
         .await
@@ -321,6 +321,7 @@ async fn a_quest_turn_in_pays_its_hits_and_a_shunned_npc_refuses() {
         .await
         .expect("seed coin");
     let token = request_world_token(&h.auth_url, &session, char_id).await;
+    stand_beside(&h.db_url, char_id, "aldric").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     let _ = a
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
@@ -330,11 +331,12 @@ async fn a_quest_turn_in_pays_its_hits_and_a_shunned_npc_refuses() {
         .expect("in the world");
 
     a.send_accept_quest("wolf_threat");
+    let here = beside("aldric");
     for i in 0..5 {
         a.send_dev_spawn("Grey Wolf", 1, 1.0, 0, 0.0, 0.0);
         let mob = match a
             .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
-                matches!(m, ServerWorldMsg::EnemySpawn { mob_name, pos, .. } if mob_name == "Grey Wolf" && pos.x.abs() < 6.0 && pos.z.abs() < 6.0)
+                matches!(m, ServerWorldMsg::EnemySpawn { mob_name, pos, .. } if mob_name == "Grey Wolf" && (pos.x - here.x).abs() < 6.0 && (pos.z - here.z).abs() < 6.0)
             })
             .await
         {
@@ -390,11 +392,30 @@ async fn a_quest_turn_in_pays_its_hits_and_a_shunned_npc_refuses() {
         "400 + 20 x 0.8 from the quest, nothing from five neutral kills: {scores:?}"
     );
 
+    // To the market, between Brom (the rat quest's giver) and Elara (who
+    // sells the potion): a hundred metres from the Charter Gate, so the
+    // character leaves and comes back there rather than walking it.
+    a.send_disconnect();
+    a.pump_for(Duration::from_millis(500)).await;
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let market = between("brom", "elara");
+    set_char_pos(&h.db_url, char_id, market.x, market.z).await;
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut a = WorldClient::start(token, &session, char_id).await;
+    a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+        matches!(m, ServerWorldMsg::InventorySnapshot { .. })
+    })
+    .await
+    .expect("back in the world on the market");
     // Apprehensive: the quest giver has nothing to say, the merchant still sells.
     a.send_dev_set_faction("greyveil_town", -50.0);
+    // (The login's own snapshot told the standing as it was; the answer is
+    // the update that follows.)
     let set = a
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(2), |m| {
-            matches!(m, ServerWorldMsg::FactionUpdate { faction_id, .. } if faction_id == "greyveil_town")
+            matches!(m, ServerWorldMsg::FactionUpdate { faction_id, standing, .. }
+                if faction_id == "greyveil_town" && *standing != 10.0)
         })
         .await;
     assert!(

@@ -43,11 +43,40 @@ use std::env;
 /// stands everyone in it, no river, gorge or pools, and no Great Tor: it would
 /// walk through water and rock it cannot see.
 ///
+/// 0.7.0: the coast and the open sea (2026-12-16). A 0.6.0 client draws
+/// mountains where this server holds the Sundered Bay, has no floor below 0 and
+/// no Mere Outflow, and speaks PD_W0033: it would stand on rock over water this
+/// server swims it through, and never be told it is tiring in the open sea.
+///
+/// 0.9.0: Coldrun, the harbour town under the Anvil (2026-12-17); 0.8.0 is
+/// the hosting branch's, for TLS and invites. A 0.7.0 client draws the town
+/// at the crossroads and open shore where this server stands Coldrun's walls,
+/// terraces and quay, and the starter spawn, every NPC and four camps where
+/// that build has none: it would walk into walls it cannot see.
+///
+/// 0.9.1: Coldrun's fixes (2026-12-17): its crates and barrels moved apart and
+/// the quay's and keep's steps rebuilt. A 0.9.0 client draws the cargo where
+/// this server no longer stands it: it would stop at crates it cannot see and
+/// walk through the ones it does.
+///
+/// 0.9.2: The Abstention, the merchant ship at Coldrun's middle pier
+/// (2026-12-18). A 0.9.1 client draws open water where this server stands her
+/// hull and decks.
+///
+/// 0.9.3: the fallen lie where they fell (2026-12-19): the skeletons and bone
+/// piles of the zone re-posed and laid along their slopes, the beach's boat out
+/// of the smithy's doorway, carts and lobster pots on the quay, milestones as
+/// slabs. A 0.9.2 client draws the old ones where this server has none.
+///
+/// 0.10.0: vehicles (PD_W0035; 0.9.4 is the rebuilt camps'). A client before
+/// it has no vehicle in it: it would draw a rider standing in the air, and
+/// its wire layer reads the breath message as the old one.
+///
 /// The version is the client's own word, so this turns an honest out-of-date
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.6.0";
+pub const MIN_CLIENT_VERSION: &str = "0.10.0";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -330,5 +359,65 @@ mod tests {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.6.0")), "{compiled}");
         assert!(!v("0.5.1").at_least(&compiled), "0.5.1 would still log in");
+    }
+
+    /// The last build without the coast, the open sea and the floor at -60 says
+    /// 0.6.0; the compiled minimum has to be above it, or that build logs in and
+    /// draws mountains where this server holds the bay.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_the_sea() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.7.0")), "{compiled}");
+        assert!(!v("0.6.0").at_least(&compiled), "0.6.0 would still log in");
+    }
+
+    /// The last build without Coldrun, the harbour town, says 0.7.0 (0.8.0 is
+    /// the hosting branch's); the compiled minimum has to be above both, or
+    /// that build logs in and draws the old town at the crossroads where this
+    /// server stands the Old Watch, and no town by the sea.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_coldrun() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.0")), "{compiled}");
+        assert!(!v("0.7.0").at_least(&compiled), "0.7.0 would still log in");
+        assert!(!v("0.8.0").at_least(&compiled), "0.8.0 would still log in");
+    }
+
+    /// The first Coldrun build says 0.9.0; its cargo and steps are not where
+    /// this server stands them, so it must be turned away.
+    #[test]
+    fn the_compiled_minimum_is_above_the_first_coldrun_build() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.1")), "{compiled}");
+        assert!(!v("0.9.0").at_least(&compiled), "0.9.0 would still log in");
+    }
+
+    /// The last build without The Abstention says 0.9.1: it would swim and walk
+    /// into a ship it does not draw.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_the_ship() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.2")), "{compiled}");
+        assert!(!v("0.9.1").at_least(&compiled), "0.9.1 would still log in");
+    }
+
+    /// The last build with the old skeletons says 0.9.2: it would step round
+    /// bones this server does not have and stop at a cart it does not draw.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_with_the_old_bones() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.3")), "{compiled}");
+        assert!(!v("0.9.2").at_least(&compiled), "0.9.2 would still log in");
+    }
+
+    /// The last builds without vehicles say 0.9.4 at most; the compiled
+    /// minimum has to be above them, or such a build logs in and draws a
+    /// rider standing in the air. (0.10.0 is above 0.9.4: the parts are
+    /// numbers, not text.)
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_vehicles() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.10.0")), "{compiled}");
+        assert!(!v("0.9.4").at_least(&compiled), "0.9.4 would still log in");
     }
 }

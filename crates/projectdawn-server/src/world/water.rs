@@ -14,6 +14,10 @@
 //! A river (`docs/design/rivers_and_currents.md`) is water along a line whose
 //! surface falls from its source to the still water it ends in, and whose
 //! current carries a swimmer along it.
+//!
+//! A sea (`docs/design/coast_and_ocean.md`) is still water over an outline
+//! (a polygon) instead of a circle, open past the plate's edge; within its
+//! open-sea outline a swimmer is fatigued (`tick/breath.rs`).
 
 use serde::Deserialize;
 use std::sync::{Arc, OnceLock};
@@ -29,9 +33,11 @@ pub const FLOAT_DRAFT: f32 = 1.3;
 /// nothing. Shallower water does not, and the fall goes on to the bed.
 pub const CUSHION_DEPTH: f32 = 2.0;
 /// A swimmer's speed as a share of its run speed (so a snare or a heavy pack
-/// slows it too). The design's figure with no Swimming skill; the skill that
-/// raises it to 0.70 comes with slice 2. Lockstep with `player.gd`.
-pub const SWIM_SPEED_SHARE: f32 = 0.35;
+/// slows it too), with no Swimming skill: Monsters and Memories' minimum
+/// ("Raise minimum swimming speed to 40% of run speed", patch notes 4; the
+/// user, 2026-12-17; it was 0.35). The skill raises it to
+/// `SWIM_SPEED_SHARE_MASTER`. Lockstep with `utility_skill_definitions.gd`.
+pub const SWIM_SPEED_SHARE: f32 = 0.40;
 /// A water is looked for this many radii from its centre (its outline
 /// wobbles, and the terrain author blends the shore back into the ground
 /// past the radius). Lockstep with `ZoneLayout.WATER_REACH`.
@@ -203,7 +209,7 @@ impl River {
 
     /// The design's rules for one river, against the still waters it may end
     /// in.
-    fn check(&self, lakes: &[Water]) -> Result<(), String> {
+    fn check(&self, lakes: &[Water], seas: &[Sea]) -> Result<(), String> {
         let name = &self.name;
         if self.points.len() < 2 {
             return Err(format!("river '{name}' needs two points at least"));
@@ -253,7 +259,11 @@ impl River {
                 ((mouth.at[0] - w.center[0]).powi(2) + (mouth.at[1] - w.center[1]).powi(2)).sqrt();
             d <= w.radius && (mouth.level - w.level).abs() <= MOUTH_LEVEL_SLACK
         });
-        if !ends_in_a_lake {
+        let ends_in_a_sea = seas.iter().any(|s| {
+            s.contains(mouth.at[0], mouth.at[1])
+                && (mouth.level - s.level).abs() <= MOUTH_LEVEL_SLACK
+        });
+        if !(ends_in_a_lake || ends_in_a_sea) {
             return Err(format!(
                 "river '{name}' does not end in still water at that water's level"
             ));
@@ -275,12 +285,80 @@ pub struct Water {
     pub radius: f32,
 }
 
+/// One sea: a level surface over whatever ground lies below it inside its
+/// outline, a polygon (world x and z) that closes past the plate's edge, so
+/// the sea is open there and nowhere else (the terrain author's report and
+/// `the_compiled_sea_is_closed_on_the_plate_and_open_past_it` hold that).
+/// Its `open_sea` outline marks the far water, deeper than a corpse is kept
+/// reachable, where the sea meets the plate's edge (the plate's hold stops a
+/// swimmer there). Nothing tires a swimmer in it (2026-12-17).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Sea {
+    pub name: String,
+    /// The height of the surface.
+    pub level: f32,
+    /// The sea's outline, world x and z.
+    pub outline: Vec<[f32; 2]>,
+    /// The open sea's outline, world x and z; empty for none.
+    #[serde(default)]
+    pub open_sea: Vec<[f32; 2]>,
+}
+
+impl Sea {
+    /// Whether (x, z) lies inside the sea's outline (wet or not).
+    pub fn contains(&self, x: f32, z: f32) -> bool {
+        inside_polygon(&self.outline, x, z)
+    }
+
+    /// Whether (x, z) lies inside the open sea's outline (wet or not).
+    pub fn in_open(&self, x: f32, z: f32) -> bool {
+        inside_polygon(&self.open_sea, x, z)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let finite = |poly: &[[f32; 2]]| poly.iter().all(|p| p[0].is_finite() && p[1].is_finite());
+        if !self.level.is_finite() || !finite(&self.outline) || !finite(&self.open_sea) {
+            return Err(format!(
+                "sea '{}' has a number that is no number",
+                self.name
+            ));
+        }
+        if self.outline.len() < 3 || (!self.open_sea.is_empty() && self.open_sea.len() < 3) {
+            return Err(format!(
+                "sea '{}' has an outline of fewer than three points",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether (x, z) lies inside a polygon (even-odd: a ray to +x crosses its
+/// edges an odd number of times). A point that is not a number is outside:
+/// every comparison with NaN is false, so no edge is ever crossed.
+fn inside_polygon(poly: &[[f32; 2]], x: f32, z: f32) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        if (a[1] > z) != (b[1] > z) {
+            let cross = a[0] + (z - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+            if x < cross {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
 #[derive(Deserialize)]
 struct Parsed {
     #[serde(default)]
     water: Vec<Water>,
     #[serde(default)]
     river: Vec<River>,
+    #[serde(default)]
+    sea: Vec<Sea>,
 }
 
 /// The waters of a ground. A ground built on its own has none.
@@ -288,6 +366,7 @@ struct Parsed {
 pub struct Waters {
     list: Vec<Water>,
     rivers: Vec<River>,
+    seas: Vec<Sea>,
 }
 
 impl Waters {
@@ -308,14 +387,26 @@ impl Waters {
         Ok(Self {
             list,
             rivers: Vec::new(),
+            seas: Vec::new(),
         })
+    }
+
+    /// The same waters with `seas` beside them; a sea with a number that is
+    /// no number or an outline of fewer than three points is refused. Seas
+    /// come before rivers, which may end in one.
+    pub fn with_seas(mut self, seas: Vec<Sea>) -> Result<Self, String> {
+        for s in &seas {
+            s.check()?;
+        }
+        self.seas = seas;
+        Ok(self)
     }
 
     /// The same waters with `rivers` running into them; a river that breaks
     /// a rule of the design (`River::check`) is refused.
     pub fn with_rivers(mut self, rivers: Vec<River>) -> Result<Self, String> {
         for r in &rivers {
-            r.check(&self.list)?;
+            r.check(&self.list, &self.seas)?;
         }
         self.rivers = rivers;
         Ok(self)
@@ -323,7 +414,9 @@ impl Waters {
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let parsed: Parsed = toml::from_str(text).map_err(|e| e.to_string())?;
-        Self::new(parsed.water)?.with_rivers(parsed.river)
+        Self::new(parsed.water)?
+            .with_seas(parsed.sea)?
+            .with_rivers(parsed.river)
     }
 
     pub fn list(&self) -> &[Water] {
@@ -332,6 +425,10 @@ impl Waters {
 
     pub fn rivers(&self) -> &[River] {
         &self.rivers
+    }
+
+    pub fn seas(&self) -> &[Sea] {
+        &self.seas
     }
 
     /// The river over (x, z), given the ground there: the nearest within
@@ -356,14 +453,30 @@ impl Waters {
         if let Some(at) = self.river_over(x, z, ground) {
             return Some(at.level);
         }
-        self.list
+        let lake = self
+            .list
             .iter()
             .find(|w| {
                 let (dx, dz) = (x - w.center[0], z - w.center[1]);
                 // Keep-only-when-inside: NaN compares false and is dry.
                 ground < w.level && (dx * dx + dz * dz).sqrt() <= w.radius * WATER_REACH
             })
-            .map(|w| w.level)
+            .map(|w| w.level);
+        lake.or_else(|| {
+            self.seas
+                .iter()
+                .find(|s| ground < s.level && s.contains(x, z))
+                .map(|s| s.level)
+        })
+    }
+
+    /// Whether (x, z) is in a sea's open water: inside a sea's outline and
+    /// its open-sea outline (wet or not; the caller asks whether a body
+    /// swims there).
+    pub fn in_open_sea(&self, x: f32, z: f32) -> bool {
+        self.seas
+            .iter()
+            .any(|s| s.contains(x, z) && s.in_open(x, z))
     }
 
     /// Whether (x, z) is within a river's reach (wet or not): there the
@@ -416,6 +529,12 @@ impl Waters {
         let names: Vec<&str> = self.list.iter().map(|w| w.name.as_str()).collect();
         format!("{} ({})", self.list.len(), names.join(", "))
     }
+
+    /// The seas, for the boot line and the logs.
+    pub fn describe_seas(&self) -> String {
+        let names: Vec<&str> = self.seas.iter().map(|s| s.name.as_str()).collect();
+        format!("{} ({})", self.seas.len(), names.join(", "))
+    }
 }
 
 /// The waters this binary was built with. A file that does not parse stops
@@ -443,6 +562,135 @@ mod tests {
             radius: 10.0,
         }])
         .unwrap()
+    }
+
+    /// A square bay 100 m across at level 0, its open sea the southern half.
+    fn bay() -> Waters {
+        Waters::empty()
+            .with_seas(vec![Sea {
+                name: "bay".into(),
+                level: 0.0,
+                outline: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]],
+                open_sea: vec![[0.0, 50.0], [100.0, 50.0], [100.0, 100.0], [0.0, 100.0]],
+            }])
+            .unwrap()
+    }
+
+    #[test]
+    fn a_sea_is_where_the_ground_is_below_its_level_inside_its_outline() {
+        let w = bay();
+        assert_eq!(w.level_over(50.0, 20.0, -5.0), Some(0.0));
+        assert_eq!(
+            w.level_over(50.0, 20.0, 0.5),
+            None,
+            "dry ground in the outline"
+        );
+        assert_eq!(
+            w.level_over(150.0, 20.0, -5.0),
+            None,
+            "low ground outside it"
+        );
+        assert_eq!(w.level_over(f32::NAN, 20.0, -5.0), None);
+        assert_eq!(w.float_height(50.0, 20.0, -5.0), Some(-FLOAT_DRAFT));
+        assert_eq!(w.float_height(50.0, 20.0, -1.0), None, "waded");
+        assert!(!w.in_open_sea(50.0, 20.0));
+        assert!(w.in_open_sea(50.0, 80.0));
+        assert!(!w.in_open_sea(150.0, 80.0), "open water is inside the sea");
+        assert!(!w.in_open_sea(50.0, f32::NAN));
+    }
+
+    #[test]
+    fn a_river_and_a_lake_come_before_the_sea() {
+        let mut w = Waters::new(vec![Water {
+            name: "pool".into(),
+            center: [20.0, 20.0],
+            level: 3.0,
+            radius: 5.0,
+        }])
+        .unwrap()
+        .with_seas(bay().seas)
+        .unwrap();
+        assert_eq!(
+            w.level_over(20.0, 20.0, -2.0),
+            Some(3.0),
+            "the lake decides"
+        );
+        w = w
+            .with_rivers(vec![River {
+                name: "creek".into(),
+                width: 20.0,
+                points: vec![
+                    RiverPoint {
+                        at: [80.0, -60.0],
+                        level: 2.0,
+                        speed: 0.5,
+                    },
+                    RiverPoint {
+                        at: [80.0, 30.0],
+                        level: 0.0,
+                        speed: 0.5,
+                    },
+                ],
+            }])
+            .unwrap();
+        assert_eq!(
+            w.level_over(80.0, -20.0, -1.0).map(|l| l > 0.0),
+            Some(true),
+            "the river decides"
+        );
+        assert!(w.current_at(80.0, -20.0, -1.0) != (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_river_may_end_in_a_sea_at_its_level_and_nowhere_else() {
+        let river = |level: f32, end: [f32; 2]| River {
+            name: "creek".into(),
+            width: 20.0,
+            points: vec![
+                RiverPoint {
+                    at: [80.0, -60.0],
+                    level: 2.0,
+                    speed: 0.5,
+                },
+                RiverPoint {
+                    at: end,
+                    level,
+                    speed: 0.5,
+                },
+            ],
+        };
+        assert!(bay().with_rivers(vec![river(0.0, [80.0, 30.0])]).is_ok());
+        assert!(
+            bay().with_rivers(vec![river(1.0, [80.0, 30.0])]).is_err(),
+            "above the sea"
+        );
+        assert!(
+            bay().with_rivers(vec![river(0.0, [180.0, 30.0])]).is_err(),
+            "outside it"
+        );
+    }
+
+    #[test]
+    fn a_sea_with_a_bad_outline_is_refused() {
+        let sea = |outline: Vec<[f32; 2]>, level: f32| Sea {
+            name: "bad".into(),
+            level,
+            outline,
+            open_sea: Vec::new(),
+        };
+        let square = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]];
+        assert!(Waters::empty()
+            .with_seas(vec![sea(square.clone(), 0.0)])
+            .is_ok());
+        assert!(Waters::empty()
+            .with_seas(vec![sea(vec![[0.0, 0.0], [1.0, 0.0]], 0.0)])
+            .is_err());
+        assert!(Waters::empty()
+            .with_seas(vec![sea(square.clone(), f32::NAN)])
+            .is_err());
+        let mut nan = square;
+        nan[1][0] = f32::INFINITY;
+        assert!(Waters::empty().with_seas(vec![sea(nan, 0.0)]).is_err());
     }
 
     #[test]
@@ -668,7 +916,7 @@ mod tests {
             let in_still_water = waters.list().iter().any(|w| {
                 ((x - w.center[0]).powi(2) + (z - w.center[1]).powi(2)).sqrt()
                     <= w.radius * WATER_REACH
-            });
+            }) || waters.seas().iter().any(|s| s.contains(x, z));
             assert!(
                 in_still_water || terrain.water_level(x, z).is_none(),
                 "{}: open at its edge at ({x}, {z}): ground {}, water {:?}",
@@ -762,6 +1010,78 @@ mod tests {
                 "{}: ground below the level ({}) at the edge of its reach: {open:?}",
                 w.name,
                 w.level
+            );
+        }
+    }
+
+    /// The sea twin of the test above. A sea is open only where its outline
+    /// leaves the plate (the plate's hold is its edge there); everywhere
+    /// inside the plate, the ground just outside its outline stands at or
+    /// over its level, so no swimmer crossing the outline is dropped to the
+    /// ground beyond. A river running in decides its own channel. And a sea
+    /// has swimming depth somewhere.
+    #[test]
+    fn every_compiled_sea_is_deep_and_closed_inside_the_plate() {
+        let terrain = crate::world::terrain::compiled();
+        let seas = compiled().seas();
+        assert!(!seas.is_empty(), "the zone has a sea");
+        for s in seas {
+            let o = &s.outline;
+            let near_edge = |x: f32, z: f32| {
+                (0..o.len()).any(|i| {
+                    let (a, b) = (o[i], o[(i + 1) % o.len()]);
+                    let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+                    let len2 = dx * dx + dz * dz;
+                    let t = (((x - a[0]) * dx + (z - a[1]) * dz) / len2).clamp(0.0, 1.0);
+                    let (px, pz) = (a[0] + t * dx, a[1] + t * dz);
+                    (x - px).powi(2) + (z - pz).powi(2) <= 15.0 * 15.0
+                })
+            };
+            let min_x = o.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min) - 20.0;
+            let max_x = o.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max) + 20.0;
+            let min_z = o.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min) - 20.0;
+            let max_z = o.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max) + 20.0;
+            let step = 2.0;
+            let (mut deepest, mut checked) = (0.0f32, 0usize);
+            let mut open: Option<(f32, f32, f32)> = None;
+            let mut x = min_x;
+            while x <= max_x {
+                let mut z = min_z;
+                while z <= max_z {
+                    if terrain.on_plate(x, z) {
+                        let ground = terrain.ground(x, z);
+                        if s.contains(x, z) {
+                            deepest = deepest.max(s.level - ground);
+                        } else if ground < s.level
+                            && !compiled().in_river_reach(x, z)
+                            && open.is_none()
+                            && near_edge(x, z)
+                        {
+                            open = Some((x, z, ground));
+                        }
+                        if !s.contains(x, z) && near_edge(x, z) {
+                            checked += 1;
+                        }
+                    }
+                    z += step;
+                }
+                x += step;
+            }
+            assert!(
+                deepest > FLOAT_DRAFT + 1.0,
+                "{}: no swimming depth (deepest {deepest} m)",
+                s.name
+            );
+            assert!(
+                checked > 1000,
+                "{}: only {checked} points read beside its outline",
+                s.name
+            );
+            assert!(
+                open.is_none(),
+                "{}: ground below the level ({}) just outside its outline: {open:?}",
+                s.name,
+                s.level
             );
         }
     }

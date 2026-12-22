@@ -2126,6 +2126,17 @@ pub fn mint_pet_id() -> EntityId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The middle of the Old Watch, flat on its rise: open ground the AI
+    /// tests stand a mob and its targets on (the starter spawn until it moved
+    /// down to Coldrun's market, among walls and stairs).
+    fn old_watch() -> Vec3f {
+        Vec3f {
+            x: 0.0,
+            y: crate::world::TOWN_LEVEL,
+            z: 0.0,
+        }
+    }
     use protocol::world::IdKind;
     use std::time::Duration;
 
@@ -2368,7 +2379,7 @@ mod tests {
     #[test]
     fn enemy_aggros_on_pet_when_no_player_nearby() {
         let now = Instant::now();
-        let mut e = Entity::from_spawn(0, crate::world::STARTER_SPAWN, template(), now);
+        let mut e = Entity::from_spawn(0, old_watch(), template(), now);
         // Pet id sits in the dedicated partition; the value doesn't
         // matter for aggro logic (tick_idle picks by distance, not id).
         let pet_id = PET_ID_BASE + 17;
@@ -2482,7 +2493,7 @@ mod tests {
     #[test]
     fn a_stunned_mob_neither_moves_nor_swings_and_a_hit_does_not_wake_it() {
         let now = Instant::now();
-        let mut e = Entity::from_spawn(0, crate::world::STARTER_SPAWN, template(), now);
+        let mut e = Entity::from_spawn(0, old_watch(), template(), now);
         let player: EntityId = 1;
         let targets = vec![(
             player,
@@ -2522,10 +2533,7 @@ mod tests {
             swung |= ev.hit.is_some();
         }
         assert!(!swung, "2.75 s of ticks inside the 3 s stun: no swing");
-        assert!(
-            e.pos.distance_to(crate::world::STARTER_SPAWN) < 1e-3,
-            "and it did not move"
-        );
+        assert!(e.pos.distance_to(old_watch()) < 1e-3, "and it did not move");
         let mut swung_after = false;
         for _ in 0..30 {
             let ev = e.tick_ai(

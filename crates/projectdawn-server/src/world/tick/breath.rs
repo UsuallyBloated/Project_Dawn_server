@@ -6,6 +6,12 @@
 //! The server keeps the air and deals the drowning. A client is told how much
 //! is left (`BreathUpdate`, to the owner alone) and draws a bar; nothing it
 //! sends changes either.
+//!
+//! Swimming never tires a body with its head out, in a lake, a river or the
+//! open sea, as in EverQuest and Monsters and Memories (the user, 2026-12-17,
+//! reversing the open sea's fatigue of 2026-12-15, which was World of
+//! Warcraft's rule). The sea ends at the plate's edge, which holds a swimmer
+//! as it holds everyone.
 
 use super::*;
 use crate::world::terrain::Terrain;
@@ -114,8 +120,8 @@ pub(in crate::world) fn breathes_water(conn: &PerConnection) -> bool {
 /// The dead hold no breath (`head_under` is never true of them), so a body
 /// that drowned has its air back before it can respawn. A body bearing water
 /// breathing (`breathes_water`) breathes under water as above it: its air
-/// comes back and it never drowns. The hit points are taken here; the caller
-/// tells the player and marks the damage.
+/// comes back and it never drowns. The hit points are taken here; the caller tells the
+/// player and marks the damage.
 pub(in crate::world) fn breathe(
     conn: &mut PerConnection,
     terrain: &Terrain,
@@ -246,6 +252,68 @@ mod tests {
             }
         }
         hurts
+    }
+
+    /// A bed at 10 m under a sea at 0 over the whole plate (40 m square, its
+    /// middle at the origin), whose open sea is the half north of z = 0 (the
+    /// outline marks the deep water; nothing tires there).
+    fn sea() -> Terrain {
+        let waters = Waters::new(Vec::new())
+            .unwrap()
+            .with_seas(vec![water::Sea {
+                name: "the test sea".into(),
+                level: 0.0,
+                outline: vec![[-30.0, -30.0], [30.0, -30.0], [30.0, 30.0], [-30.0, 30.0]],
+                open_sea: vec![[-30.0, -30.0], [30.0, -30.0], [30.0, 0.0], [-30.0, 0.0]],
+            }])
+            .unwrap();
+        Terrain::from_heights(20, 2.0, [0.0; 3], -60.0, vec![-10.0; 21 * 21])
+            .unwrap()
+            .with_waters(Arc::new(waters))
+    }
+
+    /// A living swimmer afloat on the sea at (0, z).
+    fn sea_swimmer(z: f32) -> PerConnection {
+        let mut conn = swimmer(-water::FLOAT_DRAFT);
+        conn.pos.z = z;
+        conn
+    }
+
+    /// Swimming never tires a body with its head out, the open sea included
+    /// (EverQuest's and Monsters and Memories' rule; the user, 2026-12-17):
+    /// afloat there for three full breaths, it keeps a full bar and is never
+    /// hurt, sitting or not. Fails with the open sea's fatigue of 2026-12-15
+    /// put back.
+    #[test]
+    fn the_open_sea_tires_nobody_with_its_head_out() {
+        let terrain = sea();
+        assert!(
+            terrain.waters().in_open_sea(0.0, -10.0),
+            "the test's open sea"
+        );
+        for seated in [false, true] {
+            let mut conn = sea_swimmer(-10.0);
+            conn.is_sitting = seated;
+            assert!(!head_under(&conn, &terrain), "with its head out");
+            let hurts = breathe_for(&mut conn, &terrain, 3.0 * water::AIR_SECS_UNSKILLED);
+            assert!(hurts.is_empty(), "hurt in the open sea: {hurts:?}");
+            assert_eq!(conn.air, Some(water::AIR_SECS_UNSKILLED), "seated {seated}");
+        }
+        // Under water in the open sea the air runs down as anywhere, a second
+        // a second, and Enduring Breath covers it there too.
+        let mut under = sea_swimmer(-10.0);
+        under.pos.y = -5.0;
+        breathe_for(&mut under, &terrain, 5.0);
+        assert!((under.air.unwrap() - 25.0).abs() < 0.01);
+        let mut buffed = sea_swimmer(-10.0);
+        buffed.pos.y = -5.0;
+        buffed.active_buffs.push(ActiveBuff::new_water_breathing(
+            "Enduring Breath".into(),
+            1_080.0,
+            Instant::now(),
+        ));
+        breathe_for(&mut buffed, &terrain, 5.0);
+        assert_eq!(buffed.air, Some(water::AIR_SECS_UNSKILLED));
     }
 
     #[test]

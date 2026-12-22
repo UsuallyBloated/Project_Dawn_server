@@ -5,7 +5,7 @@
 //! Built once from the server's own ground, lazily, the first time a vehicle
 //! asks (`Terrain::flight_map`). Two answers, one per question:
 //!
-//! - **Landable** is the ground a body could walk or swim to from the town
+//! - **Landable** is the ground a body could walk or swim to from a settlement
 //!   (`RoamMap::build_floors` with water as a road): a body is set down only
 //!   there, so a vehicle never puts anyone on a perch no foot reaches (the
 //!   ridge's crest, a cliff's face, the mountains outside the zone).
@@ -40,12 +40,12 @@ pub struct FlightMap {
 }
 
 impl FlightMap {
-    /// The flight map of `terrain`, read from the town at `from`.
-    pub fn build(terrain: &Terrain, from: (f32, f32)) -> Self {
+    /// The flight map of `terrain`, read from the settlements at `froms`.
+    pub fn build(terrain: &Terrain, froms: &[(f32, f32)]) -> Self {
         let gs = terrain.grid_size();
         let cell = terrain.cell_size();
         let (min_x, min_z) = terrain.min_corner();
-        let landable = RoamMap::build_floors(terrain, from, true);
+        let landable = RoamMap::build_floors(terrain, froms, true);
         let idx = |cx: usize, cz: usize| cz * gs + cx;
         // Distance in cells (the king's move) from the nearest landable cell,
         // out to the margin.
@@ -192,7 +192,7 @@ mod tests {
     /// rim never is.
     #[test]
     fn a_walled_basin_is_flown_inside_and_not_over_its_walls() {
-        let map = FlightMap::build(&walled(200.0), (0.0, 0.0));
+        let map = FlightMap::build(&walled(200.0), &[(0.0, 0.0)]);
         assert!(map.flyable(0.0, 0.0) && map.landable(0.0, 0.0));
         assert!(
             map.flyable(55.0, 0.0),
@@ -207,7 +207,7 @@ mod tests {
     /// outermost ring.
     #[test]
     fn a_flat_plate_is_flown_to_one_cell_inside_its_rim() {
-        let map = FlightMap::build(&Terrain::flat(20, 10.0, 0.0), (0.0, 0.0));
+        let map = FlightMap::build(&Terrain::flat(20, 10.0, 0.0), &[(0.0, 0.0)]);
         assert!(map.flyable(85.0, 85.0));
         assert!(!map.flyable(95.0, 0.0));
         assert!(!map.touches_rim());
@@ -234,21 +234,24 @@ mod tests {
             }
         }
         let t = Terrain::from_heights(40, 10.0, [0.0; 3], 0.0, h).expect("a valid ground");
-        let map = FlightMap::build(&t, (-120.0, -120.0));
+        let map = FlightMap::build(&t, &[(-120.0, -120.0)]);
         assert!(!map.landable(0.0, 0.0), "the plug's top is no landing");
         assert!(map.flyable(0.0, 0.0), "but it is flown over");
         assert!(!map.touches_rim());
     }
 
     /// The zone itself: nothing flyable reaches the plate's rim (the
-    /// mountains close the zone to a rider), the town and every camp are
-    /// flown over, and the share is about the walkable half plus its margin.
+    /// mountains and the plate's own edge over the sea close the zone to a
+    /// rider), both settlements and every camp are flown over, and the share
+    /// is about the walkable half, the Sundered Bay and their margin.
     #[test]
     fn no_rider_reaches_the_rim_of_the_compiled_zone() {
         let t = crate::world::terrain::compiled();
         let map = t.flight_map();
         assert!(!map.touches_rim());
-        assert!(map.flyable(0.0, 0.0) && map.landable(0.0, 0.0));
+        for (x, z) in crate::world::roam::SETTLEMENTS {
+            assert!(map.flyable(x, z) && map.landable(x, z), "({x}, {z})");
+        }
         for spawn in crate::world::zones::load_camps() {
             let [x, _, z] = spawn.pos;
             assert!(
@@ -258,7 +261,7 @@ mod tests {
             );
         }
         let share = map.flyable_share();
-        assert!((0.45..0.75).contains(&share), "flyable share {share}");
+        assert!((0.45..0.85).contains(&share), "flyable share {share}");
     }
 
     /// The zone's flight map drawn coarse, one character a 40 m square: `#`

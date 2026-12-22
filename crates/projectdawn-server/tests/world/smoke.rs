@@ -141,9 +141,10 @@ async fn world_connect_move_position_disconnect() {
 
     // Send a Move intent and wait for the resulting Position broadcast.
     // Direction (1, 0, 0) at RUN_SPEED * TICK_DT should produce
-    // pos.x = 5 * 0.05 = 0.25 m on the very next tick — but the server
-    // may also broadcast positions before our move is applied, so we just
-    // assert "we got a Position with our id and pos.x > 0".
+    // pos.x = 5 * 0.05 = 0.25 m east of the spawn on the very next tick —
+    // but the server may also broadcast positions before our move is
+    // applied, so we just assert "we got a Position with our id east of
+    // where a new character arrives" (the starter spawn, Coldrun's market).
     let move_msg = ClientWorldMsg::Move {
         sequence: 1,
         direction: Vec3 {
@@ -156,22 +157,22 @@ async fn world_connect_move_position_disconnect() {
         crouching: false,
     };
     send_msg(&mut client, CHANNEL_POSITION, &move_msg);
+    let spawn = projectdawn_server::world::STARTER_SPAWN;
 
     let position = wait_for_msg(
         &mut client,
         &mut transport,
         CHANNEL_POSITION,
         Duration::from_secs(3),
-        |m| matches!(m, ServerWorldMsg::Position { id, pos, .. } if *id == char_id as u64 && pos.x > 0.0),
+        |m| matches!(m, ServerWorldMsg::Position { id, pos, .. } if *id == char_id as u64 && pos.x > spawn.x),
     )
     .await
     .expect("moved Position arrived");
 
     if let ServerWorldMsg::Position { pos, .. } = position {
         assert!(
-            pos.x > 0.0 && pos.x < 5.0,
-            "position drift within speed cap: x={}",
-            pos.x
+            pos.x > spawn.x && pos.x < spawn.x + 5.0 && (pos.z - spawn.z).abs() < 0.1,
+            "a new character arrives at the starter spawn and drifts within the speed cap: {pos:?}"
         );
     }
 

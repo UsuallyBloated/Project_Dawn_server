@@ -49,53 +49,68 @@ fn every_camp_spawns_on_a_floor() {
     );
 }
 
+/// The heights of Coldrun's three terraces (the client's
+/// data/terrain_features.toml `[[terrace]]`s): the quay, the market and the
+/// upper town. Every NPC stands on one of them.
+const COLDRUN_LEVELS: [f32; 3] = [2.5, super::ARRIVAL_LEVEL, 15.0];
+
 #[test]
 fn every_npc_stands_on_flat_ground() {
     let t = compiled();
     for n in npcs::all() {
         let (x, z) = (n.pos[0], n.pos[2]);
-        assert!(
-            fall::is_floor(t.gradient(x, z)),
+        assert_eq!(
+            t.gradient(x, z),
+            (0.0, 0.0),
             "{} stands on {:.1} deg",
             n.name,
             slope_deg(t, x, z)
         );
-        assert_eq!(
-            t.ground(x, z),
-            t.floor_y() + super::TOWN_LEVEL,
-            "{} is not on the town's level",
-            n.name
+        assert!(
+            COLDRUN_LEVELS.contains(&t.ground(x, z)),
+            "{} is on none of Coldrun's terraces ({:.2} m)",
+            n.name,
+            t.ground(x, z)
         );
     }
 }
 
+/// The Old Watch's safe circle is flat on its rise, and every arrival point
+/// (where a port lands) is flat within a body's reach of it; Coldrun's,
+/// the starter spawn, on the market's level.
 #[test]
-fn the_town_square_is_flat() {
+fn the_old_watch_and_every_arrival_are_flat() {
     let t = compiled();
-    for area in safe_areas::areas() {
-        let c = area.center();
-        let r = area.radius.ceil() as i32;
+    let flat_round = |c: Vec3f, radius: f32, level: f32, what: &str| {
+        let r = radius.ceil() as i32;
         for dx in -r..=r {
             for dz in -r..=r {
                 let (x, z) = (c.x + dx as f32, c.z + dz as f32);
-                if ((dx * dx + dz * dz) as f32).sqrt() > area.radius {
+                if ((dx * dx + dz * dz) as f32).sqrt() > radius {
                     continue;
                 }
-                assert_eq!(
-                    t.ground(x, z),
-                    t.floor_y() + super::TOWN_LEVEL,
-                    "{} is not flat on the town's level at ({x}, {z})",
-                    area.name
-                );
-                assert_eq!(
-                    t.gradient(x, z),
-                    (0.0, 0.0),
-                    "{} slopes at ({x}, {z})",
-                    area.name
-                );
+                assert_eq!(t.ground(x, z), level, "{what} is not flat at ({x}, {z})");
+                assert_eq!(t.gradient(x, z), (0.0, 0.0), "{what} slopes at ({x}, {z})");
             }
         }
+    };
+    for area in safe_areas::areas() {
+        if area.name == "The Old Watch" {
+            flat_round(area.center(), area.radius, super::TOWN_LEVEL, &area.name);
+        }
+        let a = area.arrival();
+        flat_round(
+            a,
+            3.0,
+            t.ground(a.x, a.z),
+            &format!("{}'s arrival", area.name),
+        );
     }
+    assert_eq!(
+        t.ground(super::STARTER_SPAWN.x, super::STARTER_SPAWN.z),
+        super::ARRIVAL_LEVEL,
+        "the starter spawn is not on Coldrun's market"
+    );
 }
 
 /// The ground as the client's collider splits it: two triangles a cell, the
@@ -253,26 +268,47 @@ fn ways_out(t: &Terrain) -> Vec<String> {
 
     let reached = walk.reached.iter().filter(|r| **r).count();
     let share = reached as f32 / walk.reached.len() as f32;
-    if !(0.45..0.56).contains(&share) {
+    // The two basins are about half the plate and the Sundered Bay (swum, so
+    // reached) about a tenth more (docs/design/coast_and_ocean.md).
+    if !(0.55..0.66).contains(&share) {
         out.push(format!(
-            "a walk from the town reaches {:.1}% of the plate (the two basins are about half of it)",
+            "a walk from the town reaches {:.1}% of the plate (the two basins and the bay are about 60% of it)",
             share * 100.0
         ));
     }
+    // The sea reaches the plate's edge on purpose: an outer cell reached in
+    // the open sea at swimming depth is held by the plate's hold
+    // (`nobody_swims_off_the_plate`). Any other is a way out.
+    let half = gs as f32 * walk.cell * 0.5;
     let mut edge_cells = 0usize;
+    let mut by_sea = 0usize;
     for cz in 0..gs {
         for cx in 0..gs {
             let outer = cx < 3 || cz < 3 || cx >= gs - 3 || cz >= gs - 3;
             let tri = (cz * gs + cx) * 2;
             if outer && (walk.reached[tri] || walk.reached[tri + 1]) {
-                edge_cells += 1;
+                let (x, z) = (
+                    -half + (cx as f32 + 0.5) * walk.cell,
+                    -half + (cz as f32 + 0.5) * walk.cell,
+                );
+                if t.waters().in_open_sea(x, z) && t.float_height(x, z).is_some() {
+                    by_sea += 1;
+                } else {
+                    edge_cells += 1;
+                }
             }
         }
     }
     if edge_cells > 0 {
         out.push(format!(
-            "a walk from the town reaches {edge_cells} cells of the plate's outer rows"
+            "a walk from the town reaches {edge_cells} cells of the plate's outer rows \
+             on land or short of the open sea"
         ));
+    }
+    if by_sea == 0 && !t.waters().seas().is_empty() {
+        out.push(
+            "the sea reaches no cell of the plate's outer rows: is the bay at the edge?".into(),
+        );
     }
 
     let mut walkers = 0usize;
@@ -863,11 +899,76 @@ fn a_gap_in_the_mountains_is_a_way_out() {
         }
     }
     let holed = Terrain::from_heights(gs, cell, [0.0, 0.0, 0.0], t.floor_y(), heights)
-        .expect("the same grid with other heights");
+        .expect("the same grid with other heights")
+        .with_waters(std::sync::Arc::new(t.waters().clone()));
+    assert!(
+        ways_out(&with_compiled_waters(t, grid_heights(t))).is_empty(),
+        "the unholed ground already has a way out"
+    );
     let found = ways_out(&holed);
     assert!(
         found.iter().any(|line| line.contains("outer rows")),
         "a corridor to the plate's edge went unseen: {found:#?}"
+    );
+}
+
+/// Every grid vertex's height, row-major by z then x.
+fn grid_heights(t: &Terrain) -> Vec<f32> {
+    let gs = t.grid_size();
+    let half = gs as f32 * t.cell_size() * 0.5;
+    let mut out = Vec::with_capacity((gs + 1) * (gs + 1));
+    for iz in 0..=gs {
+        for ix in 0..=gs {
+            let (x, z) = (
+                -half + ix as f32 * t.cell_size(),
+                -half + iz as f32 * t.cell_size(),
+            );
+            out.push(t.mesh_height(x, z).expect("a grid vertex is on the mesh"));
+        }
+    }
+    out
+}
+
+/// The compiled ground's grid with `heights`, and the compiled waters on it
+/// (a ground built from heights alone has none, and the Sundered Bay's bed
+/// would read as dry land to the plate's edge).
+fn with_compiled_waters(t: &Terrain, heights: Vec<f32>) -> Terrain {
+    Terrain::from_heights(
+        t.grid_size(),
+        t.cell_size(),
+        [0.0, 0.0, 0.0],
+        t.floor_y(),
+        heights,
+    )
+    .expect("the same grid with other heights")
+    .with_waters(std::sync::Arc::new(t.waters().clone()))
+}
+
+/// The sea opens the mountains only where the bay meets the plate's edge: a
+/// way round a headland on land is still a way out. The compiled ground with a
+/// level shelf at 2 m cut through the western headland from the bay's shore
+/// (map about (-1780, -910)) to the plate's west edge, where the sea does not
+/// reach the edge: the proof must see it.
+#[test]
+fn a_way_round_the_western_headland_is_a_way_out() {
+    let t = compiled();
+    let gs = t.grid_size();
+    let cell = t.cell_size();
+    let half = gs as f32 * cell * 0.5;
+    let mut heights = Vec::with_capacity((gs + 1) * (gs + 1));
+    for iz in 0..=gs {
+        for ix in 0..=gs {
+            let (x, z) = (-half + ix as f32 * cell, -half + iz as f32 * cell);
+            let h = t.mesh_height(x, z).expect("a grid vertex is on the mesh");
+            // World z is map -z: map z -880 to -940 is world z 880 to 940.
+            let in_shelf = x <= -1770.0 && (880.0..=940.0).contains(&z);
+            heights.push(if in_shelf { 2.0 } else { h });
+        }
+    }
+    let found = ways_out(&with_compiled_waters(t, heights));
+    assert!(
+        found.iter().any(|line| line.contains("outer rows")),
+        "a way round the headland to the plate's edge went unseen: {found:#?}"
     );
 }
 

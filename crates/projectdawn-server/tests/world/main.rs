@@ -25,6 +25,7 @@ mod pets;
 mod poses;
 mod presence;
 mod roam;
+mod sea;
 mod smoke;
 mod songs;
 mod spells;

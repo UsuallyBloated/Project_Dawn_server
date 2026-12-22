@@ -11,8 +11,23 @@
 # and stays inside the walls. `world/terrain_content.rs` holds every point of
 # it to flat ground.
 
+# Since 2026-12-17 the starter spawn is Coldrun's market, in the harbour town
+# under the Anvil, and the crossroads at the origin is the Old Watch, a tower
+# and waystation behind a palisade 34 m out. Coldrun's circle covers its walls,
+# its terraces and the quay (the walls stand 85 m either side of its middle and
+# the quay's face 81 m south of it), so a caster may bind a group member
+# anywhere in town; its arrival is the starter spawn. `world/terrain_content.rs`
+# holds the Old Watch's circle flat on its rise and Coldrun's arrival flat on
+# the market; `world/obstacles_content.rs` holds every arrival on free ground.
+
 [[area]]
-name = "Town square"
+name = "Coldrun"
+center = [-820.0, 0.0, 730.0]
+radius = 118.0
+arrival = [-822.0, 0.0, 739.0]
+
+[[area]]
+name = "The Old Watch"
 center = [0.0, 0.0, 0.0]
-radius = 45.0
+radius = 30.0
 arrival = [0.0, 0.0, 0.0]

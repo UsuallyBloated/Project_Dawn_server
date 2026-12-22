@@ -1289,22 +1289,19 @@ posts = [[0.0, -4.4, 0.2, 1.0, 6.0]]
                 if *wanted == 0 {
                     continue;
                 }
-                let steady = [
-                    (NUDGE, 0.0, 0.0, 0.0),
-                    (-NUDGE, 0.0, 0.0, 0.0),
-                    (0.0, NUDGE, 0.0, 0.0),
-                    (0.0, -NUDGE, 0.0, 0.0),
-                    (0.0, 0.0, NUDGE, 0.0),
-                    (0.0, 0.0, -NUDGE, 0.0),
-                    (0.0, 0.0, 0.0, NUDGE),
-                    (0.0, 0.0, 0.0, -NUDGE),
-                ]
-                .iter()
-                .all(|(nx, nz, na, nb)| {
+                let steady = (0..10).all(|k| {
+                    // (One of the start's three numbers or the step's two, up
+                    // or down.)
+                    let by = |n: usize| match k {
+                        _ if k / 2 != n => 0.0,
+                        _ if k % 2 == 0 => NUDGE,
+                        _ => -NUDGE,
+                    };
                     let mut other = from;
-                    other.pos.x += nx;
-                    other.pos.z += nz;
-                    let j = deck.step(&mut other, (dx + na, dz + nb), jump, dt);
+                    other.pos.x += by(0);
+                    other.pos.y += by(1);
+                    other.pos.z += by(2);
+                    let j = deck.step(&mut other, (dx + by(3), dz + by(4)), jump, dt);
                     j == jumped && same_body(&other, &body)
                 });
                 if !steady {

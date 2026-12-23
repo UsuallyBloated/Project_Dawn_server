@@ -203,9 +203,11 @@ async fn a_door_waits_for_whoever_stands_in_the_doorway() {
 
     // Its ten seconds run out, and two more, and it stands open.
     let left = Duration::from_secs_f32(DOOR_CLOSE_SECS + 2.0).saturating_sub(opened.elapsed());
-    // (Both clients kept alive: ten seconds without a word is a dropped link.)
-    let ((doors, _), ()) = tokio::join!(heard(&mut a, left), b.pump_for(left));
+    // (`heard` beats for both: ten seconds without a word is a dropped link,
+    // and a bare `pump_for` says nothing.)
+    let ((doors, _), (told, _)) = tokio::join!(heard(&mut a, left), heard(&mut b, left));
     assert!(doors.is_empty(), "shut by itself on a body: {doors:?}");
+    assert!(told.is_empty(), "or told the other one so: {told:?}");
     let still = own_position_now(&mut a, a_id).await;
     assert!(
         (still.x - stood.x).abs() < 0.02 && (still.z - stood.z).abs() < 0.02,

@@ -797,9 +797,8 @@ async fn evacuate_moves_the_group_in_reach_and_nobody_else() {
     let (d_session, d_char_id, d_token) =
         provision_client(&h.auth_url, "evacfar", "Farrow", "Human", "Warrior").await;
     set_char_level(&h.db_url, a_char_id, 16).await;
-    // West of the square on the z = 0 line, which every camp keeps clear
-    // (the Bonepile's nearest spawn is 12 m off it); the +X side past x = 28
-    // is the Gnoll Raider camp, and a mob on the caster interrupts the bar.
+    // By the plate's middle, where no camp stands: a mob on the caster
+    // interrupts the bar.
     // D is grouped but 40 m out, past the 30 m friendly reach.
     set_char_pos(&h.db_url, a_char_id, -15.0, 0.0).await;
     set_char_pos(&h.db_url, b_char_id, -25.0, 0.0).await;
@@ -840,8 +839,8 @@ async fn evacuate_moves_the_group_in_reach_and_nobody_else() {
         panic!("Evacuate moves the caster");
     };
     assert!(
-        pos.x.abs() < 1.0 && pos.z.abs() < 1.0,
-        "to the town square, got ({}, {})",
+        (pos.x + 822.0).abs() < 1.0 && (pos.z - 739.0).abs() < 1.0,
+        "to Coldrun's market, got ({}, {})",
         pos.x,
         pos.z
     );
@@ -897,11 +896,11 @@ async fn lifesteal_spell_heals_caster() {
 
     // Walk toward camp 0's enemy spawn â€” same pattern as the AOE
     // and aggro tests.
-    // Phase 4 layout note: every camp-walking test aims at the Bonepile's
-    // isolated [-16, 0, -14] spawn â€” the one ring 1 spawn whose aggro circle
+    // Phase 4 layout note: every camp-walking test aims at the lone
+    // spawn of Penny Graves â€” the one near spawn whose aggro circle
     // overlaps no other, so exactly ONE slow (1.8 m/s, 2.5 s swing) level 1
     // Decrepit Skeleton pulls, the same single-puller semantics these tests
-    // were written against. Do NOT aim at the Wolf Run: it is a four-wolf
+    // were written against. Do NOT aim at Fern Fold: it is a four-wolf
     // pack, and standing in it turns every cast into interrupt rolls.
     // 3.5 s, not 2 s: at 2 s the player only clips camp 0's aggro radius, so
     // whether an enemy locks on before the wait expires depended on where it
@@ -915,7 +914,7 @@ async fn lifesteal_spell_heals_caster() {
         &mut seq,
         a_char_id,
         CAMP_PULL_START,
-        BONEPILE_SPAWN,
+        CAMP_PULL_SPAWN,
         2.0,
     )
     .await;
@@ -1290,8 +1289,7 @@ async fn ally_heal_refuses_out_of_range_and_costs_nothing() {
     db::set_account_gm(&pool, "farhurt", true)
         .await
         .expect("set is_gm");
-    // (248, 60): two cells from spawn and clear of every camp. Not (200, 0),
-    // which sits inside the Ancient Wraith's aggro circle.
+    // (248, 60): two cells from spawn and clear of every camp.
     set_char_pos(&h.db_url, b_char_id, 248.0, 60.0).await;
     let b_token = request_world_token(&h.auth_url, &b_session, b_char_id).await;
 
@@ -1373,7 +1371,7 @@ async fn pvp_nuke_refuses_out_of_range() {
     let (b_session, b_char_id, b_token) =
         provision_client(&h.auth_url, "farmark", "Farmark", "Human", "Warrior").await;
     // (248, 60): clear of every camp, so the only thing that could hit B is
-    // the nuke under test. (200, 0) is inside the Ancient Wraith's aggro.
+    // the nuke under test.
     set_char_pos(&h.db_url, b_char_id, 248.0, 60.0).await;
 
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
@@ -1495,9 +1493,11 @@ async fn an_interrupted_cast_costs_mana_in_proportion() {
     let mut interrupted = false;
     let mut charged: Option<i32> = None;
     let mut settled: Option<(f32, f32)> = None;
+    let mut run = 0.0f32;
     'attempts: for _ in 0..3 {
         a.send_cast_start("Bind Affinity", 3.0);
-        let end = Instant::now() + Duration::from_millis(3_400);
+        let began = Instant::now();
+        let end = began + Duration::from_millis(3_400);
         while Instant::now() < end {
             tick_one(&mut a.client, &mut a.transport);
             while let Some(bytes) = a.client.receive_message(CHANNEL_SYSTEM) {
@@ -1511,6 +1511,7 @@ async fn an_interrupted_cast_costs_mana_in_proportion() {
                         if caster == a_char_id as u64 && reason.contains("interrupted") =>
                     {
                         interrupted = true;
+                        run = began.elapsed().as_secs_f32() / 3.0;
                     }
                     ServerWorldMsg::ChatMessage { text, .. }
                         if text.contains("concentration breaks") =>
@@ -1537,9 +1538,11 @@ async fn an_interrupted_cast_costs_mana_in_proportion() {
     }
     assert!(interrupted, "a hit during the bar interrupts the cast");
     let n = charged.expect("the caster is told what the interrupt cost");
+    // (A hit as the bar begins costs nothing yet; the word of it may be a few
+    // ticks on its way.)
     assert!(
-        (1..=10).contains(&n),
-        "the charge is a fraction of Bind Affinity's 10 mana, got {n}"
+        (0..=10).contains(&n) && (n as f32 - run * 10.0).abs() < 1.6,
+        "the charge is the share of Bind Affinity's 10 mana that had run ({run:.2}), got {n}"
     );
     let (mp, max_mp) = settled.expect("the true mana follows the CastFail");
     assert!(

@@ -827,41 +827,43 @@ async fn a_mob_at_a_face_gives_up_and_walks_home() {
     );
 }
 
-/// The same on the zone's own compiled ground (the 4 km plate), on a perch a player can
-/// walk to: the west edge of the ramp up the north side of the Wraith Gate plateau. At
-/// z = -408 the ramp is 31 m up and its side is a wall down to the plain (24 m over one
-/// cell, 67 degrees). A Cleric at the ramp's edge, (1450.1, -408), Smites a dummy a GM
-/// spawns on the plain at (1435, -410), 28 m away; the dummy walks to the foot of the
-/// wall (x = 1440) and no further, gives up and walks home. The Cleric's second Smite,
-/// while the dummy is held, is refused: it is evading. The dummy starts north of the
-/// Cleric's row on purpose: the wall grows to the south (the ramp climbs that way), and
-/// from a foot south of the Cleric the wall's taller part hides the dummy, so sight
-/// would refuse the Smite before the evade rule could. (The Greywood ridge and the
-/// plateau's own cliff are no perch: both are more than a spell's reach high.) Every
-/// other integration test runs on a flat plate; this one holds the shipped ground.
+/// The same on the zone's own compiled ground, on a perch a player can walk to: the lip
+/// of a rock step in the southern fells, north of Red Jaw. The step runs 110 m along
+/// x and falls to the north, 19 m over one cell (62 degrees), from z = 1020 to z = 1010. A
+/// Cleric on its lip, (290, 1020.1), Smites a dummy a GM spawns below it at (290, 1003.5),
+/// 26 m away; the dummy walks to the foot of the step and no further, gives up and walks
+/// home. The Cleric's second Smite, while the dummy is held, is refused: it is evading.
+/// Every other integration test runs on a flat plate; this one holds the shipped ground,
+/// without its scenery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_mob_below_the_plateau_ramp_gives_up_on_a_player_on_its_edge() {
-    let compiled = projectdawn_server::world::terrain::compiled().clone();
-    let foot_y = compiled.ground(1438.0, -422.0);
+async fn a_mob_below_a_rock_step_gives_up_on_a_player_on_its_lip() {
+    let compiled = projectdawn_server::world::terrain::compiled()
+        .clone()
+        .with_obstacles(std::sync::Arc::new(
+            projectdawn_server::world::obstacles::Obstacles::empty(),
+        ));
+    let foot_y = compiled.ground(290.0, 1010.0);
+    let lip_y = compiled.ground(290.0, 1020.1);
+    assert!(
+        lip_y - foot_y > 17.5,
+        "the step is a face: foot {foot_y}, lip {lip_y}"
+    );
     let h = start_with_terrain(compiled).await;
     // A dev spawn lands 3 m in front of the GM (yaw 0 faces -z, north): the watcher at
-    // z = -421, the dummy at -424. The perch is low enough on the ramp that the dummy
-    // is inside Smite's 30 m (the rolling ground of 2026-11-16 lifted the wall to
-    // about 23 m here, about 30 m at the perch's old z = -408, out of reach).
+    // z = 1006.5, the dummy at 1003.5.
     let run = nuke_from_a_lip(
         &h,
-        "ramp",
-        (1435.0, -421.0),
-        (1450.1, -422.0),
-        30.0,
+        "step",
+        (290.0, 1006.5),
+        (290.0, 1020.1),
+        lip_y - 0.5,
         None,
         None,
     )
     .await;
     let highest = assert_gave_up_and_went_home(&run);
-    // The perch itself: the ramp's edge sees the wall's foot, so the second Smite
-    // reaches the evade rule (on the plateau's own cliff the lip cannot see the
-    // foot, and sight refuses it first).
+    // The lip sees the step's foot, so the second Smite reaches the evade rule and is
+    // not refused by sight.
     assert!(
         run.cleric_msgs.iter().any(|m| matches!(m, ServerWorldMsg::CastFail { reason, .. } if reason == "Your target is evading.")),
         "the Smite at the held dummy is refused: it is evading (refusals: {:?})",
@@ -873,18 +875,18 @@ async fn a_mob_below_the_plateau_ramp_gives_up_on_a_player_on_its_edge() {
             })
             .collect::<Vec<_>>()
     );
-    let eastmost = run
+    let southmost = run
         .positions
         .iter()
-        .map(|(_, p)| p.x)
+        .map(|(_, p)| p.z)
         .fold(f32::NEG_INFINITY, f32::max);
     assert!(
-        eastmost < 1440.5 && highest < foot_y + 1.5,
-        "the dummy never climbed the wall (east to x = {eastmost:.2}, up to y = {highest:.2}, the plain is at {foot_y:.2})"
+        southmost < 1010.5 && highest < foot_y + 1.5,
+        "the dummy never climbed the step (south to z = {southmost:.2}, up to y = {highest:.2}, its foot is at {foot_y:.2})"
     );
     assert!(
-        eastmost > 1438.5,
-        "the dummy reached the foot of the wall: x = {eastmost:.2}"
+        southmost > 1008.5,
+        "the dummy reached the foot of the step: z = {southmost:.2}"
     );
 }
 

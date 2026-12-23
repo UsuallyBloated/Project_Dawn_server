@@ -38,9 +38,8 @@ const EAST: Vec3 = Vec3 {
     y: 0.0,
     z: 0.0,
 };
-/// The height of the ground these tests stand on: the harness's plate lies at the
-/// town's level.
-pub(crate) const GROUND: f32 = projectdawn_server::world::TOWN_LEVEL;
+/// The height of the ground these tests stand on: the harness's plate.
+pub(crate) const GROUND: f32 = PLATE_LEVEL;
 const FEATHER: &str = "res://data/loot/items/griffon_feather.tres";
 const GYRO_KEY: &str = "res://data/loot/items/gyrocopter_key.tres";
 const OAR: &str = "res://data/loot/items/rowboat_oar.tres";
@@ -698,7 +697,7 @@ async fn a_port_takes_a_rider_off_their_vehicle() {
     let (b_session, b_char_id, b_token) =
         provision_client(&h.auth_url, "vehportb", "Mateo", "Human", "Warrior").await;
     set_char_level(&h.db_url, a_char_id, 16).await;
-    // West of the square on the z = 0 line, which every camp keeps clear.
+    // By the middle of the plate, with no camp within 300 m.
     set_char_pos(&h.db_url, a_char_id, -15.0, 0.0).await;
     set_char_pos(&h.db_url, b_char_id, -20.0, 0.0).await;
     give_char_item(&h.db_url, b_char_id, "base", 0, FEATHER, 1).await;
@@ -730,9 +729,10 @@ async fn a_port_takes_a_rider_off_their_vehicle() {
         collect_system(&mut a, Duration::from_millis(1_500)),
     );
     let put = teleports(&msgs);
+    let town = projectdawn_server::world::STARTER_SPAWN;
     assert!(
-        put.len() == 1 && put[0].x.abs() < 1.0 && put[0].z.abs() < 1.0,
-        "carried to the town square: {msgs:?}"
+        put.len() == 1 && (put[0].x - town.x).abs() < 1.0 && (put[0].z - town.z).abs() < 1.0,
+        "carried to the town's market: {msgs:?}"
     );
     assert_eq!(
         aboard_of(&msgs, b_char_id),
@@ -745,8 +745,10 @@ async fn a_port_takes_a_rider_off_their_vehicle() {
     steer(&mut b, &mut bseq, UP, 10).await;
     let here = own_position_now(&mut b, b_char_id).await;
     assert!(
-        (here.y - GROUND).abs() < 0.05 && here.x.abs() < 1.0 && here.z.abs() < 1.0,
-        "standing in the square: {here:?}"
+        (here.y - GROUND).abs() < 0.05
+            && (here.x - town.x).abs() < 1.0
+            && (here.z - town.z).abs() < 1.0,
+        "standing in the market: {here:?}"
     );
 }
 

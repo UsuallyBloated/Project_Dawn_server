@@ -21,239 +21,144 @@
 #
 # World coordinates (north is -z), metres. The client's data/zone_layout.gd
 # WATERS and RIVERS hold the same waters in map coordinates (z the other way
-# round), and the terrain author digs each bed from data/terrain_features.toml's
-# [[lake]] and [[river]]; tools/check_water_lockstep.gd (in check_all.ps1) fails
-# when the two differ.
+# round). tools/import_valley.py writes both from the valley's design (this file
+# with --server); tools/check_water_lockstep.gd (in check_all.ps1) fails when the
+# two differ.
 
 [[water]]
-name = "Scar Tarn"
-center = [890.0, -478.0]
-level = 19.0
-radius = 75.0
+name = "The Inkpot"
+center = [-471.0, -933.0]
+level = 78.00
+radius = 35.9
 
 [[water]]
-name = "Coldrun Mere"
-center = [1160.0, -732.0]
-level = 22.5
-radius = 32.0
+name = "Swallow Hole"
+center = [585.0, -167.0]
+level = 42.00
+radius = 41.4
 
 [[water]]
-name = "the Meeting Pool"
-center = [-60.0, -350.0]
-level = 6.0
-radius = 30.0
+name = "The Shiver"
+center = [-1240.0, -709.0]
+level = 72.00
+radius = 34.7
 
 [[water]]
-name = "the Town Mere"
-center = [-110.0, 275.0]
-level = 4.0
-radius = 45.0
+name = "Blind Water"
+center = [1370.0, 184.0]
+level = 61.00
+radius = 45.6
 
-[[river]]
-name = "the Eastrun"
-width = 24.0
-points = [
-    { at = [1530.0, -590.0], level = 32.6, speed = 1.2 },
-    { at = [1490.0, -625.0], level = 31.6, speed = 1.1 },
-    { at = [1445.0, -662.0], level = 30.8, speed = 1.0 },
-    { at = [1395.0, -688.0], level = 29.2, speed = 0.9 },
-    { at = [1335.0, -698.0], level = 28.4, speed = 0.8 },
-    { at = [1280.0, -694.0], level = 27.6, speed = 0.8 },
-    { at = [1240.0, -692.0], level = 26.6, speed = 1.0 },
-    { at = [1213.0, -704.0], level = 23.4, speed = 1.2 },
-    { at = [1180.0, -718.0], level = 22.5, speed = 0.8 },
-]
+[[water]]
+name = "Linnet Tarn"
+center = [-269.0, 1545.0]
+level = 102.00
+radius = 31.8
 
 [[river]]
 name = "the Coldrun"
-width = 24.0
+width = 22.0
 points = [
-    { at = [-70.0, -1830.0], level = 100.4, speed = 0.5 },
-    { at = [-72.8, -1793.4], level = 96.0, speed = 1.1 },
-    { at = [-75.6, -1756.9], level = 94.7, speed = 0.7 },
-    { at = [-81.3, -1718.1], level = 93.4, speed = 0.7 },
-    { at = [-88.8, -1689.4], level = 90.9, speed = 0.9 },
-    { at = [-98.8, -1662.5], level = 84.2, speed = 1.2 },
-    { at = [-111.3, -1637.5], level = 78.1, speed = 1.2 },
-    { at = [-126.9, -1612.5], level = 73.1, speed = 1.2 },
-    { at = [-145.6, -1587.5], level = 66.6, speed = 1.2 },
-    { at = [-167.5, -1562.5], level = 59.9, speed = 1.2 },
-    { at = [-192.5, -1537.5], level = 55.7, speed = 1.1 },
-    { at = [-215.0, -1511.3], level = 51.3, speed = 1.1 },
-    { at = [-235.0, -1483.8], level = 48.8, speed = 0.9 },
-    { at = [-252.5, -1455.0], level = 45.7, speed = 1.0 },
-    { at = [-267.5, -1425.0], level = 41.7, speed = 1.1 },
-    { at = [-278.1, -1394.4], level = 39.0, speed = 0.9 },
-    { at = [-284.4, -1363.1], level = 36.2, speed = 0.9 },
-    { at = [-286.3, -1331.3], level = 34.9, speed = 0.7 },
-    { at = [-283.8, -1298.8], level = 34.6, speed = 0.5 },
-    { at = [-278.1, -1266.9], level = 34.3, speed = 0.6 },
-    { at = [-269.4, -1235.6], level = 34.1, speed = 0.5 },
-    { at = [-257.5, -1205.0], level = 33.9, speed = 0.5 },
-    { at = [-242.5, -1175.0], level = 33.6, speed = 0.5 },
-    { at = [-225.0, -1148.1], level = 33.4, speed = 0.5 },
-    { at = [-205.0, -1124.4], level = 33.2, speed = 0.5 },
-    { at = [-182.5, -1103.8], level = 33.0, speed = 0.5 },
-    { at = [-157.5, -1086.3], level = 32.8, speed = 0.5 },
-    { at = [-132.4, -1070.6], level = 32.6, speed = 0.5 },
-    { at = [-107.1, -1056.9], level = 32.4, speed = 0.5 },
-    { at = [-81.8, -1045.0], level = 32.2, speed = 0.5 },
-    { at = [-56.3, -1035.0], level = 32.0, speed = 0.5 },
-    { at = [-37.1, -1013.1], level = 31.8, speed = 0.5 },
-    { at = [-24.4, -979.4], level = 31.6, speed = 0.5 },
-    { at = [-18.0, -933.8], level = 31.3, speed = 0.5 },
-    { at = [-18.0, -905.0], level = 31.1, speed = 0.5 },
-    { at = [-18.0, -876.3], level = 30.9, speed = 0.5 },
-    { at = [-17.9, -828.8], level = 30.6, speed = 0.5 },
-    { at = [-17.6, -791.3], level = 30.3, speed = 0.5 },
-    { at = [-17.3, -763.8], level = 30.1, speed = 0.5 },
-    { at = [-16.8, -746.3], level = 30.0, speed = 0.5 },
-    { at = [-16.0, -728.1], level = 29.9, speed = 0.5 },
-    { at = [-15.0, -709.4], level = 29.8, speed = 0.5 },
-    { at = [-13.8, -690.0], level = 29.6, speed = 0.5 },
-    { at = [-12.3, -670.0], level = 29.5, speed = 0.5 },
-    { at = [-11.1, -650.0], level = 29.3, speed = 0.5 },
-    { at = [-10.4, -630.0], level = 29.2, speed = 0.5 },
-    { at = [-10.0, -610.0], level = 29.1, speed = 0.5 },
-    { at = [-10.0, -590.0], level = 28.9, speed = 0.5 },
-    { at = [-10.9, -570.0], level = 28.8, speed = 0.5 },
-    { at = [-12.8, -550.0], level = 26.2, speed = 1.1 },
-    { at = [-15.6, -530.0], level = 23.6, speed = 1.2 },
-    { at = [-19.4, -510.0], level = 21.3, speed = 1.1 },
-    { at = [-23.8, -490.6], level = 19.2, speed = 1.0 },
-    { at = [-28.8, -471.9], level = 17.1, speed = 1.0 },
-    { at = [-34.4, -453.8], level = 15.2, speed = 1.0 },
-    { at = [-40.6, -436.3], level = 13.1, speed = 1.0 },
-    { at = [-45.9, -419.4], level = 11.1, speed = 1.1 },
-    { at = [-50.3, -403.1], level = 9.6, speed = 1.0 },
-    { at = [-54.4, -383.8], level = 6.0, speed = 1.2 },
-    { at = [-60.0, -350.0], level = 6.0, speed = 0.5 },
-]
-
-[[river]]
-name = "the Merebeck"
-width = 20.0
-points = [
-    { at = [1150.0, -712.0], level = 22.5, speed = 0.5 },
-    { at = [1147.2, -677.1], level = 22.4, speed = 0.5 },
-    { at = [1145.3, -657.9], level = 22.3, speed = 0.5 },
-    { at = [1143.4, -642.6], level = 22.2, speed = 0.5 },
-    { at = [1141.3, -627.5], level = 22.2, speed = 0.5 },
-    { at = [1138.8, -612.5], level = 22.2, speed = 0.5 },
-    { at = [1135.6, -598.1], level = 22.1, speed = 0.5 },
-    { at = [1131.9, -584.4], level = 22.1, speed = 0.5 },
-    { at = [1127.5, -571.3], level = 22.1, speed = 0.5 },
-    { at = [1122.5, -558.8], level = 22.0, speed = 0.5 },
-    { at = [1115.9, -547.5], level = 22.0, speed = 0.5 },
-    { at = [1107.8, -537.5], level = 21.9, speed = 0.5 },
-    { at = [1098.1, -528.8], level = 21.9, speed = 0.5 },
-    { at = [1086.9, -521.3], level = 21.9, speed = 0.5 },
-    { at = [1074.1, -514.5], level = 21.8, speed = 0.5 },
-    { at = [1059.7, -508.5], level = 21.8, speed = 0.5 },
-    { at = [1043.8, -503.3], level = 21.8, speed = 0.5 },
-    { at = [1026.3, -498.8], level = 21.7, speed = 0.5 },
-    { at = [1008.8, -494.9], level = 21.7, speed = 0.5 },
-    { at = [991.3, -491.8], level = 21.6, speed = 0.5 },
-    { at = [969.4, -488.9], level = 19.0, speed = 1.1 },
-    { at = [930.0, -485.0], level = 19.0, speed = 0.5 },
-]
-
-[[river]]
-name = "the Tarnrun"
-width = 20.0
-points = [
-    { at = [830.0, -468.0], level = 19.0, speed = 0.5 },
-    { at = [804.7, -452.3], level = 18.9, speed = 0.5 },
-    { at = [790.3, -443.5], level = 18.8, speed = 0.5 },
-    { at = [778.4, -436.5], level = 18.7, speed = 0.5 },
-    { at = [766.3, -429.5], level = 18.7, speed = 0.5 },
-    { at = [753.8, -422.5], level = 18.6, speed = 0.5 },
-    { at = [739.7, -416.6], level = 18.5, speed = 0.5 },
-    { at = [724.1, -411.9], level = 18.4, speed = 0.5 },
-    { at = [706.9, -408.3], level = 18.4, speed = 0.5 },
-    { at = [688.1, -405.8], level = 18.3, speed = 0.5 },
-    { at = [669.1, -404.0], level = 18.2, speed = 0.5 },
-    { at = [649.7, -403.0], level = 18.1, speed = 0.5 },
-    { at = [630.0, -402.8], level = 18.0, speed = 0.5 },
-    { at = [610.0, -403.3], level = 17.9, speed = 0.5 },
-    { at = [591.3, -403.9], level = 17.8, speed = 0.5 },
-    { at = [573.8, -404.6], level = 17.7, speed = 0.5 },
-    { at = [557.5, -405.5], level = 17.7, speed = 0.5 },
-    { at = [542.5, -406.5], level = 17.6, speed = 0.5 },
-    { at = [525.0, -407.4], level = 17.5, speed = 0.5 },
-    { at = [505.0, -408.1], level = 17.4, speed = 0.5 },
-    { at = [482.5, -408.8], level = 17.3, speed = 0.5 },
-    { at = [457.5, -409.3], level = 17.2, speed = 0.5 },
-    { at = [433.1, -408.4], level = 17.1, speed = 0.5 },
-    { at = [409.4, -406.1], level = 17.0, speed = 0.5 },
-    { at = [386.3, -402.5], level = 16.6, speed = 0.6 },
-    { at = [363.8, -397.5], level = 14.7, speed = 0.9 },
-    { at = [340.6, -391.9], level = 13.4, speed = 0.8 },
-    { at = [316.9, -385.6], level = 11.5, speed = 0.9 },
-    { at = [292.5, -378.8], level = 9.5, speed = 0.9 },
-    { at = [267.5, -371.3], level = 8.6, speed = 0.7 },
-    { at = [242.5, -364.4], level = 7.7, speed = 0.7 },
-    { at = [217.5, -358.1], level = 7.6, speed = 0.5 },
-    { at = [192.5, -352.5], level = 7.5, speed = 0.5 },
-    { at = [167.5, -347.5], level = 7.4, speed = 0.5 },
-    { at = [143.1, -343.8], level = 7.3, speed = 0.5 },
-    { at = [119.4, -341.3], level = 7.2, speed = 0.5 },
-    { at = [96.3, -340.0], level = 6.5, speed = 0.7 },
-    { at = [73.8, -340.0], level = 6.1, speed = 0.6 },
-    { at = [50.6, -340.6], level = 6.1, speed = 0.5 },
-    { at = [26.9, -341.9], level = 6.1, speed = 0.5 },
-    { at = [-3.8, -344.4], level = 6.1, speed = 0.5 },
-    { at = [-31.9, -347.2], level = 6.1, speed = 0.5 },
-    { at = [-60.0, -350.0], level = 6.0, speed = 0.5 },
-]
-
-[[river]]
-name = "the Lower Coldrun"
-width = 20.0
-points = [
-    { at = [-60.0, -350.0], level = 6.0, speed = 0.5 },
-    { at = [-74.1, -319.1], level = 5.0, speed = 0.6 },
-    { at = [-88.1, -288.1], level = 5.0, speed = 0.5 },
-    { at = [-101.6, -253.1], level = 5.0, speed = 0.5 },
-    { at = [-109.7, -224.4], level = 5.0, speed = 0.5 },
-    { at = [-115.6, -195.0], level = 5.0, speed = 0.5 },
-    { at = [-119.4, -165.0], level = 5.0, speed = 0.5 },
-    { at = [-122.2, -135.0], level = 5.0, speed = 0.5 },
-    { at = [-124.1, -105.0], level = 4.9, speed = 0.5 },
-    { at = [-125.0, -75.0], level = 4.9, speed = 0.5 },
-    { at = [-125.0, -45.0], level = 4.9, speed = 0.5 },
-    { at = [-124.4, -16.3], level = 4.9, speed = 0.5 },
-    { at = [-123.1, 11.3], level = 4.9, speed = 0.5 },
-    { at = [-121.3, 37.5], level = 4.9, speed = 0.5 },
-    { at = [-118.8, 62.5], level = 4.9, speed = 0.5 },
-    { at = [-116.6, 86.3], level = 4.9, speed = 0.5 },
-    { at = [-114.7, 108.8], level = 4.9, speed = 0.5 },
-    { at = [-113.1, 130.0], level = 4.8, speed = 0.5 },
-    { at = [-111.9, 150.0], level = 4.8, speed = 0.5 },
-    { at = [-110.9, 170.9], level = 4.8, speed = 0.5 },
-    { at = [-110.3, 192.8], level = 4.8, speed = 0.5 },
-    { at = [-110.0, 221.6], level = 4.1, speed = 0.6 },
-    { at = [-110.0, 248.3], level = 4.1, speed = 0.5 },
-    { at = [-110.0, 275.0], level = 4.0, speed = 0.5 },
-]
-
-[[river]]
-name = "the Mere Outflow"
-width = 20.0
-points = [
-    { at = [-110.0, 275.0], level = 4.0, speed = 0.5 },
-    { at = [-140.0, 335.0], level = 3.8, speed = 0.5 },
-    { at = [-170.0, 395.0], level = 3.6, speed = 0.5 },
-    { at = [-195.0, 460.0], level = 3.4, speed = 0.5 },
-    { at = [-240.0, 515.0], level = 3.1, speed = 0.5 },
-    { at = [-300.0, 565.0], level = 2.8, speed = 0.5 },
-    { at = [-365.0, 615.0], level = 2.5, speed = 0.5 },
-    { at = [-430.0, 665.0], level = 2.1, speed = 0.5 },
-    { at = [-500.0, 715.0], level = 1.7, speed = 0.5 },
-    { at = [-565.0, 765.0], level = 1.2, speed = 0.6 },
-    { at = [-630.0, 815.0], level = 0.7, speed = 0.6 },
-    { at = [-695.0, 865.0], level = 0.3, speed = 0.5 },
-    { at = [-760.0, 915.0], level = 0.0, speed = 0.5 },
+    { at = [-104.0, -1460.0], level = 109.00, speed = 0.82 },
+    { at = [-109.2, -1451.2], level = 108.44, speed = 0.82 },
+    { at = [-119.6, -1433.8], level = 107.31, speed = 0.82 },
+    { at = [-135.1, -1407.5], level = 105.62, speed = 0.82 },
+    { at = [-155.9, -1372.5], level = 103.38, speed = 0.82 },
+    { at = [-166.0, -1336.9], level = 101.38, speed = 0.80 },
+    { at = [-165.5, -1300.6], level = 99.62, speed = 0.76 },
+    { at = [-154.4, -1263.8], level = 98.12, speed = 0.70 },
+    { at = [-132.6, -1226.2], level = 96.88, speed = 0.68 },
+    { at = [-121.0, -1189.4], level = 95.56, speed = 0.71 },
+    { at = [-119.5, -1153.1], level = 94.19, speed = 0.73 },
+    { at = [-128.1, -1117.5], level = 92.75, speed = 0.73 },
+    { at = [-146.9, -1082.5], level = 91.25, speed = 0.72 },
+    { at = [-159.1, -1050.6], level = 90.00, speed = 0.71 },
+    { at = [-164.7, -1021.7], level = 89.00, speed = 0.69 },
+    { at = [-163.8, -995.9], level = 88.25, speed = 0.65 },
+    { at = [-156.2, -973.1], level = 87.75, speed = 0.77 },
+    { at = [-144.1, -951.0], level = 85.94, speed = 1.05 },
+    { at = [-127.2, -929.5], level = 82.81, speed = 1.20 },
+    { at = [-105.6, -908.6], level = 78.38, speed = 1.20 },
+    { at = [-79.4, -888.4], level = 72.62, speed = 1.20 },
+    { at = [-56.8, -864.4], level = 67.94, speed = 1.20 },
+    { at = [-37.8, -836.8], level = 64.31, speed = 1.03 },
+    { at = [-22.4, -805.5], level = 61.75, speed = 0.83 },
+    { at = [-10.6, -770.5], level = 60.25, speed = 0.72 },
+    { at = [-3.5, -734.8], level = 58.94, speed = 0.70 },
+    { at = [-1.0, -698.2], level = 57.81, speed = 0.66 },
+    { at = [-3.1, -661.0], level = 56.88, speed = 0.63 },
+    { at = [-9.9, -623.0], level = 56.12, speed = 0.62 },
+    { at = [-22.8, -586.2], level = 55.31, speed = 0.62 },
+    { at = [-41.8, -550.8], level = 54.44, speed = 0.63 },
+    { at = [-66.9, -516.5], level = 53.50, speed = 0.63 },
+    { at = [-98.1, -483.5], level = 52.50, speed = 0.63 },
+    { at = [-128.8, -455.3], level = 51.56, speed = 0.63 },
+    { at = [-158.8, -431.9], level = 50.69, speed = 0.63 },
+    { at = [-188.1, -413.4], level = 49.88, speed = 0.64 },
+    { at = [-216.9, -399.6], level = 49.12, speed = 0.71 },
+    { at = [-240.3, -384.4], level = 47.69, speed = 0.90 },
+    { at = [-258.4, -367.6], level = 45.56, speed = 1.12 },
+    { at = [-271.2, -349.4], level = 42.75, speed = 1.20 },
+    { at = [-278.8, -329.6], level = 39.25, speed = 1.20 },
+    { at = [-276.9, -307.6], level = 36.00, speed = 1.20 },
+    { at = [-265.6, -283.2], level = 33.00, speed = 1.06 },
+    { at = [-245.0, -256.5], level = 30.25, speed = 0.91 },
+    { at = [-215.0, -227.5], level = 27.75, speed = 0.85 },
+    { at = [-192.5, -201.4], level = 25.75, speed = 0.83 },
+    { at = [-177.5, -178.3], level = 24.25, speed = 0.80 },
+    { at = [-170.0, -158.1], level = 23.25, speed = 0.73 },
+    { at = [-170.0, -140.9], level = 22.75, speed = 0.67 },
+    { at = [-170.0, -123.2], level = 22.25, speed = 0.66 },
+    { at = [-170.0, -105.2], level = 21.75, speed = 0.66 },
+    { at = [-170.0, -86.9], level = 21.25, speed = 0.66 },
+    { at = [-170.0, -68.1], level = 20.75, speed = 0.65 },
+    { at = [-170.0, -49.2], level = 20.25, speed = 0.65 },
+    { at = [-170.0, -30.1], level = 19.75, speed = 0.65 },
+    { at = [-170.0, -10.8], level = 19.25, speed = 0.65 },
+    { at = [-170.0, 8.8], level = 18.75, speed = 0.64 },
+    { at = [-174.7, 30.7], level = 18.25, speed = 0.62 },
+    { at = [-184.1, 55.1], level = 17.75, speed = 0.60 },
+    { at = [-198.1, 81.9], level = 17.25, speed = 0.59 },
+    { at = [-216.9, 111.1], level = 16.75, speed = 0.58 },
+    { at = [-238.6, 139.6], level = 16.25, speed = 0.58 },
+    { at = [-263.4, 167.4], level = 15.75, speed = 0.58 },
+    { at = [-291.1, 194.4], level = 15.25, speed = 0.57 },
+    { at = [-321.9, 220.6], level = 14.75, speed = 0.58 },
+    { at = [-342.9, 250.6], level = 14.19, speed = 0.60 },
+    { at = [-354.1, 284.4], level = 13.56, speed = 0.61 },
+    { at = [-355.6, 321.9], level = 12.88, speed = 0.61 },
+    { at = [-347.4, 363.1], level = 12.12, speed = 0.61 },
+    { at = [-345.2, 399.3], level = 11.44, speed = 0.61 },
+    { at = [-349.2, 430.4], level = 10.81, speed = 0.62 },
+    { at = [-359.4, 456.5], level = 10.25, speed = 0.61 },
+    { at = [-375.6, 477.5], level = 9.75, speed = 0.61 },
+    { at = [-392.8, 500.2], level = 9.19, speed = 0.62 },
+    { at = [-410.9, 524.6], level = 8.56, speed = 0.62 },
+    { at = [-430.0, 550.6], level = 7.88, speed = 0.63 },
+    { at = [-450.0, 578.4], level = 7.12, speed = 0.63 },
+    { at = [-465.0, 609.2], level = 6.36, speed = 0.63 },
+    { at = [-475.0, 643.1], level = 5.57, speed = 0.63 },
+    { at = [-480.0, 680.0], level = 4.76, speed = 0.62 },
+    { at = [-480.0, 720.0], level = 3.94, speed = 0.62 },
+    { at = [-480.0, 752.2], level = 3.28, speed = 0.62 },
+    { at = [-480.0, 776.8], level = 2.78, speed = 0.62 },
+    { at = [-480.0, 793.5], level = 2.44, speed = 0.62 },
+    { at = [-480.0, 802.5], level = 2.26, speed = 0.61 },
+    { at = [-484.2, 813.2], level = 2.05, speed = 0.60 },
+    { at = [-492.8, 825.8], level = 1.80, speed = 0.59 },
+    { at = [-505.5, 840.0], level = 1.51, speed = 0.58 },
+    { at = [-522.5, 856.0], level = 1.19, speed = 0.58 },
+    { at = [-540.8, 870.1], level = 0.90, speed = 0.57 },
+    { at = [-560.2, 882.2], level = 0.65, speed = 0.56 },
+    { at = [-581.0, 892.4], level = 0.44, speed = 0.55 },
+    { at = [-603.0, 900.6], level = 0.26, speed = 0.54 },
+    { at = [-627.2, 906.9], level = 0.13, speed = 0.52 },
+    { at = [-653.8, 911.3], level = 0.04, speed = 0.51 },
+    { at = [-682.5, 913.8], level = 0.00, speed = 0.50 },
+    { at = [-713.5, 914.2], level = 0.00, speed = 0.50 },
+    { at = [-736.8, 914.6], level = 0.00, speed = 0.50 },
+    { at = [-752.2, 914.9], level = 0.00, speed = 0.50 },
+    { at = [-760.0, 915.0], level = 0.00, speed = 0.50 },
 ]
 
 [[sea]]

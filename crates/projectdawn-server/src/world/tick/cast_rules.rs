@@ -785,11 +785,9 @@ mod tests {
 
         #[test]
         fn resolves_each_target_kind_to_the_variant_its_arm_consumes() {
-            let at = |x: f32| Vec3f {
-                x,
-                y: crate::world::TOWN_LEVEL,
-                z: 0.0,
-            };
+            // An open, level plate of the test's own: nothing hides anyone.
+            let ground = crate::world::terrain::Terrain::flat(40, 20.0, 10.0);
+            let at = |x: f32| Vec3f { x, y: 10.0, z: 0.0 };
             let caster: ClientId = 1;
             let friend: ClientId = 2;
             let rival: ClientId = 3;
@@ -840,7 +838,7 @@ mod tests {
                     &enemies,
                     &corpses,
                     &groups,
-                    crate::world::terrain::compiled(),
+                    &ground,
                     Instant::now(),
                 )
             };

@@ -242,8 +242,8 @@ mod tests {
 
     /// The zone itself: nothing flyable reaches the plate's rim (the
     /// mountains and the plate's own edge over the sea close the zone to a
-    /// rider), both settlements and every camp are flown over, and the share
-    /// is about the walkable half, the Sundered Bay and their margin.
+    /// rider), the town and every camp are flown over, and the share is about
+    /// the walkable ground, the Sundered Bay and their margin.
     #[test]
     fn no_rider_reaches_the_rim_of_the_compiled_zone() {
         let t = crate::world::terrain::compiled();

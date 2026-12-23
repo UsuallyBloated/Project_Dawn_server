@@ -4,30 +4,18 @@
 #
 # The unit test in world/safe_areas.rs refuses any circle that a camp spawn's
 # aggro radius (plus the 3 m spawn jitter) can reach into, so nobody is ever
-# bound or evacuated into a mob's reach. On the 4 km plate the nearest camp is
-# 180 m from the origin. The town's walls stand 50 m out since 2026-11-30 (90 m
-# before), so the circle was drawn in with them, from 60 m to 45 m: it covers
-# the square, everyone who keeps a shop on it, the inn and the near streets,
-# and stays inside the walls. `world/terrain_content.rs` holds every point of
-# it to flat ground.
-
-# Since 2026-12-17 the starter spawn is Coldrun's market, in the harbour town
-# under the Anvil, and the crossroads at the origin is the Old Watch, a tower
-# and waystation behind a palisade 34 m out. Coldrun's circle covers its walls,
-# its terraces and the quay (the walls stand 85 m either side of its middle and
-# the quay's face 81 m south of it), so a caster may bind a group member
-# anywhere in town; its arrival is the starter spawn. `world/terrain_content.rs`
-# holds the Old Watch's circle flat on its rise and Coldrun's arrival flat on
-# the market; `world/obstacles_content.rs` holds every arrival on free ground.
+# bound or evacuated into a mob's reach.
+#
+# Coldrun, the harbour town under the Anvil, is the zone's one settlement (the
+# Old Watch at the origin went with the old map, 2026-12-22). Its circle covers
+# its walls, its terraces and the quay (the walls stand 85 m either side of its
+# middle and the quay's face 81 m south of it), so a caster may bind a group
+# member anywhere in town; its arrival is the starter spawn.
+# `world/terrain_content.rs` holds the arrival flat on the market;
+# `world/obstacles_content.rs` holds every arrival on free ground.
 
 [[area]]
 name = "Coldrun"
 center = [-820.0, 0.0, 730.0]
 radius = 118.0
 arrival = [-822.0, 0.0, 739.0]
-
-[[area]]
-name = "The Old Watch"
-center = [0.0, 0.0, 0.0]
-radius = 30.0
-arrival = [0.0, 0.0, 0.0]

@@ -9,7 +9,9 @@
 //! all the way round fails here before anyone meets it.
 
 use super::connection::Vec3f;
-use super::obstacles::{compiled, Obstacles, Prism, Span, BODY_RADIUS, P2};
+use super::obstacles::{
+    compiled, Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_STAND, P2, STEP_UP,
+};
 use super::{npcs, safe_areas, terrain, zones};
 use std::collections::HashMap;
 
@@ -154,10 +156,17 @@ fn clusters(prisms: &[Prism]) -> Vec<Vec<usize>> {
     by_root.into_values().filter(|m| m.len() >= 2).collect()
 }
 
+/// Whether a solid stands in the way of a body on foot with its feet at
+/// `feet`: `Obstacles::meets`, for a prism on its own. A lintel over a doorway
+/// is walked under, and a low step is walked onto.
+fn in_the_way(p: &Prism, feet: f32) -> bool {
+    p.base < feet + BODY_HEIGHT && (p.flags & FLAG_STAND == 0 || p.top > feet + STEP_UP)
+}
+
 /// The pockets a cluster closes: each a set of free cells (where a body could
-/// stand) from which no walk reaches the window's edge. Returned as the
-/// middles of each pocket's cells.
-fn pockets_of(prisms: &[Prism], members: &[usize]) -> Vec<Vec<P2>> {
+/// stand, on ground as high as `ground` says) from which no walk reaches the
+/// window's edge. Returned as the middles of each pocket's cells.
+fn pockets_of(prisms: &[Prism], members: &[usize], ground: &dyn Fn(P2) -> f32) -> Vec<Vec<P2>> {
     let mut b = (
         f32::INFINITY,
         f32::INFINITY,
@@ -195,7 +204,10 @@ fn pockets_of(prisms: &[Prism], members: &[usize]) -> Vec<Vec<P2>> {
             ((((pb.3 + BODY_RADIUS - z0) / POCKET_CELL).ceil()).max(0.0) as usize).min(h - 1);
         for cz in lo_z..=hi_z {
             for cx in lo_x..=hi_x {
-                if !blocked[cz * w + cx] && point_gap(p, at(cx, cz)) < BODY_RADIUS {
+                if !blocked[cz * w + cx]
+                    && point_gap(p, at(cx, cz)) < BODY_RADIUS
+                    && in_the_way(p, ground(at(cx, cz)))
+                {
                     blocked[cz * w + cx] = true;
                 }
             }
@@ -757,16 +769,19 @@ fn walk_move(t: &terrain::Terrain, o: &Obstacles, from: Vec3f, to: P2) -> Option
 /// nobody. What must never exist is a pocket the rule would use: closed
 /// ground big enough to walk about in (a fence all the way round a field, a
 /// ring of stones with no way in), where a body put there, or a mob spawned
-/// there, is out of the world for good.
+/// there, is out of the world for good. The inside of a closed house is no
+/// such place: its roof lies over all of it, and there is no way in from any
+/// ground, roof or camp.
 #[test]
 fn nothing_in_the_zone_closes_a_pocket_a_body_could_be_put_in() {
     let o = compiled();
+    let ground = |p: P2| terrain::compiled().ground(p.x, p.z);
     let prisms = walk_prisms(o);
     let groups = clusters(&prisms);
     let mut found = Vec::new();
     let mut gaps = 0;
     for members in &groups {
-        for cells in pockets_of(&prisms, members) {
+        for cells in pockets_of(&prisms, members, &ground) {
             // A pocket smaller across than the walk `can_leave` asks for is
             // safe either way: a cell the rule would use is one a body walked
             // `ESCAPE_NEED` away from, so out of the pocket (the search's
@@ -777,7 +792,25 @@ fn nothing_in_the_zone_closes_a_pocket_a_body_could_be_put_in() {
                 lo = P2::new(lo.x.min(c.x), lo.z.min(c.z));
                 hi = P2::new(hi.x.max(c.x), hi.z.max(c.z));
             }
-            let usable = cells.iter().find(|c| o.stands(**c, BODY_RADIUS));
+            let over: Vec<&Prism> = prisms
+                .iter()
+                .filter(|p| {
+                    let b = bounds(p);
+                    b.0 <= hi.x && b.2 >= lo.x && b.1 <= hi.z && b.3 >= lo.z
+                })
+                .collect();
+            let open: Vec<&P2> = cells
+                .iter()
+                .filter(|c| over.iter().all(|p| point_gap(p, **c) > 0.0))
+                .collect();
+            // Between two halves of a roof there is a crack of sky.
+            if open.len() * 20 < cells.len() {
+                gaps += 1;
+                continue;
+            }
+            let usable = open
+                .into_iter()
+                .find(|c| o.stands_at(**c, BODY_RADIUS, Span::on_foot(ground(**c))));
             match usable {
                 Some(at) if lo.dist_to(hi) >= super::obstacles::ESCAPE_NEED => found.push(format!(
                     "{:.1} m2 at ({:.1}, {:.1}) in a cluster of {}",
@@ -812,7 +845,8 @@ fn the_pocket_search_finds_a_closed_yard_and_passes_an_open_one() {
     let o = Obstacles::from_prisms(&closed).unwrap();
     let groups = clusters(&closed);
     assert_eq!(groups.len(), 1);
-    let pockets = pockets_of(&closed, &groups[0]);
+    let level = |_: P2| 0.0;
+    let pockets = pockets_of(&closed, &groups[0], &level);
     assert_eq!(pockets.len(), 1, "the yard is one pocket");
     assert!(pockets[0].len() as f32 * POCKET_CELL * POCKET_CELL > 50.0);
     assert!(
@@ -824,6 +858,21 @@ fn the_pocket_search_finds_a_closed_yard_and_passes_an_open_one() {
     // The east wall stops 2 m short: a door.
     open[3] = Prism::rect(9.5, 0.0, 10.0, 8.0, 0.0, 3.0);
     let groups = clusters(&open);
-    let pockets: Vec<_> = groups.iter().flat_map(|m| pockets_of(&open, m)).collect();
+    let pockets: Vec<_> = groups
+        .iter()
+        .flat_map(|m| pockets_of(&open, m, &level))
+        .collect();
     assert!(pockets.is_empty(), "a yard with a door holds no pocket");
+
+    // A lintel over the door is walked under; one hung at a body's chest is not.
+    for (underside, held) in [(3.0, 0), (1.5, 1)] {
+        let mut lintel = open.clone();
+        lintel.push(Prism::rect(9.5, 8.0, 10.0, 10.0, underside, 4.0));
+        let groups = clusters(&lintel);
+        let pockets: Vec<_> = groups
+            .iter()
+            .flat_map(|m| pockets_of(&lintel, m, &level))
+            .collect();
+        assert_eq!(pockets.len(), held, "a lintel {underside} m up");
+    }
 }

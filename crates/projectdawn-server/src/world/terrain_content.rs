@@ -1,6 +1,6 @@
 //! The zone's compiled ground held to the content that stands on it (the first
 //! hills, `first_hills_plan.md` in the client repo): every camp spawn and NPC
-//! on a floor, the town flat on its level, and the zone closed: the mountains outside the
+//! on a floor, the town flat on its terraces, and the zone closed: the mountains outside the
 //! walkable edge are a face at their foot, so nobody walks out.
 //! The client's `tools/author_terrain.gd` reports the same before it writes the
 //! heights; these hold it on the server side, so a hand edit of `terrain.toml`
@@ -75,11 +75,10 @@ fn every_npc_stands_on_flat_ground() {
     }
 }
 
-/// The Old Watch's safe circle is flat on its rise, and every arrival point
-/// (where a port lands) is flat within a body's reach of it; Coldrun's,
-/// the starter spawn, on the market's level.
+/// Every arrival point (where a port lands) is flat within a body's reach of
+/// it; Coldrun's, the starter spawn, on the market's level.
 #[test]
-fn the_old_watch_and_every_arrival_are_flat() {
+fn every_arrival_is_flat() {
     let t = compiled();
     let flat_round = |c: Vec3f, radius: f32, level: f32, what: &str| {
         let r = radius.ceil() as i32;
@@ -95,9 +94,6 @@ fn the_old_watch_and_every_arrival_are_flat() {
         }
     };
     for area in safe_areas::areas() {
-        if area.name == "The Old Watch" {
-            flat_round(area.center(), area.radius, super::TOWN_LEVEL, &area.name);
-        }
         let a = area.arrival();
         flat_round(
             a,
@@ -230,7 +226,17 @@ fn walk_from_town(t: &Terrain) -> Walk {
             walk.mid[tri + 1] = (h10 + h11 + h01) / 3.0;
         }
     }
-    let start = walk.triangle_at(0.0, 0.0);
+    // From the market of Coldrun, or from the middle of a test's small plate.
+    let town = if half > 1000.0 {
+        super::STARTER_SPAWN
+    } else {
+        Vec3f {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }
+    };
+    let start = walk.triangle_at(town.x, town.z);
     walk.reached[start] = true;
     let mut queue = std::collections::VecDeque::from([start]);
     while let Some(tri) = queue.pop_front() {
@@ -268,11 +274,11 @@ fn ways_out(t: &Terrain) -> Vec<String> {
 
     let reached = walk.reached.iter().filter(|r| **r).count();
     let share = reached as f32 / walk.reached.len() as f32;
-    // The two basins are about half the plate and the Sundered Bay (swum, so
-    // reached) about a tenth more (docs/design/coast_and_ocean.md).
-    if !(0.55..0.66).contains(&share) {
+    // The valley is a little over half the plate and the Sundered Bay (swum,
+    // so reached) about a tenth more.
+    if !(0.55..0.70).contains(&share) {
         out.push(format!(
-            "a walk from the town reaches {:.1}% of the plate (the two basins and the bay are about 60% of it)",
+            "a walk from the town reaches {:.1}% of the plate (the valley and the bay are about 64% of it)",
             share * 100.0
         ));
     }
@@ -641,8 +647,7 @@ fn ways_up(t: &Terrain) -> (Vec<String>, usize) {
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut out = Vec::new();
     // Whether a top is jumped onto from floor in the cells round it: up from
-    // floor at most a lift below, or down from floor up to 60 m above (the
-    // tallest drop off walked ground, the Wraith Gate's cliff, is 58 m).
+    // floor at most a lift below, or down from floor up to 60 m above.
     let from_floor = |i: usize, cell_high: &[f32]| -> bool {
         let top = tops[i].top;
         let reach = carry(top + 60.0, top);

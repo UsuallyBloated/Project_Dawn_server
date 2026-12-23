@@ -145,9 +145,8 @@ pub const ENEMY_FAN_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// this point, and binds it here). Keeping the fallback identical to the
 /// new-character spawn means an unbound player always wakes up somewhere
 /// known-safe rather than beside whatever just killed them. It is the middle
-/// of Coldrun's market square, the harbour town under the Anvil (since
-/// 2026-12-17; the crossroads at the origin before, now the Old Watch), on
-/// the market's terrace. LOCKSTEP with the client's
+/// of Coldrun's market square, the harbour town under the Anvil, on the
+/// market's terrace. LOCKSTEP with the client's
 /// `ZoneLayout.COLDRUN_ARRIVAL` (map x, map y = -world z) and
 /// `COLDRUN_ARRIVAL_LEVEL`.
 pub const STARTER_SPAWN: connection::Vec3f = connection::Vec3f {
@@ -157,12 +156,6 @@ pub const STARTER_SPAWN: connection::Vec3f = connection::Vec3f {
 };
 /// The height of Coldrun's market terrace, where the starter spawn stands.
 pub const ARRIVAL_LEVEL: f32 = 8.0;
-/// The height the Old Watch stands at, metres (sea level is 0): the old
-/// crossroads town, now a watchtower and waystation, built on a low rise
-/// (the client's data/terrain_features.toml `town_level`) so the Coldrun can
-/// run past it lower down. `terrain_content` holds the compiled ground to it.
-pub const TOWN_LEVEL: f32 = 10.0;
-
 /// A player's unbuffed running speed (m/s), the client's `player.gd` SPEED.
 /// The server decides how fast a player moves: this, times the speed buffs
 /// the server itself applied, times snare, times encumbrance. A Move's

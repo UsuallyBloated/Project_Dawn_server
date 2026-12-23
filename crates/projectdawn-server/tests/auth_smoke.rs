@@ -219,7 +219,7 @@ async fn the_compiled_minimum_turns_the_previous_build_away_at_login() {
             "type": "Login",
             "username": "carol",
             "password": "hunter2!",
-            "client_version": "0.9.4",
+            "client_version": "0.10.0",
         }),
     )
     .await;
@@ -227,7 +227,9 @@ async fn the_compiled_minimum_turns_the_previous_build_away_at_login() {
     assert_eq!(old["code"], "version_mismatch", "{old}");
     let line = old["msg"].as_str().expect("a message");
     assert!(
-        line.contains("out of date") && line.contains("0.9.4") && line.contains(MIN_CLIENT_VERSION),
+        line.contains("out of date")
+            && line.contains("0.10.0")
+            && line.contains(MIN_CLIENT_VERSION),
         "the refusal must say what is wrong and what is needed: {line}"
     );
 

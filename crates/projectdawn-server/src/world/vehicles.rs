@@ -2507,6 +2507,57 @@ seats = [[0.0, 0.0, 0.0]]
         assert!(boat_berth(&t, boat, V(f32::NAN, 0.0, 0.0), 0.0).is_none());
     }
 
+    /// The Sundered Bay is open at the plate's edge, and no boat is rowed over
+    /// it: from all along the edge, rowed straight at it and at a slant, a boat
+    /// stays on water a swimmer reaches with the whole of its hull on the
+    /// plate, and gets that far.
+    #[test]
+    fn no_boat_is_rowed_off_the_sea() {
+        let t = crate::world::terrain::compiled()
+            .clone()
+            .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+        let boat = rowboat();
+        let (min_x, min_z) = t.min_corner();
+        let half = t.grid_size() as f32 * t.cell_size() * 0.5;
+        let (middle_x, middle_z) = (min_x + half, min_z + half);
+        let mut launches = 0;
+        for (out_x, out_z) in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+            for along in (-19..=19).map(|i| i as f32 * 100.0) {
+                let start = Vec3f {
+                    x: middle_x + out_x * (half - 60.0) + out_z * along,
+                    y: 0.0,
+                    z: middle_z + out_z * (half - 60.0) + out_x * along,
+                };
+                let Some((launched, _)) = t
+                    .float_height(start.x, start.z)
+                    .and_then(|y| boat_berth(&t, boat, Vec3f { y, ..start }, 0.0))
+                else {
+                    continue;
+                };
+                launches += 1;
+                for slant in [-0.7f32, 0.0, 0.7] {
+                    let dir = V(out_x + out_z * slant, 0.0, out_z + out_x * slant);
+                    let mut p = launched;
+                    for _ in 0..300 {
+                        p = step(&t, boat, p, dir, (-dir.x).atan2(-dir.z), DT);
+                        assert!(water_pose_ok(&t, boat, p), "{p:?}");
+                        for c in &boat.hull {
+                            let (x, z) = p.to_world(c.x, c.z);
+                            let over = (x - middle_x).abs().max((z - middle_z).abs()) + c.r - half;
+                            assert!(over <= 0.0, "{over:.2} m over the edge at {p:?}");
+                        }
+                    }
+                    let short = half - (p.pos.x - middle_x).abs().max((p.pos.z - middle_z).abs());
+                    assert!(short < 5.0, "held {short:.0} m short of the edge at {p:?}");
+                }
+            }
+        }
+        assert!(
+            launches >= 10,
+            "only {launches} launches along the open sea"
+        );
+    }
+
     /// Whoever leaves a boat is put in the water under it: afloat where it is
     /// deep, standing on the bed where it is waded, and never on dry ground,
     /// in a pier, or in water no swimmer reaches.

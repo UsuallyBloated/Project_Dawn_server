@@ -845,8 +845,8 @@ impl Entity {
             (P2::new(r.x, r.z), r.deflected)
         };
 
-        // Walking along a wall: leave it once the way to the goal is open.
-        if self.detour.is_some() {
+        // Whether the next few metres straight to the goal are open.
+        let way_on_is_clear = || {
             let left = from.dist_to(P2::of(goal));
             let look = left.min(crate::world::DETOUR_LOOKAHEAD);
             let ahead = if left > 0.0 {
@@ -857,9 +857,12 @@ impl Entity {
             } else {
                 from
             };
-            if obstacles.run_clear_at(from, ahead, BODY_RADIUS, seen) {
-                self.detour = None;
-            }
+            obstacles.run_clear_at(from, ahead, BODY_RADIUS, seen)
+        };
+
+        // Walking along a wall: leave it once the way to the goal is open.
+        if self.detour.is_some() && way_on_is_clear() {
+            self.detour = None;
         }
 
         let mut end = from;
@@ -904,10 +907,6 @@ impl Entity {
                 } else {
                     Stride::Glance
                 };
-            } else if from.dist_to(direct) >= enough {
-                // A glance.
-                end = direct;
-                stride = Stride::Glance;
             } else if let Some(door) = opens_doors
                 .then(|| {
                     // As far ahead as its body is wide: the door it stands at,
@@ -919,10 +918,17 @@ impl Entity {
                     obstacles.shut_door_between(from, ahead, BODY_RADIUS, span)
                 })
                 .flatten()
+                .filter(|_| from.dist_to(direct) < enough || way_on_is_clear())
             {
-                // Held at a shut door it can open.
-                end = direct;
+                // Held at a shut door it can open; or slid along by one its way
+                // leads through. (Met at a slant a wide door only turned it
+                // aside, and it went by, came back along the wall and went by
+                // again until it gave up.)
                 self.held_at_door = Some(door);
+            } else if from.dist_to(direct) >= enough {
+                // A glance.
+                end = direct;
+                stride = Stride::Glance;
             } else {
                 // Held. To one side or the other, whichever moves; when both
                 // do, the side whose way round is shorter (`scout_way_round`).
@@ -1536,6 +1542,9 @@ impl Entity {
         terrain: &crate::world::terrain::Terrain,
     ) {
         const PET_FOLLOW_DISTANCE: f32 = 3.0;
+        // Floors this far apart in height are two (the town's storeys stand
+        // 2.8 m apart or more).
+        const PET_SAME_FLOOR: f32 = 2.0;
         let Some(owner_id) = self.owner else {
             // Pet with no owner — pathological state, do nothing.
             return;
@@ -1612,22 +1621,37 @@ impl Entity {
                     // disconnect, so this is short-lived).
                     return;
                 };
-                // The follow distance is on the ground (XZ): a pet standing
-                // under an owner above it (a GM in flight; an owner on a
-                // ledge it has warped to) has arrived, where a 3D distance
-                // never shrank below the height and the stuck clock warped it
-                // to where it already stood every MOB_STUCK_SECS.
-                let dist = self.pos.xz_distance_to(owner_pos);
-                if dist > PET_FOLLOW_DISTANCE && !self.is_rooted() {
+                // The follow distance is on the ground (XZ), and the pet's own
+                // height is held to the floor under its owner, never to the
+                // owner: one standing under a GM in flight has arrived, where a
+                // 3D distance never shrank below the height and the stuck clock
+                // warped it to where it already stood every MOB_STUCK_SECS. With
+                // its owner upstairs one in the room below has not.
+                let beside_owner = Vec3f {
+                    y: terrain
+                        .float_height(owner_pos.x, owner_pos.z)
+                        .unwrap_or(f32::NEG_INFINITY)
+                        .max(terrain.support_vec(owner_pos, 0.0).y),
+                    ..owner_pos
+                };
+                let same_floor = (self.pos.y - beside_owner.y).abs() < PET_SAME_FLOOR;
+                let near = self.pos.xz_distance_to(owner_pos) <= PET_FOLLOW_DISTANCE;
+                let arrived = near && same_floor;
+                if !arrived && !self.is_rooted() {
                     let snare = self.snare_factor();
                     let step = self.move_speed() * (1.0 - snare) * dt;
                     self.face_toward(owner_pos);
-                    let stride = self.step_on(terrain, owner_pos, step);
+                    let mut stride = self.step_on(terrain, owner_pos, step);
+                    if near {
+                        // Under its owner's feet, or over their head, it walks
+                        // about and comes no nearer.
+                        stride = Stride::Held;
+                    }
                     let dist = self.pos.xz_distance_to(owner_pos);
                     if self.stuck_too_long(stride, Some(owner_id), dist, now) {
-                        // An owner it cannot reach (on a ledge): EQ's pets warp
-                        // to their owner. Only to where the owner already is.
-                        self.pos = terrain.support_vec(owner_pos, 0.0);
+                        // An owner it cannot reach (on a ledge, a storey up): EQ's
+                        // pets warp to their owner. Only to where the owner is.
+                        self.pos = beside_owner;
                         self.stuck = None;
                     }
                 } else {
@@ -3035,6 +3059,39 @@ mod tests {
         assert_eq!(e.state, EnemyState::Attack, "{:?}", e.pos);
     }
 
+    /// A wide door met at a slant: its leaf turns the step aside and stops nothing,
+    /// and the creature opens it all the same, for its way leads through. (The
+    /// shipyard's shed: it slid by, came back along the wall and slid by again until
+    /// it gave up.)
+    #[test]
+    fn a_creature_opens_a_wide_door_it_meets_at_a_slant() {
+        use crate::world::obstacles::Prism;
+        let wall = |x0: f32, z0: f32, x1: f32, z1: f32| Prism::rect(x0, z0, x1, z1, 0.0, 4.0);
+        for (from_x, player_x) in [(-4.0, 9.4), (-1.0, 9.4), (2.0, 9.4), (5.0, 9.4), (8.0, 0.6)] {
+            let t = ground_with(&[
+                wall(-1.0, 6.0, 3.6, 6.2),
+                wall(6.4, 6.0, 12.0, 6.2),
+                wall(-1.2, -2.0, -1.0, 6.2),
+                wall(12.0, -2.0, 12.2, 6.2),
+                wall(-1.2, -2.2, 12.2, -2.0),
+                Prism::door(3.6, 6.0, 6.4, 6.2, 0.0, 3.0),
+            ]);
+            let (e, asked) = chase_into_the_house(
+                &t,
+                "bandits",
+                on_plate(from_x, 14.0),
+                on_plate(player_x, 3.0),
+                12.0,
+            );
+            assert_eq!(
+                (e.state, asked),
+                (EnemyState::Attack, 1),
+                "from x = {from_x}: {:?}",
+                e.pos
+            );
+        }
+    }
+
     /// Met well to the side of the door, the wall is walked along to it: to a
     /// creature that opens doors a shut one is where the wall ends, and it does
     /// not walk on past it.
@@ -3435,6 +3492,42 @@ mod tests {
             "beside its owner on top: {:?}",
             pet.pos
         );
+    }
+
+    /// With its owner a storey up, a pet in the room under them is within the follow
+    /// distance over the ground and not with them: it warps to them like one below a
+    /// ledge. Under a GM in flight, or beside a table its owner stands on, it is.
+    #[test]
+    fn a_pet_a_storey_from_its_owner_has_not_arrived() {
+        use crate::world::obstacles::{Prism, FLAG_STAND};
+        let stand = |mut p: Prism| {
+            p.flags |= FLAG_STAND;
+            p
+        };
+        let t = ground_with(&[
+            stand(Prism::rect(-6.0, -6.0, 6.0, 6.0, 2.8, 3.1)),
+            stand(Prism::rect(20.0, -1.0, 22.0, 1.0, 0.0, 0.9)),
+        ]);
+        let start = Instant::now();
+        let at = |x: f32, y: f32| Vec3f { x, y, z: 0.0 };
+        let left_alone = |owner_at: Vec3f, pet_at: Vec3f| {
+            let mut pet = Entity::from_pet_summon(1, pet_at, template(), start);
+            let ticks = ((crate::world::MOB_STUCK_SECS + 1.0) / 0.05) as u32;
+            for n in 1..=ticks {
+                let now = start + Duration::from_millis(50) * n;
+                let _ = pet.tick_ai(&[(1, owner_at)], &[], &[], 0.05, now, &t);
+            }
+            pet.pos
+        };
+        for (owner_at, pet_at) in [(at(1.0, 3.1), at(0.0, 0.0)), (at(1.0, 0.0), at(0.0, 3.1))] {
+            let pet = left_alone(owner_at, pet_at);
+            assert!(pet.distance_to(owner_at) < 0.3, "{owner_at:?}: {pet:?}");
+        }
+        for owner_at in [at(30.0, 12.0), at(21.0, 0.9)] {
+            let beside = at(owner_at.x - 2.5, 0.0);
+            let pet = left_alone(owner_at, beside);
+            assert_eq!(pet.into_tuple(), beside.into_tuple(), "{owner_at:?}");
+        }
     }
 
     #[test]

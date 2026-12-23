@@ -629,7 +629,7 @@ fn route_outcome(
             // a bind whose ground was since lowered would read to the
             // movement step as a walk-off, and the respawn would fall. And
             // clear of whatever stands there now (world/obstacles.rs).
-            let dest = terrain.obstacles().place(terrain, pos);
+            let dest = terrain.obstacles().place_player(terrain, pos);
             if let Some(conn) = connections.get_mut(&client_id) {
                 conn.teleport_to(dest);
             }

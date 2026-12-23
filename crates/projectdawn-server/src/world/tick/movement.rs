@@ -185,7 +185,7 @@ const SWAM_M: f32 = 0.002;
 /// (Spirit of Wolf, Selos' Melody), snare (floored at 10% so the player can
 /// still inch along) and encumbrance over `RUN_SPEED`. A swimmer's speed is a
 /// share of it (world/water.rs).
-fn run_speed(conn: &PerConnection) -> f32 {
+pub(super) fn run_speed(conn: &PerConnection) -> f32 {
     let speed_buff = buffs::speed_mult(&conn.active_buffs);
     let snare = buffs::snare_amount(&conn.active_buffs);
     let snare_mult = (1.0 - snare).max(0.1);
@@ -2011,6 +2011,24 @@ mod tests {
             Instant::now(),
         );
         assert!(conn.pos.x == 0.5 && conn.pos.y == 0.0, "{:?}", conn.pos);
+        // In the air there it comes down past the step, and does not hang over it.
+        conn.pos.y = 0.1;
+        conn.vertical = fall::jump(0.1);
+        let now = Instant::now();
+        walk_for(
+            &mut server,
+            &mut conn,
+            &terrain,
+            Vec3f::ZERO,
+            20,
+            false,
+            now,
+        );
+        assert!(
+            conn.pos.x == 0.5 && conn.pos.y == 0.0 && !conn.vertical.airborne,
+            "{:?}",
+            conn.pos
+        );
 
         // The lake's west bank under a slab 2 cm over the head of a body afloat:
         // the first ground it would stand on is higher than that.
@@ -2028,5 +2046,73 @@ mod tests {
             );
         }
         assert!(conn.swimming && conn.pos.x < -3.0, "{:?}", conn.pos);
+
+        // Wading off dry ground into a pool that would float it 5 cm up, under a
+        // slab 3 cm over its head.
+        let pool = water::Water {
+            name: "a pool".into(),
+            center: [0.0, 0.0],
+            level: water::FLOAT_DRAFT + 0.05,
+            radius: 5.0,
+        };
+        let over_its_head = BODY_HEIGHT + 0.03;
+        let slab = [stand(Prism::rect(
+            -20.0,
+            -5.0,
+            20.0,
+            5.0,
+            over_its_head,
+            2.5,
+        ))];
+        let terrain = Terrain::flat(8, 10.0, 0.0)
+            .with_waters(Arc::new(water::Waters::new(vec![pool]).unwrap()))
+            .with_obstacles(Arc::new(Obstacles::from_prisms(&slab).unwrap()));
+        let (mut server, mut conn) = walker(-12.0);
+        let mut now = Instant::now();
+        for _ in 0..30 {
+            (now, _) = walk_for(&mut server, &mut conn, &terrain, EAST, 1, false, now);
+            assert!(
+                conn.pos.y + BODY_HEIGHT <= over_its_head + 1e-4,
+                "its head is in the slab: {:?}",
+                conn.pos
+            );
+        }
+        assert!(conn.swimming && conn.pos.y > 0.0, "{:?}", conn.pos);
+    }
+
+    /// A swimmer coming up under a pier stops with its head under the planks:
+    /// straight up, on its way in under their edge, and pressed against the
+    /// lake's east face.
+    #[test]
+    fn a_swimmer_comes_up_under_a_pier_no_further_than_its_head_has_room() {
+        let planks = 9.3;
+        let pier = [stand(Prism::rect(1.0, -5.0, 9.0, 5.0, planks, 9.6))];
+        let terrain = lake().with_obstacles(Arc::new(Obstacles::from_prisms(&pier).unwrap()));
+        let up = |x: f32, y: f32| Vec3f { x, y, z: 0.0 };
+        // Under the edge from eight heights, so that one of them comes to it with
+        // its head a hand under the planks.
+        let edge = (0..8).map(|k| (0.0, 6.65 + 0.01 * k as f32, up(0.7, 0.7)));
+        for (x, y, way) in [(3.0, 4.0, up(0.0, 1.0)), (6.0, 4.0, up(0.7, 0.7))]
+            .into_iter()
+            .chain(edge)
+        {
+            let (mut server, mut conn) = body_at(&terrain, x);
+            conn.pos.y = y;
+            let mut now = Instant::now();
+            for _ in 0..60 {
+                now = swim(&mut server, &mut conn, &terrain, way, 1, now);
+                assert!(
+                    terrain.obstacles().is_free_at(
+                        P2::of(conn.pos),
+                        BODY_RADIUS,
+                        Span::in_air(conn.pos.y)
+                    ),
+                    "from ({x}, {y}): its head is in the planks: {:?}",
+                    conn.pos
+                );
+            }
+            let head = conn.pos.y + BODY_HEIGHT;
+            assert!(head > planks - 0.01, "from ({x}, {y}): {:?}", conn.pos);
+        }
     }
 }

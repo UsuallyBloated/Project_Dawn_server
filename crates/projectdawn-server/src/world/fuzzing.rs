@@ -2453,6 +2453,21 @@ on {terrain:?}"
         } else if on_foot && after.y > ground + ON_TOP {
             self.report.held_by_its_rim += 1;
         }
+        // In the water, or wading in, its head never comes up into what hung over
+        // it (on foot and in the air, above).
+        if free_before && (swim_from.is_some() || self.conn.swimming) {
+            let into = solids_now(terrain).into_iter().find(|p| {
+                p.flags & FLAG_WALK != 0
+                    && p.base >= before.y + BODY_HEIGHT
+                    && after.y + BODY_HEIGHT > p.base + WALK_EPS
+                    && rim_over(&p.corners, after.x, after.z, BODY_RADIUS)
+            });
+            assert!(
+                into.is_none(),
+                "a body in the water put its head into the underside of {into:?}, {}",
+                what()
+            );
+        }
         // Whatever it came to, on foot or through the air, it has room there,
         // or gets it by a push off what its rim is over.
         if free_before && swim_from.is_none() && (on_foot || self.conn.vertical.airborne) {

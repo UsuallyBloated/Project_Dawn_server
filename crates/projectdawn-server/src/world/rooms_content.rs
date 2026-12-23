@@ -13,6 +13,7 @@
 
 use super::connection::{PerConnection, Vec3f};
 use super::doors::{can_touch, within_reach};
+use super::fall;
 use super::obstacles::{compiled, compiled_doors_open, Obstacles, Span, BODY_RADIUS, P2};
 use super::obstacles_content::{walk_tree, walks_home, Cell, WALK_CELL};
 use super::terrain::{self, Terrain};
@@ -547,6 +548,10 @@ const NO_ROOF: &str = "light_tower";
 /// The most a tick carries a body: a push off what its rim is over (a run's step
 /// is 0.25 m).
 const CARRIED: f32 = BODY_RADIUS + 0.01;
+/// The furthest one who left the world in a room is put back from where it stood,
+/// over the ground, and no further down than it could jump: thirty places in the
+/// town are on a handrail or under the rafters, and one is put on the floor beside.
+const PUT_BACK: f32 = 0.6;
 
 /// Whether nothing is over a body's head at `p`, a roof's ridge or the top of
 /// a wall included.
@@ -589,8 +594,10 @@ fn eighth(way: usize) -> P2 {
 /// exploit ledger, line 9): with every door in the town shut, a body that
 /// starts in any room and walks and jumps wherever that takes it never comes
 /// out of its building, nor on a tower's top (its stair ends at a door too).
-/// No tick on the way carries it further than its own width, and nowhere is it
-/// so wedged that it cannot move.
+/// No tick on the way carries it further than its own width, nowhere is it so
+/// wedged that it cannot move, and one who leaves the world anywhere it came to
+/// comes back there (half way up a stair it was taken for shut in, and put down
+/// in the next room or the street).
 #[test]
 fn with_the_doors_shut_nobody_leaves_a_room_by_walking_and_jumping() {
     let t = town_shut();
@@ -647,6 +654,17 @@ fn with_the_doors_shut_nobody_leaves_a_room_by_walking_and_jumping() {
                         .collect::<Vec<_>>()
                         .join(" from ")
                 };
+                let back = o.place_player(&t, from);
+                let down = from.y - back.y;
+                if back.xz_distance_to(from) > PUT_BACK
+                    || !(-0.01..=fall::JUMP_LIFT).contains(&down)
+                {
+                    bad.push(format!(
+                        "{}: put back at {back:?}, at {}",
+                        b.name,
+                        way_there()
+                    ));
+                }
                 let mut level = [false; 8];
                 let mut stuck = true;
                 let mut come_to = Vec::new();

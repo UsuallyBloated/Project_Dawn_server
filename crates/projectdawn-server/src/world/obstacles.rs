@@ -39,6 +39,7 @@
 //! Every answer is total: a non-finite input moves nothing and sees nothing.
 
 use super::connection::Vec3f;
+use super::terrain::DECK_EPS;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,6 +129,11 @@ pub const ESCAPE_NEED: f32 = 3.0;
 /// this step round the place (`winds_away`): a room is left by its doorway,
 /// which no straight walk from most of the room finds.
 pub const ESCAPE_CELL: f32 = 0.25;
+/// The strides tried where the level leads nowhere (`climbs_away`): long ones, then
+/// short ones, which find the way out of a tight corner. A player's are hops too,
+/// onto and over the things about it.
+const WALKS: [&[f32]; 2] = [&[ESCAPE_CELL], &[SUBSTEP]];
+const HOPS: [&[f32]; 2] = [&[ESCAPE_CELL, 0.5, 1.0], &[SUBSTEP, 0.5, 1.0]];
 /// A body pushed out to exactly its radius counts as free: this much overlap
 /// is allowed when asking whether a point is free.
 pub const FREE_SLACK: f32 = 0.001;
@@ -1139,20 +1145,27 @@ impl Obstacles {
                 let c = self.settle(on_it, radius, PASSES, span);
                 if c.dist2(p) <= furthest
                     && self.is_free_at(c, radius, span)
-                    && near.iter().all(|&i| {
-                        let gap = self.segment_gap(i, p, c);
-                        if self.blocks(i, p, radius - FREE_SLACK) {
-                            gap > 0.0 || self.holds(i, p)
-                        } else {
-                            gap >= radius - FREE_SLACK
-                        }
-                    })
+                    && self.straight_way(&near, p, c, radius)
                 {
                     return Some(c);
                 }
             }
         }
         None
+    }
+
+    /// Whether the straight line from `p`, where a body may be wedged, to `c` goes
+    /// through nothing among `near` it is wedged against but a solid its middle is
+    /// already in, and keeps the body's width from the rest.
+    fn straight_way(&self, near: &[u32], p: P2, c: P2, radius: f32) -> bool {
+        near.iter().all(|&i| {
+            let gap = self.segment_gap(i, p, c);
+            if self.blocks(i, p, radius - FREE_SLACK) {
+                gap > 0.0 || self.holds(i, p)
+            } else {
+                gap >= radius - FREE_SLACK
+            }
+        })
     }
 
     /// Where a body on foot at `pos` that no step frees is let go: the nearest
@@ -1289,6 +1302,69 @@ impl Obstacles {
         false
     }
 
+    /// Whether a body at `p` with its feet at `y` gets away from there in strides of
+    /// these lengths (the first set that does), each climbing no more than `up` and
+    /// coming down any drop: `ESCAPE_NEED` from where it began, the height it gained
+    /// or lost counted. On a stair the searches on the level are boxed in: a tread is
+    /// all there is of a level there. A stride slides along what it meets, as a walk
+    /// does, so a stair is followed however it lies; every door counts as open, as
+    /// in `can_leave`.
+    fn climbs_away(
+        &self,
+        terrain: &super::terrain::Terrain,
+        p: P2,
+        y: f32,
+        up: f32,
+        strides: [&[f32]; 2],
+    ) -> bool {
+        strides.into_iter().any(|lengths| {
+            let key = |q: P2, feet: f32| {
+                let cells = |d: f32| (d / lengths[0]).round() as i32;
+                (cells(q.x - p.x), cells(q.z - p.z), cells(feet - y))
+            };
+            let mut seen = std::collections::HashSet::from([key(p, y)]);
+            let mut from = vec![(p, y)];
+            while let Some((at, feet)) = from.pop() {
+                let on = Span {
+                    up,
+                    ..Span::on_foot(feet).past_doors()
+                };
+                for length in lengths {
+                    for (sx, sz) in CLEAR_SPOKES.into_iter().step_by(2) {
+                        let to = P2::new(at.x + sx * length, at.z + sz * length);
+                        let r = self.resolve_at(at, to, BODY_RADIUS, on);
+                        let q = P2::new(r.x, r.z);
+                        let floor = terrain.body_floor(q.x, q.z, feet, up);
+                        if floor > feet + up || seen.contains(&key(q, floor)) {
+                            continue;
+                        }
+                        let there = Span::on_foot(floor).past_doors();
+                        let Some(q) = self.room_at(q, BODY_RADIUS, there) else {
+                            continue;
+                        };
+                        let rise = floor - y;
+                        if q.dist2(p) + rise * rise >= ESCAPE_NEED * ESCAPE_NEED {
+                            return true;
+                        }
+                        if seen.insert(key(q, floor)) {
+                            from.push((q, floor));
+                        }
+                    }
+                }
+            }
+            false
+        })
+    }
+
+    /// Whether a body may be put at `p` with its feet at `y`: with room there, and a
+    /// way to leave, on the level or by a stair.
+    fn stands_on(&self, terrain: &super::terrain::Terrain, p: P2, y: f32) -> bool {
+        let span = Span::on_foot(y);
+        self.is_free_at(p, BODY_RADIUS, span)
+            && (self.can_leave_at(p, BODY_RADIUS, span)
+                || self.climbs_away(terrain, p, y, STEP_UP, WALKS))
+    }
+
     /// Whether a body may be put at `p`: free of every solid, and able to
     /// walk away.
     pub fn stands(&self, p: P2, radius: f32) -> bool {
@@ -1331,19 +1407,39 @@ impl Obstacles {
         p
     }
 
+    /// Where a player's body stands that stood at `pos`, or is sent there (a login,
+    /// a respawn, a port, a resurrection summon): there, when it has room and a way
+    /// to leave, a jump one of them; else where any body is put (`place`). Its floor
+    /// is the one its width finds (`Terrain::body_floor`: it may have stood on the
+    /// rims of two things with nothing under its middle), and first the one at its
+    /// feet: a step up from there may have no room for its head.
+    pub fn place_player(&self, terrain: &super::terrain::Terrain, pos: Vec3f) -> Vec3f {
+        [DECK_EPS, STEP_UP]
+            .into_iter()
+            .map(|up| terrain.body_floor(pos.x, pos.z, pos.y, up))
+            .filter(|y| (y - pos.y).abs() <= STEP_UP)
+            .find(|&y| {
+                self.room_at(P2::of(pos), BODY_RADIUS, Span::on_foot(y))
+                    .is_some_and(|p| {
+                        self.stands_on(terrain, p, y)
+                            || self.climbs_away(terrain, p, y, super::fall::JUMP_LIFT, HOPS)
+                    })
+            })
+            .map_or_else(|| self.place(terrain, pos), |y| Vec3f { y, ..pos })
+    }
+
     /// Where a body put at `pos` stands: `pos` itself when a body can be put
     /// there, else the nearest point that is clear of every solid, that a
     /// body can walk away from, and that is ground a body stands on (a floor,
     /// not a face: moved out of a rock at a cliff's foot, a body must not be
     /// stood on the cliff), and that its feet could take it to from `pos` on
     /// the bare ground (`Terrain::walks_to`: nor on the ground above the cliff,
-    /// which at the zone's edge is outside the zone). On its footing there: the ground, or the top of a
-    /// standable solid no more than `STEP_UP` over `pos.y` (`Terrain::support`:
-    /// a body saved on a bridge comes back on the bridge, one saved under it
-    /// under it). Every placement goes through this (a login, a respawn, a
-    /// port, a resurrection summon, a spawn, a corpse at load). A point that
-    /// is already good is never moved, whatever its ground: that is the
-    /// terrain's business, as it was.
+    /// which at the zone's edge is outside the zone). A point near by that a
+    /// straight way leads to comes before one behind a wall. On its footing there:
+    /// the ground, or the top of a standable solid no more than `STEP_UP` over
+    /// `pos.y` (`Terrain::support`: a body saved on a bridge comes back on the
+    /// bridge, one saved under it under it). A point that is already good is never
+    /// moved, whatever its ground: that is the terrain's business, as it was.
     pub fn place(&self, terrain: &super::terrain::Terrain, pos: Vec3f) -> Vec3f {
         let at = P2::of(pos);
         // The floor a body put here comes to rest on: from the height asked,
@@ -1364,7 +1460,7 @@ impl Obstacles {
             }
             y
         };
-        let span = |p: P2| Span::on_foot(footing(p));
+        let stands = |p: P2| self.stands_on(terrain, p, footing(p));
         let floor = |p: P2| {
             terrain.deck_at(p.x, p.z, footing(p)).is_some()
                 || super::fall::is_floor(terrain.gradient(p.x, p.z))
@@ -1375,32 +1471,36 @@ impl Obstacles {
         // outside the zone (the measurement of 2026-12-10). Nor past the edge
         // of the plate, where the floor is lower and every step down to it.
         let good = |p: P2| {
-            self.stands_at(p, BODY_RADIUS, span(p))
-                && floor(p)
-                && terrain.walks_to(at, p)
-                && !terrain.leaves_plate(pos, p.x, p.z)
+            stands(p) && floor(p) && terrain.walks_to(at, p) && !terrain.leaves_plate(pos, p.x, p.z)
         };
-        let out = if !at.is_finite() || self.stands_at(at, BODY_RADIUS, span(at)) {
+        let out = if !at.is_finite() || stands(at) {
             at
         } else {
-            let settled = self.settle(at, BODY_RADIUS, CLEAR_PASSES, span(at));
-            let mut found = good(settled).then_some(settled);
-            'rings: for ring in 1..=CLEAR_RINGS {
-                if found.is_some() {
-                    break;
-                }
-                let reach = ring as f32 * CLEAR_RING_STEP;
-                for (sx, sz) in CLEAR_SPOKES {
-                    let c = P2::new(at.x + sx * reach, at.z + sz * reach);
-                    if good(c) {
-                        found = Some(c);
-                        break 'rings;
-                    }
-                }
-            }
-            // No floor in reach (it never happens on the zone's ground): the
-            // nearest clear point, as `clear_of` gives it.
-            found.unwrap_or_else(|| self.clear_of_at(at, BODY_RADIUS, span(at)))
+            let span = Span::on_foot(footing(at));
+            let settled = self.settle(at, BODY_RADIUS, CLEAR_PASSES, span);
+            let near = self.walk_near_span(at, WAY_OUT_REACH + BODY_RADIUS, span);
+            let rings = |reach: f32| {
+                (1..=CLEAR_RINGS)
+                    .map(|ring| ring as f32 * CLEAR_RING_STEP)
+                    .take_while(move |r| *r <= reach)
+                    .flat_map(|r| CLEAR_SPOKES.map(|(sx, sz)| (sx * r, sz * r)))
+                    .map(|(dx, dz)| P2::new(at.x + dx, at.z + dz))
+            };
+            let straight = |c: &P2| self.straight_way(&near, at, *c, BODY_RADIUS);
+            Some(settled)
+                .into_iter()
+                .chain(rings(WAY_OUT_REACH))
+                .filter(straight)
+                .find(|&c| good(c))
+                .or_else(|| {
+                    Some(settled)
+                        .into_iter()
+                        .chain(rings(f32::INFINITY))
+                        .find(|&c| good(c))
+                })
+                // No floor in reach (it never happens on the zone's ground): the
+                // nearest clear point, as `clear_of` gives it.
+                .unwrap_or_else(|| self.clear_of_at(at, BODY_RADIUS, span))
         };
         Vec3f {
             x: out.x,
@@ -3104,6 +3204,70 @@ mod tests {
             z: -3.0,
         };
         assert_eq!(o.place(&ground, free).into_tuple(), free.into_tuple());
+    }
+
+    /// Half way up a stair the treads above are walls to a body on the level and the
+    /// floor over it stands at its head, so it was taken for shut in and put down
+    /// elsewhere: a login or a resurrection there came out in the next room
+    /// (2026-12-23). A flight up through a well in the floor over it, all walled in.
+    #[test]
+    fn a_body_on_a_stair_is_put_back_where_it_stood() {
+        let tread = |k: u32| (0.205 * k as f32, 0.166 * (k + 1) as f32);
+        let mut solids = vec![
+            Prism::rect(-4.0, -0.8, 8.0, -0.5, -1.0, 8.0),
+            Prism::rect(-4.0, 0.5, 8.0, 0.8, -1.0, 8.0),
+            Prism::rect(-4.3, -0.8, -4.0, 0.8, -1.0, 8.0),
+            Prism::rect(8.0, -0.8, 8.3, 0.8, -1.0, 8.0),
+            deck(-4.0, -0.5, 0.5, 0.5, 2.768, 2.988),
+            deck(3.6, -0.5, 8.0, 0.5, 2.768, 2.988),
+        ];
+        solids.extend((0..18).map(|k| {
+            let (x, top) = tread(k);
+            deck(x, -0.5, x + 0.235, 0.5, -1.0, top)
+        }));
+        let ground = super::super::terrain::Terrain::flat(8, 10.0, 0.0).with_obstacles(
+            std::sync::Arc::new(Obstacles::from_prisms(&solids).unwrap()),
+        );
+        let o = ground.obstacles();
+        let mut boxed_in = 0;
+        for k in 0..18 {
+            let (x, y) = tread(k);
+            let at = Vec3f {
+                x: x + 0.1,
+                y,
+                z: 0.05,
+            };
+            boxed_in += usize::from(!o.can_leave_at(P2::of(at), BODY_RADIUS, Span::on_foot(y)));
+            for put in [o.place(&ground, at), o.place_player(&ground, at)] {
+                assert_eq!(put.into_tuple(), at.into_tuple(), "tread {k}");
+            }
+        }
+        assert!(
+            boxed_in > 3,
+            "no tread is boxed in on the level: {boxed_in}"
+        );
+    }
+
+    /// One asked for inside a chest beside a wall is put on the chest's own side of
+    /// the wall, though the ground behind the wall is nearer.
+    #[test]
+    fn a_body_put_somewhere_is_not_put_behind_the_wall_beside_it() {
+        let solids = [
+            Prism::rect(-8.0, -0.2, 8.0, 0.0, 0.0, 3.0),
+            Prism::rect(-0.5, 0.0, 0.5, 1.0, 0.0, 1.5),
+        ];
+        let ground = super::super::terrain::Terrain::flat(8, 10.0, 0.0).with_obstacles(
+            std::sync::Arc::new(Obstacles::from_prisms(&solids).unwrap()),
+        );
+        let asked = Vec3f {
+            x: 0.0,
+            y: 0.0,
+            z: 0.1,
+        };
+        let o = ground.obstacles();
+        for put in [o.place(&ground, asked), o.place_player(&ground, asked)] {
+            assert!(put.z > 0.0 && put.xz_distance_to(asked) < 1.5, "{put:?}");
+        }
     }
 
     /// The walk soak's find of 2026-12-10: a body put down where it would

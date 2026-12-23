@@ -107,3 +107,29 @@ async fn what_happens_upstairs_stays_upstairs() {
         other => panic!("no corpse: {other:?}"),
     }
 }
+
+/// One who left the world on a deck over deep water enters it on that deck: the
+/// ship at the quay, whose planks stand higher than a body there would float. (The
+/// login took them for one saved in the water, asked for a height between the deck
+/// and the lower waterline, and the whole world went down with it.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_character_left_aboard_the_ship_comes_back_aboard() {
+    let h = start_in_the_town().await;
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, "sailor", "Sailor", "Human", "Warrior").await;
+    let pool = projectdawn_server::db::open(&h.db_url)
+        .await
+        .expect("open pool");
+    sqlx::query("UPDATE characters SET pos_x = -817.7, pos_y = 2.7, pos_z = 834.1 WHERE id = ?1")
+        .bind(char_id)
+        .execute(&pool)
+        .await
+        .expect("seed the position");
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut a = WorldClient::start(token, &session, char_id).await;
+    let stood = own_position_now(&mut a, char_id).await;
+    assert!(
+        (stood.x + 817.7).hypot(stood.z - 834.1) < 0.02 && (stood.y - 2.7).abs() < 0.02,
+        "not where it left the world: {stood:?}"
+    );
+}

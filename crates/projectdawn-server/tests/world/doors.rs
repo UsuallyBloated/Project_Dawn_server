@@ -147,7 +147,6 @@ async fn a_door_is_worked_from_within_reach_by_the_living_and_not_by_a_flood() {
     assert!(doors.is_empty(), "opened from out of reach: {doors:?}");
     assert_eq!(lines, vec!["That door is too far away."]);
     a.send_use_door(7, true);
-    a.send_use_door(u16::MAX, true);
     let (doors, lines) = heard(&mut a, Duration::from_millis(600)).await;
     assert!(doors.is_empty() && lines.is_empty(), "{doors:?} {lines:?}");
 

@@ -1172,7 +1172,7 @@ fn cast_port(ctx: CastContext<'_>, w: CastWorld<'_>) {
     // Every arrival stands on the ground, clear of whatever
     // stands on it, whatever the bind or the arrival point
     // was saved with.
-    let dest = terrain.obstacles().place(terrain, dest);
+    let dest = terrain.obstacles().place_player(terrain, dest);
     let mut movers: Vec<ClientId> = vec![caster_cid];
     if spell.port_group {
         if let Some(g) = group_manager.group_of(caster_cid) {

@@ -2,11 +2,29 @@
 //! open ones that shut by themselves. Runs before the movement step, so a door opened
 //! now is walked through now. The rules are world/doors.rs.
 
+use super::movement::run_speed;
 use super::*;
 use crate::world::doors::{
     can_touch, doorway_held, within_reach, Passer, DOORWAY_LEAD_SECS, DOOR_CLOSE_SECS,
 };
 use crate::world::obstacles::P2;
+
+/// A player's body as a closing door sees it, with the way it goes in the next
+/// `DOORWAY_LEAD_SECS` at the pace it has now (none for a body that stands still or
+/// whose player has gone).
+fn passer(c: &PerConnection, now: Instant) -> Passer {
+    let moving = c.linkdead_since.is_none()
+        && c.last_move_received
+            .is_some_and(|t| now.duration_since(t) < STALE_MOVE_THRESHOLD);
+    if !moving {
+        return Passer::standing(c.pos);
+    }
+    let reach = run_speed(c) * DOORWAY_LEAD_SECS;
+    Passer {
+        at: c.pos,
+        lead: P2::new(c.latest_direction.x * reach, c.latest_direction.z * reach),
+    }
+}
 
 pub(super) fn run_doors(
     world: &mut WorldState,
@@ -47,20 +65,7 @@ pub(super) fn run_doors(
             let mut out: Vec<Passer> = connections
                 .values()
                 .filter(|c| c.in_world && c.hp > 0.0 && !c.death_processed && !c.is_flying())
-                .map(|c| {
-                    let moving = c.linkdead_since.is_none()
-                        && c.last_move_received
-                            .is_some_and(|t| now.duration_since(t) < STALE_MOVE_THRESHOLD);
-                    let reach = if moving {
-                        RUN_SPEED * DOORWAY_LEAD_SECS
-                    } else {
-                        0.0
-                    };
-                    Passer {
-                        at: c.pos,
-                        lead: P2::new(c.latest_direction.x * reach, c.latest_direction.z * reach),
-                    }
-                })
+                .map(|c| passer(c, now))
                 .collect();
             out.extend(
                 enemies
@@ -131,5 +136,38 @@ pub(super) fn run_doors(
 
     for (id, open) in changed {
         handlers::fan_out_door_state(&mut *server, in_world_recipients_now, id, open);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A door about to shut looks as far ahead of a body as it goes in that time at
+    /// its own pace: further under Spirit of Wolf, and nowhere once its player has
+    /// stopped or gone. (At a plain run's pace the door shut on the server while a
+    /// fast one's own client was already in the doorway.)
+    #[test]
+    fn a_fast_body_is_seen_coming_from_further_off() {
+        let now = Instant::now();
+        let mut c = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+        c.latest_direction = Vec3f {
+            x: 0.6,
+            y: 0.0,
+            z: -0.8,
+        };
+        let ahead = |c: &PerConnection| {
+            let lead = passer(c, now).lead;
+            lead.x.hypot(lead.z)
+        };
+        assert_eq!(ahead(&c), 0.0, "no Move yet");
+        c.last_move_received = Some(now);
+        let run = RUN_SPEED * DOORWAY_LEAD_SECS;
+        assert!((ahead(&c) - run).abs() < 1e-4, "{}", ahead(&c));
+        let wolf = buffs::ActiveBuff::new_speed("Spirit of Wolf".into(), 1.4, 60.0, now);
+        c.active_buffs.push(wolf);
+        assert!((ahead(&c) - 1.4 * run).abs() < 1e-4, "{}", ahead(&c));
+        c.linkdead_since = Some(now);
+        assert_eq!(ahead(&c), 0.0, "its player has gone");
     }
 }

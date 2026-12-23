@@ -542,7 +542,7 @@ fn ways_up(t: &Terrain) -> (Vec<String>, usize) {
     const SPEED: f32 = 5.0 * 1.65;
     // The tops are found through a grid of this size, in metres.
     const GRID: f32 = 8.0;
-    let lift = fall::JUMP_SPEED * fall::JUMP_SPEED / (2.0 * fall::GRAVITY);
+    let lift = fall::JUMP_LIFT;
     // How far a jump carries a body, edge to edge, from feet at `from` to feet
     // at `to` (no higher than `from + lift`).
     let carry = |from: f32, to: f32| -> f32 {

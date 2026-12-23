@@ -14,7 +14,7 @@
 //! other can forget the trees and the walls.
 
 use super::connection::Vec3f;
-use super::obstacles::{Obstacles, Span, BODY_HEIGHT, BODY_RADIUS, P2, STEP_UP};
+use super::obstacles::{Obstacles, Span, BODY_HEIGHT, BODY_RADIUS, FREE_SLACK, P2, STEP_UP};
 use super::water::Waters;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -48,6 +48,12 @@ pub const WALK_PIECE: f32 = 0.5;
 /// The longest piece `walk_reaches` takes along its line: short enough that a
 /// piece climbs no more than one tread of a stair.
 pub const REACH_PIECE: f32 = 0.25;
+
+/// How many of them `walk_leg` asks the obstacles about at once: three metres.
+const BARE_PIECES: u32 = 12;
+/// The steps a piece is cut into where a walk comes down beside something or up
+/// under it: 5 cm, half the step of the slowest mob there is.
+const SHORTER_STEPS: u32 = 5;
 /// A sight line this far under the ground still sees, so a cast along flat
 /// ground never fails on rounding.
 pub const LOS_TOLERANCE: f32 = 0.01;
@@ -91,6 +97,21 @@ pub struct Step {
     /// An honest client's own collider stops it at such a face first, so a
     /// refusal is counted on the `world health` line (`health.rs`).
     pub refused: bool,
+}
+
+/// How one straight leg of a walk goes (`Terrain::walk_leg`).
+#[derive(Debug, Clone, Copy)]
+pub enum Leg {
+    /// It came to where it was going.
+    There,
+    /// It came to its end, its feet here, and is not there yet.
+    Ends(Vec3f),
+    /// Something stands in its way, which a mob would go round.
+    Stopped,
+    /// It can go no further, and a mob's step would be held there and look for
+    /// no way round: the ground (when that is heeded), an underside its head
+    /// would meet, a side it cannot step down beside.
+    Stuck,
 }
 
 impl Step {
@@ -548,9 +569,9 @@ impl Terrain {
     /// a walker goes round those; but where it ends it needs room, and there
     /// is none inside the crate its goal stands on.
     ///
-    /// With `heed_ground` a piece that `foot_step_ok` refuses, or that goes
-    /// into swimming depth, ends the walk. Without, it goes on over both, and
-    /// only the place it ends at has to be dry.
+    /// With `heed_ground` a piece that goes up a face (`foot_piece_ok`) or into
+    /// swimming depth ends the walk. Without, it goes on over both, and only
+    /// the place it ends at has to be dry.
     ///
     /// What asks is a mob that has been held, of the target it is after
     /// (`Entity::cut_off_from`). Not finite: never.
@@ -586,7 +607,7 @@ impl Terrain {
                 z: from.z + (goal.z - from.z) * s,
             };
             let (footed, deep) = self.walk_piece(at, to, wet);
-            if heed_ground && (deep || !self.foot_step_ok(at, to)) {
+            if heed_ground && (deep || !self.foot_piece_ok(at, to, wet)) {
                 return false;
             }
             (at, dry) = (footed, !deep);
@@ -594,40 +615,157 @@ impl Terrain {
         false
     }
 
-    /// Whether the ground lets a land creature on its feet at `from` walk to
-    /// each of `legs` in turn, straight from one to the next, in the pieces of
-    /// `walk_reaches`: none up onto a face nor into swimming depth. Solids are
-    /// not asked about. Not finite: never.
-    pub fn lets_walk(&self, from: Vec3f, legs: &[P2]) -> bool {
-        if !(from.x.is_finite() && from.y.is_finite() && from.z.is_finite()) {
-            return false;
+    /// One straight leg of a walk on foot from `from` to over `to`, in the
+    /// pieces of `walk_reaches` and touching no solid. Each piece begins with the
+    /// feet where the last one left them: a floor is walked on, a stair
+    /// climbed, and what is lower than a step or over the head is in nobody's
+    /// way. It is over where `there` says it is there. With `heed_ground` it
+    /// goes up no face and into no swimming depth. Not finite: stuck.
+    pub fn walk_leg(
+        &self,
+        from: Vec3f,
+        to: P2,
+        heed_ground: bool,
+        there: &dyn Fn(Vec3f) -> bool,
+    ) -> Leg {
+        let begin = P2::of(from);
+        let len = begin.dist_to(to);
+        if !(len.is_finite() && from.y.is_finite()) {
+            return Leg::Stuck;
         }
-        let mut at = from;
-        legs.iter().all(|&leg| {
-            let begin = P2::of(at);
-            let len = begin.dist_to(leg);
-            if !len.is_finite() {
-                return false;
-            }
-            let pieces = ((len / REACH_PIECE).ceil() as usize).max(1);
-            let wet = self.waters.near(
-                (begin.x + leg.x) * 0.5,
-                (begin.z + leg.z) * 0.5,
+        if there(from) {
+            return Leg::There;
+        }
+        let wet = heed_ground
+            && self.waters.near(
+                (begin.x + to.x) * 0.5,
+                (begin.z + to.z) * 0.5,
                 len * 0.5 + REACH_PIECE,
             );
-            (1..=pieces).all(|k| {
-                let s = k as f32 / pieces as f32;
+        let mut at = from;
+        // Whether the next so many pieces are over bare ground. (Asked of the
+        // obstacles once for them all: most of any walk is, and then nothing
+        // about it is their business.)
+        let (mut bare, mut known) = (false, 0);
+        // (A few more than the leg is long: a slide off a top is no way on. One
+        // that has not come to its end by then never will: what it slides
+        // clear of has it back where it was, piece after piece.)
+        for _ in 0..(len / REACH_PIECE).ceil() as usize + 4 {
+            let here = P2::of(at);
+            let left = here.dist_to(to);
+            if left <= FREE_SLACK {
+                return Leg::Ends(at);
+            }
+            let ahead = |far: f32| {
+                let on = (far / left).min(1.0);
+                P2::new(here.x + (to.x - here.x) * on, here.z + (to.z - here.z) * on)
+            };
+            if known == 0 {
+                known = BARE_PIECES;
+                bare = self.obstacles.run_clear(
+                    here,
+                    ahead(REACH_PIECE * BARE_PIECES as f32),
+                    BODY_RADIUS,
+                );
+            }
+            known -= 1;
+            let next = ahead(REACH_PIECE);
+            if bare {
+                let next = Vec3f {
+                    x: next.x,
+                    y: self.ground(next.x, next.z),
+                    z: next.z,
+                };
+                if heed_ground
+                    && (wet && self.float_height(next.x, next.z).is_some()
+                        || !self.slope_ok(at, next)
+                        || self.held_between(at, next, wet))
+                {
+                    return Leg::Stuck;
+                }
+                at = next;
+                if there(at) {
+                    return Leg::There;
+                }
+                continue;
+            }
+            if !self
+                .obstacles
+                .run_clear_at(here, next, BODY_RADIUS, Span::on_foot(at.y))
+            {
+                return Leg::Stopped;
+            }
+            // Its footing at a place it would go to next, or nothing where a
+            // step there is held.
+            let onto = |to: P2| {
                 let to = Vec3f {
-                    x: begin.x + (leg.x - begin.x) * s,
+                    x: to.x,
                     y: at.y,
-                    z: begin.z + (leg.z - begin.z) * s,
+                    z: to.z,
                 };
                 let (footed, deep) = self.walk_piece(at, to, wet);
-                let walks = !deep && self.foot_step_ok(at, to);
-                at = footed;
-                walks
-            })
-        })
+                let held = heed_ground && (deep || !self.foot_piece_ok(at, to, wet))
+                    || self.head_meets_underside(at, footed);
+                (!held).then_some(footed)
+            };
+            // The same, slid clear of the side of a top it steps down from and
+            // of whatever stands by it down there (`Entity::step_on`). (No
+            // further on than half of the way: not taken either.)
+            let down_onto = |to: P2| {
+                let footed = onto(to)?;
+                let span = Span::on_foot(footed.y);
+                if footed.y >= at.y || self.obstacles.is_free_at(to, BODY_RADIUS, span) {
+                    return Some(footed);
+                }
+                let out = self.obstacles.pushed_clear_at(to, BODY_RADIUS, span);
+                let (dx, dz) = (to.x - here.x, to.z - here.z);
+                let far = here.dist_to(to);
+                let on = ((out.x - here.x) * dx + (out.z - here.z) * dz) / far;
+                if on < far * crate::world::DETOUR_BELOW {
+                    return None;
+                }
+                onto(out)
+            };
+            let Some(footed) = down_onto(next) else {
+                return Leg::Stuck;
+            };
+            // A mob's own steps are shorter than a piece, and one that ends
+            // nearer may be held for good where the piece goes on: down beside
+            // something that is no wall from up here and is one from there (the
+            // top it leaves, a stone at the foot of a ledge, one on a slope that
+            // the piece gets it up on), which puts it back up; and up under the
+            // edge of something its head would meet. (Asked where there is such
+            // a thing, by the ground the piece goes over.)
+            let short = |k: u32| ahead(REACH_PIECE * k as f32 / SHORTER_STEPS as f32);
+            let (mut low, mut high) = (footed.y, footed.y);
+            for k in 1..SHORTER_STEPS {
+                let on = short(k);
+                let y = self.ground(on.x, on.z);
+                (low, high) = (low.min(y), high.max(y));
+            }
+            let around = BODY_RADIUS + REACH_PIECE;
+            let puts_it_back = self
+                .obstacles
+                .top_under(here, around, at.y + STEP_UP)
+                .is_some_and(|top| {
+                    top > low + STEP_UP && (footed.y < at.y || top > at.y + DECK_EPS)
+                });
+            let too_low = high > at.y
+                && self
+                    .obstacles
+                    .ceiling(here, around, at.y + BODY_HEIGHT)
+                    .is_some_and(|underside| underside < high + BODY_HEIGHT);
+            if (puts_it_back || too_low)
+                && (1..SHORTER_STEPS).any(|k| down_onto(short(k)).is_none())
+            {
+                return Leg::Stuck;
+            }
+            at = footed;
+            if there(at) {
+                return Leg::There;
+            }
+        }
+        Leg::Stuck
     }
 
     /// One piece of such a walk, from its feet `at` to `to`: its footing there,
@@ -641,6 +779,64 @@ impl Terrain {
                 !(on_a_top && footed.y > float)
             });
         (footed, deep)
+    }
+
+    /// `foot_step_ok` for one piece of a walk, which is longer than the steps
+    /// it stands for: on the bare ground nothing between its two ends may
+    /// stop them either (`held_between`).
+    fn foot_piece_ok(&self, from: Vec3f, to: Vec3f, wet: bool) -> bool {
+        if self.top_within_step(from, to.x, to.z).is_some()
+            || self.deck_at(from.x, from.z, from.y).is_some()
+        {
+            return self.foot_step_ok(from, to);
+        }
+        self.slope_ok(from, to) && !self.held_between(from, to, wet)
+    }
+
+    /// Whether the ground between `from` and `to`, less than a cell apart,
+    /// would stop a body that walks there in the shortest of steps: a face it
+    /// would go up, or swimming depth (`wet`: there is water near). A straight
+    /// line can clip the corner of a facet no wider there than a hand. A piece
+    /// of a walk went over it that every mob was stopped by, so one that stood
+    /// rooted or stunned on such a line was open to people it could not get to
+    /// (the keep-away soak, 2026-12-23).
+    fn held_between(&self, from: Vec3f, to: Vec3f, wet: bool) -> bool {
+        let (ax, az) = self.local(from.x, from.z);
+        let (bx, bz) = self.local(to.x, to.z);
+        let cell = self.cell_size;
+        // Where it goes from one triangle into the next: over an edge that
+        // runs along z, one along x, a diagonal. No more than one of each.
+        let over = |a: f32, b: f32| {
+            let (ka, kb) = ((a / cell).floor(), (b / cell).floor());
+            if ka == kb {
+                1.0
+            } else {
+                ((ka.max(kb) * cell - a) / (b - a)).clamp(0.0, 1.0)
+            }
+        };
+        let mut edges = [over(ax, bx), over(az, bz), over(ax + az, bx + bz)];
+        if edges.iter().all(|&t| t >= 1.0) {
+            // One triangle, a plane: its two ends say it all.
+            return false;
+        }
+        edges.sort_by(f32::total_cmp);
+        let (dx, dz) = (to.x - from.x, to.z - from.z);
+        let at = |t: f32| (from.x + dx * t, from.z + dz * t);
+        let mut begins = 0.0;
+        for ends in edges.into_iter().chain([1.0]) {
+            if ends > begins {
+                let (x, z) = at((begins + ends) * 0.5);
+                if self.up_a_face(x, z, (dx, dz)) {
+                    return true;
+                }
+            }
+            let (x, z) = at(ends);
+            if wet && ends < 1.0 && self.float_height(x, z).is_some() {
+                return true;
+            }
+            begins = ends;
+        }
+        false
     }
 
     /// The slope of the ground under a point, as (dh/dx, dh/dz): the plane of
@@ -1275,6 +1471,121 @@ mod tests {
             p = face.player_step(p, d, dz).pos;
             assert!(p.y < 0.01, "step {i}: the walker is {p:?}, up the face");
         }
+    }
+
+    /// A walk in pieces says what the steps of a mob would, whatever facet the
+    /// line clips on its way and however narrowly: where it says the ground
+    /// lets a body through, no march in steps of a centimetre is refused.
+    #[test]
+    fn a_walk_goes_over_no_facet_that_would_stop_a_step() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(20261223);
+        let (mut through, mut stopped, mut narrow) = (0u32, 0u32, 0u32);
+        for seed in 0..40 {
+            let t = bumpy(seed);
+            let (min_x, min_z) = t.min_corner();
+            let extent = t.grid_size() as f32 * t.cell_size();
+            for _ in 0..150 {
+                let mut spot = || {
+                    let x = min_x + rng.gen_range(0.02..0.98f32) * extent;
+                    let z = min_z + rng.gen_range(0.02..0.98f32) * extent;
+                    t.ground_vec(at(x, z))
+                };
+                let (from, goal) = (spot(), spot());
+                let len = from.xz_distance_to(goal);
+                let walks = t.walk_reaches(from, goal, 0.01, true);
+                let there = |_: Vec3f| false;
+                let leg = matches!(t.walk_leg(from, P2::of(goal), true, &there), Leg::Ends(_));
+                assert_eq!(walks, leg, "from {from:?} to {goal:?} on {seed}");
+                let steps = (len / 0.01).ceil() as usize;
+                let on = |k: usize| {
+                    let s = k as f32 / steps as f32;
+                    at(
+                        from.x + (goal.x - from.x) * s,
+                        from.z + (goal.z - from.z) * s,
+                    )
+                };
+                let marches = (0..steps).all(|k| t.slope_ok(on(k), on(k + 1)));
+                assert!(
+                    marches || !walks,
+                    "a march from {from:?} to {goal:?} on {seed} is refused and the walk is not"
+                );
+                through += u32::from(walks);
+                stopped += u32::from(!walks);
+                // (A facet a march of centimetres steps over.)
+                narrow += u32::from(marches && !walks);
+            }
+        }
+        assert!(through > 300 && stopped > 300, "{through}, {stopped}");
+        assert!(narrow * 100 < through, "{narrow} of {through}");
+    }
+
+    /// Nor through any water a mob would have to swim in, however little of it
+    /// there is on the line: on lines along the grid as well, where a piece ends
+    /// just where one facet goes over into the next.
+    #[test]
+    fn a_walk_goes_through_no_pool_that_would_stop_a_step() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(20261223);
+        let (mut through, mut stopped, mut along_the_grid) = (0u32, 0u32, 0u32);
+        for seed in 0..40 {
+            // No face anywhere, and deep water in the hollows.
+            let mut hills = StdRng::seed_from_u64(seed);
+            let heights = (0..25).map(|_| hills.gen_range(0.0..2.4)).collect();
+            let pools = crate::world::water::Waters::new(vec![crate::world::water::Water {
+                name: "the pools".into(),
+                center: [0.0, 0.0],
+                level: 0.8 + crate::world::water::FLOAT_DRAFT,
+                radius: 6.0,
+            }]);
+            let t = Terrain::from_heights(4, 2.0, [0.0; 3], -10.0, heights)
+                .unwrap()
+                .with_waters(Arc::new(pools.unwrap()));
+            for i in 0..200 {
+                let (from, goal) = if i % 2 == 0 {
+                    let mut on = || rng.gen_range(-3.9..3.9f32);
+                    (at(on(), on()), at(on(), on()))
+                } else {
+                    // Along a row of the grid's corners, or a column.
+                    let mut corner = || 2.0 * rng.gen_range(-2..=2i32) as f32;
+                    let (row, a, b) = (corner(), corner(), corner());
+                    if i % 4 == 1 {
+                        (at(a, row), at(b, row))
+                    } else {
+                        (at(row, a), at(row, b))
+                    }
+                };
+                let (from, goal) = (t.ground_vec(from), t.ground_vec(goal));
+                let deep = |p: Vec3f| t.float_height(p.x, p.z).is_some();
+                if deep(from) || from.xz_distance_to(goal) < 0.5 {
+                    continue;
+                }
+                let walks = t.walk_reaches(from, goal, 0.01, true);
+                let leg = t.walk_leg(from, P2::of(goal), true, &|_| false);
+                assert_eq!(
+                    walks,
+                    matches!(leg, Leg::Ends(_)),
+                    "from {from:?} to {goal:?} on {seed}"
+                );
+                let steps = (from.xz_distance_to(goal) / 0.01).ceil() as usize;
+                let wades = (0..=steps).all(|k| {
+                    let s = k as f32 / steps as f32;
+                    !deep(at(
+                        from.x + (goal.x - from.x) * s,
+                        from.z + (goal.z - from.z) * s,
+                    ))
+                });
+                assert!(
+                    wades || !walks,
+                    "a march from {from:?} to {goal:?} on {seed} is in deep water, not the walk"
+                );
+                through += u32::from(walks);
+                stopped += u32::from(!walks);
+                along_the_grid += u32::from(!walks && i % 2 == 1);
+            }
+        }
+        assert!(through > 300 && stopped > 300, "{through}, {stopped}");
+        assert!(along_the_grid > 100, "{along_the_grid}");
     }
 
     #[test]

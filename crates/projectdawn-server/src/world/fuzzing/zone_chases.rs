@@ -158,12 +158,12 @@ fn chase(
 }
 
 /// A mob that can walk to somebody gets there, and is open nearly all the way.
-/// (On the same 3,000 pairs it gets to as many as it did under the rule before
-/// 2026-12-22's: somebody standing, 99 in 100 in the open and 95 among solids.
-/// What changed is the share of the way it evades among solids: one tick in
-/// 100 after somebody standing, one in 150 after somebody running and one in
-/// 75 between two who take turns, where it was one in 240, 280 and 210; in the
-/// open next to none, before and after.) More on request:
+/// (Over some thousands of pairs it gets to as many as it did under the rule
+/// before 2026-12-22's: somebody standing, 99 in 100 in the open and 95 among
+/// solids. What changed is the share of the way it evades among solids: one
+/// tick in 100 after somebody standing, one in 150 after somebody running and
+/// one in 65 between two who take turns, where it was one in 240, 280 and 210;
+/// in the open next to none, before and after.) More on request:
 /// `PD_ZONE_CHASES=4000 cargo test --release a_mob_that_can_walk -- --nocapture`.
 #[test]
 fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
@@ -290,6 +290,120 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
     assert!(among_turns.reached_share() > 0.85, "{among_turns:?}");
     assert!(open_turns.evading_share() < 0.01, "{open_turns:?}");
     assert!(among_turns.evading_share() < 0.04, "{among_turns:?}");
+}
+
+/// On the zone's own raised floors, its quays and piers and bridges, terraces
+/// and steps, a mob is as open to people who are up there with it as it is on
+/// the ground: between two of them, with nothing in between, it never evades,
+/// however they draw it to and fro. (The way to them was looked at from the
+/// bare ground, metres under the harbour's quay: it stood there evading for as
+/// long as they took turns; the review of 2026-12-23.) A floor has one of three
+/// paces, in turn; all three on request, with `PD_ZONE_CHASES`.
+#[test]
+fn a_mob_on_a_floor_of_the_zone_is_open_to_those_on_it() {
+    let terrain = crate::world::terrain::compiled()
+        .clone()
+        .with_obstacles(crate::world::obstacles::compiled().clone());
+    let solids = terrain.obstacles();
+    let reach =
+        Entity::from_spawn(0, Vec3f::ZERO, template(3.2, 10.0), Instant::now()).melee_range();
+    const PACES: [(u32, f32); 3] = [(8, 1.8), (15, 3.2), (30, 4.5)];
+    let all = std::env::var("PD_ZONE_CHASES").is_ok();
+    let (mut floors, mut raised, mut wrong) = (0, 0, Vec::new());
+    for floor in (0..solids.len()).filter_map(|i| solids.prism(i)) {
+        if floor.flags & FLAG_STAND == 0 {
+            continue;
+        }
+        // Its middle, and as far out of that as it goes to either side.
+        let n = floor.corners.len() as f32;
+        let middle = floor.corners.iter().fold(P2::new(0.0, 0.0), |sum, c| {
+            P2::new(sum.x + c.x / n, sum.z + c.z / n)
+        });
+        let off = |c: &P2| middle.dist_to(*c);
+        let Some(far) = floor
+            .corners
+            .iter()
+            .max_by(|a, b| off(a).total_cmp(&off(b)))
+        else {
+            continue;
+        };
+        if off(far) < 4.0 {
+            continue;
+        }
+        let on = |share: f32| Vec3f {
+            x: middle.x + (far.x - middle.x) * share,
+            y: floor.top,
+            z: middle.z + (far.z - middle.z) * share,
+        };
+        let (mob_at, people) = (on(0.0), [on(0.8), on(-0.8)]);
+        // The floor they stand on, and nothing between.
+        let stands = |p: Vec3f| {
+            (terrain.support(p.x, p.z, p.y, 0.0) - p.y).abs() < 1e-3
+                && solids.is_free_at(P2::of(p), BODY_RADIUS, Span::on_foot(p.y))
+        };
+        let clear = people.iter().all(|&at| {
+            stands(at)
+                && solids.run_clear_at(
+                    P2::of(mob_at),
+                    P2::of(at),
+                    BODY_RADIUS,
+                    Span::on_foot(floor.top),
+                )
+                && (0..=40).all(|k| {
+                    let s = 0.8 * k as f32 / 40.0;
+                    stands(on(if at.x == people[0].x && at.z == people[0].z {
+                        s
+                    } else {
+                        -s
+                    }))
+                })
+        });
+        if !stands(mob_at) || !clear || people[0].distance_to(mob_at) <= reach {
+            continue;
+        }
+        floors += 1;
+        raised += u32::from(floor.top > terrain.ground(mob_at.x, mob_at.z) + 1.0);
+        for (k, (every, speed)) in PACES.into_iter().enumerate() {
+            if !all && k != floors % PACES.len() {
+                continue;
+            }
+            let start = Instant::now();
+            let mut mob = Entity::from_spawn(0, mob_at, template(speed, 10.0), start);
+            mob.threat.insert(1, 10.0);
+            mob.threat.insert(2, 5.0);
+            mob.target = Some(1);
+            mob.transition(EnemyState::Chase, start);
+            let at = [(1u64, people[0]), (2, people[1])];
+            let mut evading = 0;
+            for tick in 1..=200u32 {
+                let now = start + TICK_DT * tick;
+                let _ = mob.tick_ai(&at, &[], &[], TICK_DT.as_secs_f32(), now, &terrain);
+                evading += u32::from(mob.is_evading(now));
+                if tick % every == 0 {
+                    let most = mob.threat.values().copied().fold(0.0f32, f32::max);
+                    let other = if mob.target == Some(1) { 2 } else { 1 };
+                    mob.threat.insert(other, most * 1.5);
+                }
+            }
+            if evading > 0 {
+                wrong.push(format!(
+                    "at {mob_at:?} between {people:?}, a turn every {every} ticks at {speed} m/s: \
+                     evading for {evading} of 200 ticks"
+                ));
+            }
+        }
+    }
+    println!("{floors} floors, {raised} of them a metre and more over the ground");
+    assert!(
+        floors > 100 && raised > 30,
+        "{floors} floors, {raised} raised"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} of them:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(12)].join("\n")
+    );
 }
 
 /// Whether there are solids to go round within twelve metres of a point: six

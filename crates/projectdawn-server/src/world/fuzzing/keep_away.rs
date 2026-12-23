@@ -9,27 +9,28 @@
 //! to every blow for seconds at a time, and some of them for good.
 //!
 //! A fight is built from bytes on the mob soak's grounds (shelves, hills,
-//! cliffs, solids, water, tall perches) with a wide deck to walk under. Where
-//! the mob can ever get to is worked out first, by a flood of its own steps
-//! from its home, and one or two players are put where no place it can get to
-//! is within its reach. From there they stand, walk, run, swim and hop as the
-//! bytes say, never leaving such places, and strike the mob in every tick a
-//! blow would land. They use what else a player has, too (`Wiles::All`): they
-//! taunt it off each other; step within its reach for a tick and out again,
-//! or in and out from one tick to the next, or stay until it has swung at
-//! them; come down into the open for a moment and go back; and stun, mez, root
-//! and snare it whenever that would land.
+//! cliffs, solids, water, tall perches) with a wide deck to walk under, and
+//! one in eight with a wall right across it. Where the mob can ever get to is
+//! worked out first, by a flood of its own steps from its home, and one or two
+//! players are put where no place it can get to is within its reach. From
+//! there they stand, walk, run, swim and hop as the bytes say, never leaving
+//! such places, and strike the mob in every tick a blow would land. They use
+//! what else a player has, too (`Wiles::All`): they taunt it off each other;
+//! step within its reach for a tick and out again, or in and out from one
+//! tick to the next, or stay until it has swung at them; come down into the
+//! open for a moment and go back; and stun, mez, root and snare it whenever
+//! that would land.
 //!
 //! A hold runs from the first tick the mob is held, or is under the deck
 //! somebody stands on, or is turned aside by anything on its way to somebody
-//! on a top, or is turned off one of them onto the other, until it swings at
-//! one of them, has had one of them in the open to run at for a second
-//! (`STUCK_CLEAN_SECS`), or goes home. (They strike it and draw it off each
-//! other from the first tick on. When only the mob's own clock began a hold,
-//! a mob that was never held showed nothing: one that slid round a rock after
-//! somebody on top of it, and one turned back each time before it got to
-//! either of two, were open for good, and were found by reading; the review
-//! of 2026-12-23.) In one hold (rule C5):
+//! on a top no straight line leads to, or is turned off one of them onto the
+//! other, until it swings at one of them, has had one of them in the open to
+//! run at for a second (`STUCK_CLEAN_SECS`), or goes home. (They strike it and
+//! draw it off each other from the first tick on. When only the mob's own
+//! clock began a hold, a mob that was never held showed nothing: one that slid
+//! round a rock after somebody on top of it, and one turned back each time
+//! before it got to either of two, were open for good, and were found by
+//! reading; the review of 2026-12-23.) In one hold (rule C5):
 //!
 //! * a blow lands in no more than one second's ticks (`EVADE_GRACE_SECS`),
 //!   however they move, however many they are and whatever they do to it, and
@@ -37,32 +38,33 @@
 //!   was turned from one to another. Coming down into the open is no way to
 //!   strike one that evades either, until they have been there for half a
 //!   second (`EVADE_REFUSAL_RECENT_SECS`);
-//! * where only the ground is in the way (a gorge's rim, a far bank, the shore
-//!   beside a swimmer) that is counted from the tick the ground first stopped
-//!   it: until then it was running at them, and had only bumped something;
-//! * unless one of them has stood shut in by solids, on the ground or no
-//!   higher over it than the mob could strike were they not there. A mob that
-//!   has come round the end of a wall runs at them in the open as it would at
-//!   anyone, and only finds the last gap too narrow when it gets there: it may
-//!   be struck for two seconds, and for twice as long as it takes to come as
-//!   much nearer to each of them as it has, and all through a root; once it
-//!   has run straight at somebody for a whole second it is held no more, if
-//!   it has not been drawn off the other; and a metre nearer starts the
-//!   giving up again. Nobody lives on that: it is a
-//!   few seconds a fight, and never the same metre twice. (All through a root
-//!   goes for anybody the mob would get to but for the solids between: it may
-//!   be struck while it cannot move, as it may in the open.)
+//! * those are all its ticks, where they are on a top; all in which nothing
+//!   but solids is between it and whoever it is after (a wall, a pen, a house:
+//!   the ground lets it straight at them); all from the tick on in which the
+//!   ground itself first stopped it (a gorge's rim, a far bank, the shore
+//!   beside a swimmer); and all from the first time on that it was turned off
+//!   one of them, whatever is in the way: a mob turned off somebody it cannot
+//!   get to looks the whole way to the next (`Entity::kept_off`);
+//! * which leaves a mob that has bumped something and runs on at somebody the
+//!   ground will keep it from, and has not yet. It is as open as it is to
+//!   anybody on its way: for two seconds, for twice as long as it takes to
+//!   come as much nearer to each of them as it has, and all through a root;
+//!   and a metre nearer starts the giving up again. Once it has run straight
+//!   at one of them for a whole second it is held no more, if it has not been
+//!   drawn off the other. Nobody lives on that: it is a few seconds a fight,
+//!   and never the same metre twice.
 //!
 //! What a mob may do is asked of its own step; whether a place is out of
 //! reach is worked out here, and nothing here asks the evade rule's own
-//! question (`Entity::cut_off_from`), so a hole in that one shows. Before a
-//! fight is called broken, and when a mob comes free of its clock with nobody
-//! shut in to run at, the map is drawn again with finer steps
-//! (`Places::FINE`), and a fresh mob is sent at each of them from where this
-//! one is (`gets_to`): along a steep slope there can be a way between two of
-//! the coarse map's eight, and a mob that can get to somebody may be struck.
-//! Such fights are counted by what was wrong with them, and the test holds
-//! them to a few in a hundred: a fault cannot hide by being passed over.
+//! questions (`Entity::cut_off_from`, `Entity::wall_on_the_way`), so a hole in
+//! those shows. The map has gaps: along a steep slope there can be a way
+//! between two of its eight, and a mob that can get to somebody may be struck.
+//! So before a fight is called broken, and whenever the mob comes free of its
+//! clock or takes a step it counts as clear, a fresh one is sent at each of
+//! them from where it is (`sent_at`), and at the first two of those the map is
+//! drawn again with finer steps (`Places::FINE`). Fights with such a way in
+//! them are passed over, and counted; the test holds them to a few in a
+//! hundred, so that no fault can hide by it.
 //!
 //! A runner no mob is ever held by (round and round the rim of a pit it is in
 //! the middle of) is not counted: a mob that is running free after somebody
@@ -300,6 +302,44 @@ fn with_deck(u: &mut arbitrary::Unstructured, terrain: Terrain) -> arbitrary::Re
     Ok(terrain.with_obstacles(Arc::new(dry)))
 }
 
+/// A wall from edge to edge of the ground, too high to be stepped onto and no
+/// higher than that from the highest ground under it: with two people behind
+/// it, far apart along it, a mob runs at them down the length of it.
+fn with_wall(u: &mut arbitrary::Unstructured, terrain: Terrain) -> arbitrary::Result<Terrain> {
+    let (min_x, min_z) = terrain.min_corner();
+    let extent = terrain.grid_size() as f32 * terrain.cell_size();
+    let at = extent * f32::from(u.int_in_range(4..=12u8)?) / 16.0;
+    let (x0, z0, x1, z1) = if u.arbitrary()? {
+        (
+            min_x - 1.0,
+            min_z + at,
+            min_x + extent + 1.0,
+            min_z + at + 0.2,
+        )
+    } else {
+        (
+            min_x + at,
+            min_z - 1.0,
+            min_x + at + 0.2,
+            min_z + extent + 1.0,
+        )
+    };
+    let (low, high) = ground_under(&terrain, x0, z0, x1, z1);
+    let mut wall = Prism::rect(x0, z0, x1, z1, low - 1.0, high + 1.1);
+    wall.flags = FLAG_WALK | FLAG_SIGHT | if u.arbitrary()? { FLAG_STAND } else { 0 };
+    let obstacles = terrain.obstacles();
+    let mut prisms: Vec<Prism> = (0..obstacles.len())
+        .filter_map(|i| obstacles.prism(i))
+        .collect();
+    prisms.push(wall);
+    let Ok(walled) = Obstacles::from_prisms(&prisms) else {
+        return Ok(terrain);
+    };
+    let terrain = terrain.with_obstacles(Arc::new(walled));
+    let dry = tops_out_of_the_water(&terrain);
+    Ok(terrain.with_obstacles(Arc::new(dry)))
+}
+
 /// One player out of the mob's reach, and what they are doing.
 struct Away {
     id: u64,
@@ -470,6 +510,32 @@ fn straight_down_to(terrain: &Terrain, from: Vec3f, to: Vec3f, reach: f32) -> bo
     at.distance_to(to) <= reach
 }
 
+/// Whether a straight line leads from `from` to dry room within `reach` of `to`
+/// over the ground however steep or wet it is, and over the tops a walker would
+/// step onto. (Where one does, what is between them besides solids is ground a
+/// mob has not met until it has stopped it.)
+fn straight_over_to(terrain: &Terrain, from: Vec3f, to: Vec3f, reach: f32) -> bool {
+    let len = from.xz_distance_to(to);
+    let pieces = (len / 0.1).ceil().max(1.0) as usize;
+    let mut at = from;
+    for k in 0..=pieces {
+        let s = k as f32 / pieces as f32;
+        let next = Vec3f {
+            x: from.x + (to.x - from.x) * s,
+            y: at.y,
+            z: from.z + (to.z - from.z) * s,
+        };
+        at = terrain.footing(at, next);
+        let room = terrain
+            .obstacles()
+            .is_free_at(P2::of(at), BODY_RADIUS, Span::on_foot(at.y));
+        if at.distance_to(to) <= reach && room && !in_swimming_depth(terrain, at) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Everyone strikes it, which puts whoever was given up on back on its list,
 /// and ends a mez.
 fn strike(mob: &mut Entity, away: &[Away]) {
@@ -493,9 +559,20 @@ fn taunt(mob: &mut Entity, away: &[Away]) -> bool {
     true
 }
 
-/// Whether a mob at `from`, fresh and unhindered, gets within its reach of
-/// somebody who stands at `to`.
-fn gets_to(terrain: &Terrain, from: Vec3f, to: Vec3f, speed: f32, start: Instant) -> bool {
+/// How a mob fares that is sent at somebody (`sent_at`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// It gets within its reach of them.
+    There,
+    /// It does not, and the ground stops it on the way.
+    ByGround,
+    /// It does not, and nothing but solids does.
+    BySolids,
+}
+
+/// How a mob at `from`, fresh and unhindered, fares that is sent at somebody
+/// who stands at `to`.
+fn sent_at(terrain: &Terrain, from: Vec3f, to: Vec3f, speed: f32, start: Instant) -> Sent {
     let (who, dt) = (PLAYERS[0], TICK_DT.as_secs_f32());
     let mut mob = Entity::from_spawn(0, from, template(speed, 10.0), start);
     mob.target = Some(who);
@@ -503,13 +580,22 @@ fn gets_to(terrain: &Terrain, from: Vec3f, to: Vec3f, speed: f32, start: Instant
     mob.transition(EnemyState::Chase, start);
     for tick in 1..MAX_TICKS {
         let now = start + TICK_DT * tick;
+        let by_ground = mob.held_by_ground;
         let _ = mob.tick_ai(&[(who, to)], &[], &[], dt, now, terrain);
         match mob.state {
             EnemyState::Chase => {}
-            state => return state == EnemyState::Attack,
+            EnemyState::Attack => return Sent::There,
+            _ if by_ground => return Sent::ByGround,
+            _ => return Sent::BySolids,
         }
     }
-    false
+    Sent::BySolids
+}
+
+/// Whether a mob at `from`, fresh and unhindered, gets within its reach of
+/// somebody who stands at `to`.
+fn gets_to(terrain: &Terrain, from: Vec3f, to: Vec3f, speed: f32, start: Instant) -> bool {
+    sent_at(terrain, from, to, speed, start) == Sent::There
 }
 
 /// Whether `under` has its feet under a deck `over` stands on: worked out
@@ -571,6 +657,11 @@ struct Hold {
     came: HashMap<u64, [(f32, f32); 2]>,
     /// How often it was turned from one to the other.
     drawn: u32,
+    /// The ticks a blow landed in since the first of those turns, and those it
+    /// landed in with nothing but solids between them (since it was last let go
+    /// to go round those and would have met the ground there).
+    since_turned: Option<u32>,
+    walled: u32,
     /// Ticks in which it stood rooted, stunned or mezzed, how often that was
     /// done to it, and whether it was snared.
     still: u32,
@@ -586,12 +677,12 @@ struct Hold {
 }
 
 impl Hold {
-    /// Whether what it was held by is solids, as far as it has shown: it can
-    /// have come round them and be running free. (Not one that was drawn off
-    /// somebody it was kept from: the way to and fro between two of them is
-    /// free, and leads to neither.)
-    fn by_solids(&self) -> bool {
-        self.drawn == 0 && (self.shut_in || self.beyond && self.by_ground.is_none())
+    /// Whether it may have come round whatever it bumped and be running free
+    /// at somebody, with ground between that has not stopped it yet. (Not one
+    /// that was drawn off somebody it was kept from: the way to and fro between
+    /// two of them is free, and leads to neither.)
+    fn ground_unmet(&self) -> bool {
+        self.drawn == 0 && self.by_ground.is_none()
     }
 
     /// How much nearer it has come to them, all told: on the map, and
@@ -637,10 +728,17 @@ const SNARED: f32 = 0.5;
 /// One fight from the fuzzer's bytes (above). Panics on a broken rule.
 pub fn mob_keep_away(data: &[u8]) -> KeepAwayReport {
     let mut input = arbitrary::Unstructured::new(data);
-    fight(&mut input, Wiles::All).unwrap_or_default()
+    // (Said by the last byte, which nothing else reads before the others are
+    // used up: the fights found before there were walls are the same ones yet.)
+    let walled = data.last().is_some_and(|b| b % 8 == 5);
+    fight(&mut input, Wiles::All, walled).unwrap_or_default()
 }
 
-fn fight(u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<KeepAwayReport> {
+fn fight(
+    u: &mut arbitrary::Unstructured,
+    wiles: Wiles,
+    walled: bool,
+) -> arbitrary::Result<KeepAwayReport> {
     let nothing = Ok(KeepAwayReport::default());
     let terrain = draw_ground(u)?;
     if terrain.grid_size() as f32 * terrain.cell_size() > MAX_EXTENT {
@@ -648,6 +746,11 @@ fn fight(u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<Kee
     }
     let terrain = with_perches(u, terrain)?;
     let terrain = with_deck(u, terrain)?;
+    let terrain = if walled {
+        with_wall(u, terrain)?
+    } else {
+        terrain
+    };
     let (x, z) = draw_on_plate(u, &terrain)?;
     let home = terrain.obstacles().place(
         &terrain,
@@ -727,8 +830,10 @@ fn fight(u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<Kee
     // ticks on end it has had somebody down in the open.
     let mut clock: Option<StuckClock> = None;
     let mut down_for = 0u32;
-    // And for how many it has run at somebody with nothing to stop it.
+    // And for how many it has run at somebody with nothing to stop it; and
+    // whether its last step at one of them where they are kept was a clear one.
     let mut ran_for = 0u32;
+    let mut was_clear = false;
     // What one of them is up to, and the ticks to the next taunt, trick and
     // hold spell.
     let mut trick: Option<(u64, Trick)> = None;
@@ -843,10 +948,20 @@ fn fight(u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<Kee
             && turned_aside(&mob, was_at, &targets)
             && away.iter().any(|a| {
                 // (On a top level with theirs, with something on it between
-                // them, it may go round that.)
+                // them, it may go round that; and with a hill between that it
+                // would come down onto their top from, it has not met the hill.
+                // From where it is as well as from where it was: it may have
+                // stepped over a crack that a straight line falls into.)
+                let straight = |from: Vec3f| {
+                    straight_down_to(&terrain, from, a.at, reach)
+                        || targets
+                            .iter()
+                            .any(|t| t.0 == a.id && straight_over_to(&terrain, from, t.1, reach))
+                };
                 mob.target == Some(a.id)
                     && held_up(&terrain, a.at, reach)
-                    && !straight_down_to(&terrain, was_at, a.at, reach)
+                    && !straight(was_at)
+                    && !straight(mob.pos)
             });
         let turned = wiles == Wiles::All
             && own_place
@@ -867,11 +982,32 @@ fn fight(u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<Kee
             report.gave_up = u64::from(hold.is_some());
             break;
         }
-        if ran_for > CLEAN_TICKS && hold.as_ref().is_some_and(Hold::by_solids) {
-            // Round the end of a wall and after somebody faster in the open:
+        // Whether the ground lets it straight at the one it is after, so that
+        // solids alone are between them.
+        let solids_alone = || {
+            away.iter().any(|a| {
+                mob.target == Some(a.id) && straight_down_to(&terrain, mob.pos, a.at, reach)
+            })
+        };
+        if ran_for > CLEAN_TICKS && hold.as_ref().is_some_and(Hold::ground_unmet) && !solids_alone()
+        {
+            // Round whatever it bumped and after somebody faster in the open:
             // kited, as anywhere, till the next thing holds it.
             hold = None;
             clock = None;
+        }
+        if let Some(h) = hold.as_mut().filter(|_| turned) {
+            // (Turned with no clock begun, it says it could have got to whoever
+            // that was from where it stood; and so it may, by a way the coarse
+            // map lacks.)
+            let off = targets.iter().find(|t| was_after == Some(t.0));
+            if mob.stuck.is_none()
+                && off.is_some_and(|(_, at)| gets_to(&terrain, was_at, *at, speed, start))
+            {
+                report.looked = 1;
+                return Ok(report);
+            }
+            h.since_turned.get_or_insert(0);
         }
         let Some(h) = hold.as_mut() else {
             if wiles == Wiles::All {
@@ -927,14 +1063,17 @@ fn fight(u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<Kee
         }
         if mob.held_by_ground && h.by_ground.is_none() {
             h.by_ground = Some((tick, 0));
-            report.by_ground += u64::from(!h.shut_in);
+            report.by_ground += 1;
         }
         h.still += u32::from(still);
         // Whether it can get to one of them after all, by a closer look: to
         // the place they are kept, wherever a trick has them.
-        let looked_again = |mob: &Entity| {
+        let another_would = |mob: &Entity| {
             away.iter()
                 .any(|a| gets_to(&terrain, mob.pos, a.at, speed, start))
+        };
+        let looked_again = |mob: &Entity| {
+            another_would(mob)
                 || Places::flood(&terrain, mob.pos, start, Places::FINE)
                     .is_some_and(|fine| away.iter().any(|a| fine.within(a.at, reach + FINE_MARGIN)))
         };
@@ -960,15 +1099,37 @@ fn fight(u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<Kee
         if own_place || mob.stuck.is_some() {
             clock = mob.stuck;
         }
+        // So may one whose step at them counts toward its free second: it says
+        // the whole way is open.
+        let clear = own_place && mob.clean_since.is_some();
+        if clear && !was_clear && another_would(&mob) {
+            report.looked = 1;
+            return Ok(report);
+        }
+        was_clear = clear;
         h.again += u32::from(came_free);
         // (One held again at once has found nothing. Where a clock that begins
-        // again counts for something it is looked into all the same.)
-        let look = came_free && !h.shut_in && (mob.stuck.is_none() || h.beyond);
-        if look && looked_again(&mob) {
+        // again counts for something it is looked into all the same. With
+        // somebody shut in by solids it comes free at every corner of them,
+        // and the finer map is not drawn for each.)
+        let look = came_free && (mob.stuck.is_none() || h.beyond || h.shut_in);
+        if look && (another_would(&mob) || !h.shut_in && looked_again(&mob)) {
             report.looked = 1;
             return Ok(report);
         }
         h.shut_in |= look && only_solids_between(&mob);
+        // (Let go since there is a way round what is in its way, where the
+        // ground stops whoever takes it: that is what is between them, and it
+        // has not met it.)
+        if came_free && mob.stuck.is_none() {
+            let round = |a: &Away| {
+                mob.target == Some(a.id)
+                    && sent_at(&terrain, mob.pos, a.at, speed, start) == Sent::ByGround
+            };
+            if away.iter().any(round) {
+                h.walled = 0;
+            }
+        }
         let what = |h: &Hold, mob: &Entity, trick: Option<(u64, Trick)>| {
             format!(
                 "tick {tick}, {h:?}, {trick:?}: the mob ({speed} m/s) at {:?} ({:?}) after {:?}, \
@@ -979,22 +1140,14 @@ fn fight(u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<Kee
         // Down in the open, standing in its reach until it swings, or beside
         // it while it is stunned, they may strike it as anybody may. (Not one
         // that evaded when they came down, until they have been there a while,
-        // in one place in the open or another; of a mob running round the end
-        // of a wall at somebody shut in, no more is asked than that it is no
-        // worse off than anywhere.)
+        // in one place in the open or another.)
         let fair = tricked(trick, &mob)
             && match trick {
-                Some((_, Trick::Down { evading, .. })) => {
-                    h.shut_in || !evading || down_for > RECENT_TICKS
-                }
+                Some((_, Trick::Down { evading, .. })) => !evading || down_for > RECENT_TICKS,
                 Some((_, Trick::Touch { until_swung, .. })) => until_swung || frozen,
                 Some((_, what @ Trick::Dance { .. })) => frozen && what.elsewhere(),
                 None => false,
             };
-        // Nor is more asked of one that can take no step, with nothing but
-        // solids between: whether it would find a way round them nobody can
-        // say till it is on its feet again.
-        let fair = fair || still && mob.stuck.is_none() && only_solids_between(&mob);
         if !mob.is_evading(now) {
             if !fair {
                 h.open += 1;
@@ -1003,11 +1156,14 @@ fn fight(u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<Kee
                 if let Some((_, open)) = h.by_ground.as_mut() {
                     *open += 1;
                 }
+                if let Some(open) = h.since_turned.as_mut() {
+                    *open += 1;
+                }
+                h.walled += u32::from(own_place && solids_alone());
                 let broken = |h: &Hold| {
-                    let strict = h
-                        .by_ground
-                        .filter(|_| !h.shut_in)
-                        .is_some_and(|(_, open)| open > GRACE_TICKS);
+                    let strict = h.by_ground.is_some_and(|(_, open)| open > GRACE_TICKS)
+                        || h.since_turned.is_some_and(|open| open > GRACE_TICKS)
+                        || h.walled > GRACE_TICKS;
                     h.open > h.worth(speed) || strict
                 };
                 h.shut_in |= broken(h) && only_solids_between(&mob);
@@ -1201,7 +1357,7 @@ mod tests {
         for asked in FOUND {
             let bytes = unhex(asked);
             let mut input = arbitrary::Unstructured::new(&bytes);
-            let r = super::fight(&mut input, Wiles::Taunts).unwrap();
+            let r = super::fight(&mut input, Wiles::Taunts, false).unwrap();
             assert_eq!((r.fights, r.gave_up), (1, 1), "{r:?}");
             // (All told, however many holds it was.)
             assert!(r.open <= u64::from(super::GRACE_TICKS), "{r:?}");
@@ -1218,6 +1374,99 @@ mod tests {
                     .and_then(|h| u8::from_str_radix(h, 16).ok())
             })
             .collect()
+    }
+
+    /// What a mob says of the way to somebody (`Entity::kept_from`) beside what
+    /// mobs do that are sent down it: where it says nothing keeps it from them,
+    /// next to every one gets there. (Over 40,000 grounds, four ways in ten
+    /// thousand ended at something low: a stone on a slope whose top is a step
+    /// up from where the mob touches it and a hair more from a hand further on,
+    /// or a slab there is only just room under. It stands there held by its own
+    /// steps, and evades as any held mob does. Some thirty were stopped by the
+    /// ground, beside the line or just short of a strike.) `PD_SOAK_WAYS=<n>`
+    /// looks at more grounds.
+    #[test]
+    fn a_way_found_is_a_way_taken() {
+        use super::*;
+        const EVERY_DAY: usize = 400;
+        let grounds = std::env::var("PD_SOAK_WAYS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(EVERY_DAY, |asked| asked.max(EVERY_DAY));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5741_5953);
+        let start = Instant::now();
+        // How many got there, were stopped by the ground, and by solids: where
+        // it says there is a way, and where it says there is none.
+        let mut fared = [[0u32; 3]; 2];
+        for i in 0..grounds {
+            let mut buf = vec![0u8; 900];
+            rng.fill_bytes(&mut buf);
+            let mut u = arbitrary::Unstructured::new(&buf);
+            let Ok(ways) = ways_on_a_ground(&mut u, i % 8 == 5) else {
+                continue;
+            };
+            let Some((terrain, ways)) = ways else {
+                continue;
+            };
+            for (from, to) in ways {
+                let mut mob = Entity::from_spawn(0, from, template(2.5, 10.0), start);
+                mob.target = Some(PLAYERS[0]);
+                mob.transition(EnemyState::Chase, start);
+                let kept = mob.kept_from(&terrain, to);
+                for speed in [1.5f32, 4.5] {
+                    let how = sent_at(&terrain, from, to, speed, start) as usize;
+                    fared[usize::from(kept)][how] += 1;
+                }
+            }
+        }
+        println!("a way: {:?}; none: {:?}", fared[0], fared[1]);
+        let [there, by_ground, by_solids] = fared[0];
+        let all = there + by_ground + by_solids;
+        assert!(
+            all > 1_000 && fared[1].iter().sum::<u32>() > 1_000,
+            "{fared:?}"
+        );
+        assert!(by_solids * 1_000 <= 3 * all, "{fared:?}");
+        assert!(by_ground * 1_000 <= 8 * all, "{fared:?}");
+        // (And most of those it is said to be kept from it does not get to: the
+        // rest it finds its way round to, along a wall.)
+        assert!(fared[1][0] * 4 < fared[1].iter().sum::<u32>(), "{fared:?}");
+    }
+
+    /// A random ground as the fights have them, and a few ways on it: from
+    /// where a mob may stand to where a player may.
+    #[allow(clippy::type_complexity)]
+    fn ways_on_a_ground(
+        u: &mut arbitrary::Unstructured,
+        walled: bool,
+    ) -> arbitrary::Result<Option<(super::Terrain, Vec<(super::Vec3f, super::Vec3f)>)>> {
+        use super::*;
+        let terrain = draw_ground(u)?;
+        if terrain.grid_size() as f32 * terrain.cell_size() > MAX_EXTENT {
+            return Ok(None);
+        }
+        let terrain = with_perches(u, terrain)?;
+        let mut terrain = with_deck(u, terrain)?;
+        if walled {
+            terrain = with_wall(u, terrain)?;
+        }
+        let mut ways = Vec::new();
+        for _ in 0..10 {
+            let (x, z) = draw_on_plate(u, &terrain)?;
+            let y = terrain.ground(x, z);
+            let from = terrain.obstacles().place(&terrain, Vec3f { x, y, z });
+            let to = draw_player(u, &terrain)?;
+            let stands = terrain.on_plate(from.x, from.z)
+                && !in_swimming_depth(&terrain, from)
+                && terrain
+                    .obstacles()
+                    .is_free_at(P2::of(from), BODY_RADIUS, Span::on_foot(from.y));
+            // (Not in its reach yet, and well inside its leash.)
+            if stands && from.xz_distance_to(to) > 2.0 && from.distance_to(to) < 24.0 {
+                ways.push((from, to));
+            }
+        }
+        Ok(Some((terrain, ways)))
     }
 
     /// Random fights (above) with a mob that can never get to the people it

@@ -50,10 +50,14 @@ perch to kill from: a mob that neither reaches its target nor gives up.
 worth. Where the mob can ever get to is mapped first, by a flood of its own
 steps; the players are kept out of reach of all of it (on tops, in the water,
 over a cliff, behind a wall) and never stand still for long. From the first
-tick the mob is held, their blows land for one second in all, and it goes
-home (somebody on the ground is worth as long again as it takes the mob to
-come nearer to them: it runs at them in the open until the last gap turns out
-too narrow). A failure there is a place to kill from by moving about in it.
+tick the mob is held, or is turned aside on its way to somebody up on a thing,
+or is turned off one of them onto the other, their blows land for one second in
+all, whatever they do to it, until it has swung at one of them or had one in the
+open to run at for a second, and it goes home. (Those signs are the soak's own:
+a mob whose clock never started was passed over when it went by that alone. What
+is left to a mob on its way over ground that has not stopped it yet is in the
+soak's header.) A fight in which a closer look finds the mob a way to one of them
+is passed over, and counted. A failure there is a place to kill from.
 
 `vehicle_voyage` goes where a vehicle is summoned, boarded, flown and ended
 (`tick/vehicles.rs`, `vehicles.rs`) and holds every tick to the rules of a

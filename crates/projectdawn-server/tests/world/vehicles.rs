@@ -100,6 +100,21 @@ pub(crate) fn beat(clients: &mut [&mut WorldClient]) {
     }
 }
 
+/// Do `work` with every one of `clients` kept up meanwhile: making an account hashes a
+/// password, which on a loaded machine can outlast those ten seconds.
+pub(crate) async fn kept_up<T>(
+    clients: &mut [&mut WorldClient],
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return done,
+            () = tokio::time::sleep(Duration::from_millis(250)) => beat(clients),
+        }
+    }
+}
+
 /// Steer along `dir` for `ticks` Moves, then a zero Move.
 pub(crate) async fn steer(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: u32) {
     for _ in 0..ticks {

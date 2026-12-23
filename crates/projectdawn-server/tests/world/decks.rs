@@ -183,8 +183,7 @@ async fn a_passenger_walks_the_deck_while_the_ship_flies() {
     // Parked: forward along the starboard side, past the cabin. Twelve ticks at a run are
     // three metres.
     walk_under_way((&mut p, &mut pseq), FORWARD, (&mut a, &mut aseq), ZERO, 12).await;
-    c.send_heartbeat();
-    tick_one(&mut c.client, &mut c.transport);
+    beat(&mut [&mut a, &mut c]);
     let (on, parked, _) = deck_place_now(&mut p, p_char_id).await;
     assert!(
         on == vid && (parked.x - DECK_END.0).abs() < 0.02 && (parked.y - FLOOR).abs() < 1e-3,
@@ -204,7 +203,9 @@ async fn a_passenger_walks_the_deck_while_the_ship_flies() {
         y: 0.7,
         z: -0.7,
     };
+    beat(&mut [&mut p, &mut c]);
     walk_under_way((&mut p, &mut pseq), AFT, (&mut a, &mut aseq), up_and_on, 6).await;
+    beat(&mut [&mut p, &mut c]);
     let (now, _) = vehicle_position_now(&mut a, vid).await;
     assert!(
         now.y - before.y > 2.0 && before.z - now.z > 2.0,
@@ -218,6 +219,7 @@ async fn a_passenger_walks_the_deck_while_the_ship_flies() {
         "a metre and a half back, and carried nowhere by the climb: {parked:?} to {back:?}"
     );
     // Holding still under way: not a millimetre.
+    beat(&mut [&mut a, &mut c]);
     walk_under_way(
         (&mut p, &mut pseq),
         ZERO,
@@ -226,6 +228,7 @@ async fn a_passenger_walks_the_deck_while_the_ship_flies() {
         20,
     )
     .await;
+    beat(&mut [&mut a, &mut c]);
     let (_, held, _) = deck_place_now(&mut p, p_char_id).await;
     assert!(
         near(held, back.x, back.y, back.z, 1e-4),
@@ -480,14 +483,15 @@ async fn a_newcomer_is_shown_who_is_on_the_deck_and_its_end_sets_them_down() {
     p.send_move_facing(pseq, ZERO, PI / 2.0);
     p.pump_for(Duration::from_millis(200)).await;
     let (_, stood, _) = deck_place_now(&mut p, p_char_id).await;
-    beat(&mut [&mut a, &mut c]);
 
-    let (n_session, n_char_id, _) =
-        provision_client(&h.auth_url, "deknewn", "Lateo", "Human", "Warrior").await;
-    set_char_pos(&h.db_url, n_char_id, BERTH.0 - 12.0, BERTH.1).await;
-    let n_token = request_world_token(&h.auth_url, &n_session, n_char_id).await;
-    beat(&mut [&mut a, &mut p, &mut c]);
-    let mut n = WorldClient::start(n_token, &n_session, n_char_id).await;
+    let arrives = async {
+        let (n_session, n_char_id, _) =
+            provision_client(&h.auth_url, "deknewn", "Lateo", "Human", "Warrior").await;
+        set_char_pos(&h.db_url, n_char_id, BERTH.0 - 12.0, BERTH.1).await;
+        let n_token = request_world_token(&h.auth_url, &n_session, n_char_id).await;
+        WorldClient::start(n_token, &n_session, n_char_id).await
+    };
+    let mut n = kept_up(&mut [&mut a, &mut p, &mut c], arrives).await;
     let mut aboard = [&mut a, &mut p, &mut c];
     let (msgs, ()) = tokio::join!(
         collect_system(&mut n, Duration::from_millis(1_000)),

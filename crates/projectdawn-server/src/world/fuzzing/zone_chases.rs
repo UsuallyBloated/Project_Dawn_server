@@ -406,6 +406,200 @@ fn a_mob_on_a_floor_of_the_zone_is_open_to_those_on_it() {
     );
 }
 
+/// The ticks a mob has to run up to what holds it, and to use its second there.
+const SETTLED: u32 = 300;
+
+/// How long two people have a mob in the open that can get to neither of them:
+/// the ticks after the first `SETTLED` of a minute and a half in which a blow
+/// of theirs lands. The one it is not after draws it off the other every
+/// `every` ticks. None, when it swung at one of them.
+///
+/// With `fair` it is asked every second or so whether the mob could have walked
+/// to one of them from where it had got to: none either, where it could, since
+/// theirs is a fight like any other.
+fn between_two(
+    terrain: &Terrain,
+    from: Vec3f,
+    speed: f32,
+    people: [Vec3f; 2],
+    every: u32,
+    fair: bool,
+) -> u32 {
+    // The furthest off anybody strikes from: a spell.
+    const SPELLS_REACH: f32 = 30.0;
+    let start = Instant::now();
+    let at = [(1u64, people[0]), (2, people[1])];
+    let mut mob = Entity::from_spawn(0, from, template(speed, 10.0), start);
+    for (id, _) in &at {
+        mob.threat.insert(*id, 10.0);
+    }
+    mob.target = Some(1);
+    mob.transition(EnemyState::Chase, start);
+    let mut open = 0;
+    for tick in 1..=1_800u32 {
+        let now = start + TICK_DT * tick;
+        let events = mob.tick_ai(&at, &[], &[], TICK_DT.as_secs_f32(), now, terrain);
+        if events.hit.is_some()
+            || (fair
+                && tick % 25 == 0
+                && people.iter().any(|&p| gets_to(terrain, mob.pos, speed, p)))
+        {
+            return 0;
+        }
+        if !matches!(mob.state, EnemyState::Chase | EnemyState::Attack) {
+            break;
+        }
+        if !mob.is_evading(now) {
+            let near = |p: &Vec3f| p.distance_to(mob.pos) <= SPELLS_REACH;
+            open += u32::from(tick > SETTLED && people.iter().any(near));
+            for (id, _) in &at {
+                mob.resent(*id, 10.0);
+                *mob.aggro.entry(*id).or_insert(0.0) += 10.0;
+            }
+        }
+        if tick % every == 0 {
+            let most = mob.threat.values().copied().fold(0.0f32, f32::max);
+            let other = if mob.target == Some(1) { 2 } else { 1 };
+            mob.threat.insert(other, most * 1.5 + 1.0);
+        }
+    }
+    open
+}
+
+/// Whether a mob sent from `from` after somebody who stands at `to` gets there.
+fn gets_to(terrain: &Terrain, from: Vec3f, speed: f32, to: Vec3f) -> bool {
+    let mut dice = StdRng::seed_from_u64(0);
+    chase(
+        terrain,
+        &|_, _| true,
+        from,
+        speed,
+        &[to],
+        Act::Stands,
+        &mut dice,
+    )
+    .there
+}
+
+/// On the zone's own ground, among its rocks and woods and walls, two people a
+/// mob gets to neither of have a second of blows of it and no more, wherever
+/// they stand and however they take turns.
+///
+/// (There were places all over the zone where they had it for as long as they
+/// liked: one of them on the ground, where the mob slid round a rock into a
+/// nook or to the edge of a cliff, and one on top of another rock. It looked
+/// for its way in lanes beside the line, and one of those led round the rock's
+/// other side. In 144,814 fights beside the zone's rocks there were 186 like
+/// that; 2026-12-23.) More on request: `PD_ZONE_FARMS=2000 cargo test --release
+/// two_people_out_of_reach -- --nocapture`, in other places than every day's
+/// with `PD_SOAK_SEED=7`.
+#[test]
+fn two_people_out_of_reach_have_one_second_of_a_mob() {
+    /// What may be left of its second by then, in ticks.
+    const LEFT: u32 = 10;
+    /// The places looked for round a mob, two of which make a fight.
+    const PLACES: usize = 5;
+    let terrain = crate::world::terrain::compiled()
+        .clone()
+        .with_obstacles(crate::world::obstacles::compiled().clone());
+    let solids = terrain.obstacles();
+    let map =
+        crate::world::roam_map::RoamMap::build_from(&terrain, &crate::world::roam::SETTLEMENTS);
+    let asked = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let homes = asked("PD_ZONE_FARMS").map_or(15, |n| n.max(15));
+    let mut rng = StdRng::seed_from_u64(asked("PD_SOAK_SEED").unwrap_or(20261223));
+    let (mut fights, mut fair, mut longest, mut wrong) = (0u32, 0u32, 0u32, Vec::new());
+    let mut fight = |from: Vec3f, speed: f32, people: [Vec3f; 2], every: u32| {
+        let mut open = between_two(&terrain, from, speed, people, every, false);
+        if open > LEFT {
+            open = between_two(&terrain, from, speed, people, every, true);
+            fair += u32::from(open == 0);
+        }
+        if open > LEFT {
+            wrong.push(format!(
+                "a mob from {from:?} at {speed} m/s, after {people:?} in turn, {every} ticks \
+                 each: open for {open} ticks after the first {SETTLED}"
+            ));
+        }
+        fights += 1;
+        longest = longest.max(open);
+        (fights, fair, longest, wrong.len())
+    };
+    let v = |x: f32, y: f32, z: f32| Vec3f { x, y, z };
+    // The place the mob was in the open for the longest, 2026-12-23: all of
+    // the minute and a half.
+    let (on_the_rock, behind_it) = (
+        v(-495.227, 134.858, -1066.378),
+        v(-478.628, 122.52, -1082.023),
+    );
+    let _ = fight(
+        v(-486.011, 123.567, -1074.95),
+        2.4,
+        [on_the_rock, behind_it],
+        45,
+    );
+    let mut looked = 0;
+    while looked < homes {
+        let (x, z) = (
+            rng.gen_range(-1900.0..1900.0f32),
+            rng.gen_range(-1900.0..1900.0f32),
+        );
+        let from = v(x, terrain.ground(x, z), z);
+        let free = |p: Vec3f| solids.is_free_at(P2::of(p), BODY_RADIUS, Span::on_foot(p.y));
+        if !map.roamable(x, z)
+            || terrain.float_height(x, z).is_some()
+            || !free(from)
+            || !among_solids(&terrain, x, z)
+        {
+            continue;
+        }
+        looked += 1;
+        let speed = [1.8f32, 2.4, 3.2, 3.6, 4.2, 4.5][rng.gen_range(0..6)];
+        // Places it does not get to: on the ground, on what stands there, or
+        // afloat.
+        let mut away: Vec<Vec3f> = Vec::new();
+        for _ in 0..40 {
+            let far = rng.gen_range(3.0..22.0f32);
+            let toward = rng.gen_range(0.0..std::f32::consts::TAU);
+            let (px, pz) = (x + toward.cos() * far, z + toward.sin() * far);
+            let ground = terrain.ground(px, pz);
+            let y = solids
+                .stand_top(P2::new(px, pz), ground + 12.0)
+                .filter(|_| rng.gen_bool(0.5))
+                .map_or(ground, |top| top.max(ground));
+            let to = v(px, terrain.float_height(px, pz).map_or(y, |f| f.max(y)), pz);
+            if terrain.on_plate(px, pz) && free(to) && !gets_to(&terrain, from, speed, to) {
+                away.push(to);
+            }
+            if away.len() == PLACES {
+                break;
+            }
+        }
+        for (i, &one) in away.iter().enumerate() {
+            for (k, &other) in away.iter().enumerate() {
+                let every = [10u32, 20, 30, 45, 70, 110][rng.gen_range(0..6)];
+                if i != k {
+                    let so_far = fight(from, speed, [one, other], every);
+                    if so_far.0 % 10_000 == 0 {
+                        println!("(fights, fair, longest, wrong) so far: {so_far:?}");
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "{homes} mobs, {fights} fights, {fair} of them like any other; open for {longest} ticks \
+         at the longest after the first {SETTLED}"
+    );
+    assert!(fights > 30, "{fights} fights");
+    assert!(
+        wrong.is_empty(),
+        "{} of {fights}:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(12)].join("\n")
+    );
+}
+
 /// Whether there are solids to go round within twelve metres of a point: six
 /// or more of the spots a metre and a half apart there have no room to stand.
 fn among_solids(terrain: &Terrain, x: f32, z: f32) -> bool {

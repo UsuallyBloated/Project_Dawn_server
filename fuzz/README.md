@@ -15,7 +15,6 @@ went down for everyone).
 | `walk` | A small ground with solids on it, half the time partly under water, and a GM stood there, then ticks of the real movement step and the breath step under Moves, silences, flight, flings, deaths and dropped links. |
 | `mob_chase` | A small ground with solids, water and a tall perch or two, a wounded mob set on a player who stands on the ground or on a top, then ticks of the mob's real AI step. |
 | `mob_keep_away` | The same grounds with a wide deck to walk under, and one or two players kept to places the mob can never reach them in, on the move and striking whenever a blow would land. |
-| `vehicle_voyage` | A basin round a town with solids and sometimes a lake, four players with a vehicle's deed each, then ticks of the real vehicle steps while they summon, board, steer into and over things, change seats, get off, are hurt, die, quit, lose their deeds and are ported. |
 
 The first two look for panics in the message handler, which only queues most
 intents. `bank_sitting` goes where a bank intent is applied
@@ -58,19 +57,6 @@ a mob whose clock never started was passed over when it went by that alone. What
 is left to a mob on its way over ground that has not stopped it yet is in the
 soak's header.) A fight in which a closer look finds the mob a way to one of them
 is passed over, and counted. A failure there is a place to kill from.
-
-`vehicle_voyage` goes where a vehicle is summoned, boarded, flown and ended
-(`tick/vehicles.rs`, `vehicles.rs`) and holds every tick to the rules of a
-vehicle: its hull inside the zone, out of every solid and between its floor
-and its ceiling, moved no further than its kind's speed through nothing
-solid; seats and bodies agreeing; a seat taken only by the living, on the
-ground, out of a fight, within reach along a clear run; whoever leaves one
-set down on bare ground a foot reaches, unhurt unless they let their own deed
-go in the air; and nothing done from a seat that a seat refuses. A failure
-there is a way through a wall or out of the zone, a seat taken to leave a
-fight, or a body left where no foot reaches. `PD_SOAK_TRACE=1` with
-`PD_SOAK_VOYAGE_HEX=<bytes>` on the seeded test prints one voyage tick by
-tick.
 
 The entry points are `crates/projectdawn-server/src/world/fuzzing.rs` and the
 files under `world/fuzzing/`, built only with the server's `fuzzing` feature,

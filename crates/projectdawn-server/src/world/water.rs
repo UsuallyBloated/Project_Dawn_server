@@ -351,6 +351,19 @@ fn inside_polygon(poly: &[[f32; 2]], x: f32, z: f32) -> bool {
     inside
 }
 
+/// How far (x, z) is from the line between two points.
+fn off_line(a: [f32; 2], b: [f32; 2], x: f32, z: f32) -> f32 {
+    let (abx, abz) = (b[0] - a[0], b[1] - a[1]);
+    let len_sq = abx * abx + abz * abz;
+    let t = if len_sq > 0.0 {
+        (((x - a[0]) * abx + (z - a[1]) * abz) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (dx, dz) = (x - (a[0] + abx * t), z - (a[1] + abz * t));
+    (dx * dx + dz * dz).sqrt()
+}
+
 #[derive(Deserialize)]
 struct Parsed {
     #[serde(default)]
@@ -468,6 +481,34 @@ impl Waters {
                 .find(|s| ground < s.level && s.contains(x, z))
                 .map(|s| s.level)
         })
+    }
+
+    /// Whether any water comes within `r` of (x, z): a river's or a lake's
+    /// reach, or a sea's outline. Where none does, every point within `r` is
+    /// dry whatever the ground is, so somebody with many points to ask about
+    /// asks this once for all of them (a river's line is a hundred stretches
+    /// long, and `level_over` measures to each). A point or an `r` that is not
+    /// a number is told there may be.
+    pub fn near(&self, x: f32, z: f32, r: f32) -> bool {
+        if !(x.is_finite() && z.is_finite() && r.is_finite()) {
+            return true;
+        }
+        let far = |dx: f32, dz: f32| (dx * dx + dz * dz).sqrt();
+        self.rivers.iter().any(|river| {
+            let reach = river.width * 0.5 * RIVER_REACH + r;
+            river
+                .points
+                .windows(2)
+                .any(|pair| off_line(pair[0].at, pair[1].at, x, z) <= reach)
+        }) || self
+            .list
+            .iter()
+            .any(|w| far(x - w.center[0], z - w.center[1]) <= w.radius * WATER_REACH + r)
+            || self.seas.iter().any(|s| {
+                let n = s.outline.len();
+                s.contains(x, z)
+                    || (0..n).any(|i| off_line(s.outline[i], s.outline[(i + 1) % n], x, z) <= r)
+            })
     }
 
     /// Whether (x, z) is in a sea's open water: inside a sea's outline and
@@ -597,6 +638,50 @@ mod tests {
         assert!(w.in_open_sea(50.0, 80.0));
         assert!(!w.in_open_sea(150.0, 80.0), "open water is inside the sea");
         assert!(!w.in_open_sea(50.0, f32::NAN));
+    }
+
+    /// Where `near` says no water comes, there is none, on the zone's own
+    /// waters: every point within that far is dry, on the lowest ground there
+    /// is. And it says so over most of the zone, or nobody would ask it.
+    #[test]
+    fn no_water_near_is_no_water_anywhere_near() {
+        use rand::{Rng, SeedableRng};
+        let w = compiled();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(20261222);
+        let (mut dry, mut wet, mut missed) = (0, 0, 0);
+        for _ in 0..3_000 {
+            let (x, z) = (
+                rng.gen_range(-2000.0..2000.0f32),
+                rng.gen_range(-2000.0..2000.0f32),
+            );
+            let r = rng.gen_range(0.0..40.0f32);
+            let near = w.near(x, z, r);
+            // The edge of the circle, where a reach left out would show, and
+            // its inside.
+            let any = (0..48).any(|k| {
+                let (sin, cos) = (k as f32 / 32.0 * std::f32::consts::TAU).sin_cos();
+                let off = if k < 32 {
+                    r
+                } else {
+                    r * rng.gen_range(0.0..1.0f32)
+                };
+                w.level_over(x + cos * off, z + sin * off, -1_000.0)
+                    .is_some()
+            });
+            if near {
+                wet += 1;
+                missed += usize::from(!any);
+            } else {
+                dry += 1;
+                assert!(!any, "water within {r} m of ({x}, {z})");
+            }
+        }
+        assert!(dry > 1_500 && wet > 200, "{dry} dry, {wet} near water");
+        assert!(missed * 10 < wet, "{missed} of {wet} near nothing");
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert!(w.near(bad, 0.0, 1.0) && w.near(0.0, bad, 1.0) && w.near(0.0, 0.0, bad));
+        }
+        assert!(!Waters::empty().near(0.0, 0.0, 40.0));
     }
 
     #[test]

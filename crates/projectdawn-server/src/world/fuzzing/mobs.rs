@@ -92,7 +92,10 @@ pub(super) fn template(speed: f32, aggro: f32) -> MobTemplate {
 /// Where a player stands: at a random spot, on the ground or on the highest
 /// top over it (as a player who climbed there would), set clear of solids as
 /// a login is; afloat at the floating height over swimming depth.
-fn draw_player(u: &mut arbitrary::Unstructured, terrain: &Terrain) -> arbitrary::Result<Vec3f> {
+pub(super) fn draw_player(
+    u: &mut arbitrary::Unstructured,
+    terrain: &Terrain,
+) -> arbitrary::Result<Vec3f> {
     let (x, z) = draw_on_plate(u, terrain)?;
     let high = u.ratio(1u8, 2u8)?;
     let asked = Vec3f {
@@ -110,7 +113,7 @@ fn draw_player(u: &mut arbitrary::Unstructured, terrain: &Terrain) -> arbitrary:
 }
 
 /// A point on the plate, at least a body's width in from its edge.
-fn draw_on_plate(
+pub(super) fn draw_on_plate(
     u: &mut arbitrary::Unstructured,
     terrain: &Terrain,
 ) -> arbitrary::Result<(f32, f32)> {
@@ -128,7 +131,10 @@ fn draw_on_plate(
 /// them (its reach is 1.8 m) and cannot climb, the crates and roofs that every
 /// solid's being a floor made of the zone's scenery (2026-12-11). The player
 /// soak's grounds stop at 1.6 m, which a mob reaches from beside.
-fn with_perches(u: &mut arbitrary::Unstructured, terrain: Terrain) -> arbitrary::Result<Terrain> {
+pub(super) fn with_perches(
+    u: &mut arbitrary::Unstructured,
+    terrain: Terrain,
+) -> arbitrary::Result<Terrain> {
     let obstacles = terrain.obstacles();
     let mut prisms: Vec<Prism> = (0..obstacles.len())
         .filter_map(|i| obstacles.prism(i))
@@ -153,7 +159,7 @@ fn with_perches(u: &mut arbitrary::Unstructured, terrain: Terrain) -> arbitrary:
 }
 
 /// Whether a land mob's feet at `pos` are in swimming depth.
-fn in_swimming_depth(terrain: &Terrain, pos: Vec3f) -> bool {
+pub(super) fn in_swimming_depth(terrain: &Terrain, pos: Vec3f) -> bool {
     terrain
         .float_height(pos.x, pos.z)
         .is_some_and(|float| pos.y <= float + 0.05)

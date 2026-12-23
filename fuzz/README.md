@@ -14,6 +14,7 @@ went down for everyone).
 | `bank_sitting` | A character at the banker (bags, hand, both vaults) and a run of moves, destroys and bank intents, through the real item-vault step. |
 | `walk` | A small ground with solids on it, half the time partly under water, and a GM stood there, then ticks of the real movement step and the breath step under Moves, silences, flight, flings, deaths and dropped links. |
 | `mob_chase` | A small ground with solids, water and a tall perch or two, a wounded mob set on a player who stands on the ground or on a top, then ticks of the mob's real AI step. |
+| `mob_keep_away` | The same grounds with a wide deck to walk under, and one or two players kept to places the mob can never reach them in, on the move and striking whenever a blow would land. |
 | `vehicle_voyage` | A basin round a town with solids and sometimes a lake, four players with a vehicle's deed each, then ticks of the real vehicle steps while they summon, board, steer into and over things, change seats, get off, are hurt, die, quit, lose their deeds and are ported. |
 
 The first two look for panics in the message handler, which only queues most
@@ -41,6 +42,15 @@ every solid and every water it cannot wade, on a floor it stepped onto,
 swinging only within reach; a chase it cannot finish ends within the stuck
 clock's bound, and a walk home ends at home, healed. A failure there is a
 perch to kill from: a mob that neither reaches its target nor gives up.
+
+`mob_keep_away` holds the same step to what a place out of a mob's reach is
+worth. Where the mob can ever get to is mapped first, by a flood of its own
+steps; the players are kept out of reach of all of it (on tops, in the water,
+over a cliff, behind a wall) and never stand still for long. From the first
+tick the mob is held, their blows land for one second in all, and it goes
+home (somebody on the ground is worth as long again as it takes the mob to
+come nearer to them: it runs at them in the open until the last gap turns out
+too narrow). A failure there is a place to kill from by moving about in it.
 
 `vehicle_voyage` goes where a vehicle is summoned, boarded, flown and ended
 (`tick/vehicles.rs`, `vehicles.rs`) and holds every tick to the rules of a

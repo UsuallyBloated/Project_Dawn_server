@@ -45,6 +45,9 @@ pub const DECK_EPS: f32 = 0.02;
 /// The longest piece `walks_to` takes along its line: a twentieth of the zone's
 /// 10 m cell, so no face is stepped over between two pieces.
 pub const WALK_PIECE: f32 = 0.5;
+/// The longest piece `walk_reaches` takes along its line: short enough that a
+/// piece climbs no more than one tread of a stair.
+pub const REACH_PIECE: f32 = 0.25;
 /// A sight line this far under the ground still sees, so a cast along flat
 /// ground never fails on rounding.
 pub const LOS_TOLERANCE: f32 = 0.01;
@@ -522,6 +525,50 @@ impl Terrain {
             }
         };
         (0..pieces).all(|k| self.slope_ok(at(k), at(k + 1)))
+    }
+
+    /// Whether a land creature on foot at `from`, walking straight at `goal`,
+    /// comes within `reach` of it: in pieces no longer than `REACH_PIECE`,
+    /// each a step `foot_step_ok` takes onto its footing there (a stair is
+    /// climbed, a bridge walked over), none of them into swimming depth.
+    /// Solids in the way are not asked about: a walker goes round those. What
+    /// asks is a mob that has been held, of the target it is after
+    /// (`Entity::cut_off_from`). Not finite: never.
+    pub fn walk_reaches(&self, from: Vec3f, goal: Vec3f, reach: f32) -> bool {
+        let len = from.xz_distance_to(goal);
+        if !(len.is_finite() && from.y.is_finite() && goal.y.is_finite()) {
+            return false;
+        }
+        let pieces = ((len / REACH_PIECE).ceil() as usize).max(1);
+        // Asked once for the whole walk: most have no water near them.
+        let wet = self.waters.near(
+            (from.x + goal.x) * 0.5,
+            (from.z + goal.z) * 0.5,
+            len * 0.5 + REACH_PIECE,
+        );
+        let mut at = from;
+        for k in 1..=pieces {
+            if at.distance_to(goal) <= reach {
+                return true;
+            }
+            let s = k as f32 / pieces as f32;
+            let to = Vec3f {
+                x: from.x + (goal.x - from.x) * s,
+                y: at.y,
+                z: from.z + (goal.z - from.z) * s,
+            };
+            let footed = self.footing(at, to);
+            let deep = wet
+                && self.float_height(to.x, to.z).is_some_and(|float| {
+                    let on_a_top = self.deck_at(footed.x, footed.z, footed.y).is_some();
+                    !(on_a_top && footed.y > float)
+                });
+            if deep || !self.foot_step_ok(at, to) {
+                return false;
+            }
+            at = footed;
+        }
+        at.distance_to(goal) <= reach
     }
 
     /// The slope of the ground under a point, as (dh/dx, dh/dz): the plane of

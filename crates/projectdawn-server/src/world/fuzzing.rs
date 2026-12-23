@@ -28,8 +28,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod keep_away;
+pub use keep_away::{mob_keep_away, KeepAwayReport};
 mod mobs;
 pub use mobs::{mob_chase, ChaseReport};
+#[cfg(test)]
+mod zone_chases;
 
 const CLIENT: renet::ClientId = 1;
 

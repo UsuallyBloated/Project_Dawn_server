@@ -140,6 +140,8 @@ const EPS: f32 = 1e-3;
 /// 0.6 after the longest fall there is aboard (a jump, 1.2 m, off the highest
 /// thing stood on, `fall::SAFE_DROP` over the floor).
 const DECK_FALL_TICK: f32 = 0.7;
+/// How high a jump rises over where it began, m (7 m/s against 20 m/s2).
+const JUMP_RISE: f32 = 1.225;
 /// How much higher than a tick's reach a step may lift a hull (the vehicle
 /// rule's own slack for ground read on a slope), metres.
 const RISE: f32 = 0.05;
@@ -360,6 +362,9 @@ pub struct VoyageReport {
     pub deck_held: u64,
     pub on_a_top: u64,
     pub deck_jumps: u64,
+    /// Ticks a body on a deck was put out of the side of something it came
+    /// down beside (further sideways than it asked to go).
+    pub put_aside: u64,
     /// Ticks a deck carried as many as it may, and ticks someone sat on one.
     pub full_decks: u64,
     pub sat_on_deck: u64,
@@ -416,6 +421,7 @@ impl VoyageReport {
         self.deck_held += o.deck_held;
         self.on_a_top += o.on_a_top;
         self.deck_jumps += o.deck_jumps;
+        self.put_aside += o.put_aside;
         self.full_decks += o.full_decks;
         self.sat_on_deck += o.sat_on_deck;
         self.misframed += o.misframed;
@@ -992,7 +998,10 @@ fn outline_gap(corners: &[P2], x: f32, z: f32) -> f32 {
 /// in anything that stands there (what it may stand on stops it only from
 /// more than a step below its top on foot, or from under its top in the air,
 /// where what was a step up from the floor it jumped off is still none;
-/// anything else stops it at every height its head reaches).
+/// anything else stops it at every height its head reaches); and on its feet
+/// it stands on something (the deck's floor, or the top of a thing that is
+/// stood on and that some part of it is over), and is not down in a top its
+/// middle is over.
 fn wrong_on_deck(kind: &VehicleKind, deck: &Deck, body: &OnDeck) -> Option<String> {
     let (x, y, z) = (body.pos.x, body.pos.y, body.pos.z);
     let edge = -outline_gap(&deck.outline, x, z);
@@ -1022,6 +1031,21 @@ fn wrong_on_deck(kind: &VehicleKind, deck: &Deck, body: &OnDeck) -> Option<Strin
                 "{gap:.4} m off something from {} to {} that stands there",
                 p.base, p.top
             ));
+        }
+    }
+    if !v.airborne {
+        let stood_on = || deck.standing().filter(|p| p.flags & FLAG_STAND != 0);
+        let on_floor = (y - deck.floor).abs() <= 2e-3;
+        let on_a_top = stood_on()
+            .any(|p| (y - p.top).abs() <= 2e-3 && outline_gap(&p.corners, x, z) < BODY_RADIUS);
+        if !on_floor && !on_a_top {
+            return Some("on its feet with nothing under them".into());
+        }
+        let sunk = stood_on().find(|p| {
+            outline_gap(&p.corners, x, z) <= -1e-3 && p.top <= y + STEP_UP && y < p.top - 2e-3
+        });
+        if let Some(p) = sunk {
+            return Some(format!("down in a top at {} its middle is over", p.top));
         }
     }
     None
@@ -1268,6 +1292,8 @@ struct Voyage {
     /// has stood empty.
     hurt_at: [Option<u32>; N],
     changed_at: [Option<u32>; N],
+    /// The height each body in the air on a deck left its footing at.
+    left_at: [Option<f32>; N],
     empty_at: HashMap<EntityId, u32>,
     report: VoyageReport,
 }
@@ -2540,6 +2566,13 @@ impl Voyage {
                     let was = mid_c
                         .get(&cid)
                         .filter(|c| c.aboard == Some((a.vehicle, ON_DECK)));
+                    let who = WHO
+                        .iter()
+                        .position(|w| *w == cid)
+                        .expect("everyone in the soak is one of its players");
+                    if was.and_then(|c| c.deck).is_none() {
+                        self.left_at[who] = None;
+                    }
                     if let Some((mid, from)) = was.and_then(|c| Some((c, c.deck?))) {
                         let flat = (body.pos.x - from.pos.x).hypot(body.pos.z - from.pos.z);
                         let rise = body.pos.y - from.pos.y;
@@ -2548,12 +2581,44 @@ impl Voyage {
                         } else {
                             0.0
                         };
+                        // Unasked, a body goes sideways only out of the side
+                        // of a thing it was part-way onto and has come down
+                        // beside, and no further than its own radius.
+                        let reach = BODY_RADIUS + asked * PIECE_STRETCH;
+                        let put_out = rise < -EPS
+                            && deck.standing().any(|p| {
+                                p.flags & FLAG_STAND != 0
+                                    && p.top > from.pos.y + EPS
+                                    && outline_gap(&p.corners, from.pos.x, from.pos.z) < reach
+                            });
+                        let aside = if put_out { BODY_RADIUS } else { 0.0 };
                         assert!(
-                            flat <= asked * PIECE_STRETCH + EPS,
+                            flat <= asked * PIECE_STRETCH + aside + EPS,
                             "player {cid} went {flat:.3} m on a deck in a tick, asked for \
                              {asked:.3}, from {from:?} to {body:?}, {}",
                             self.what()
                         );
+                        if flat > asked * PIECE_STRETCH + EPS {
+                            self.report.put_aside += 1;
+                        }
+                        // The soak's own book of where a body in the air left
+                        // its footing: in the air, or come to stand again, it
+                        // is never more than a jump over there.
+                        if !from.vertical.airborne {
+                            self.left_at[who] = body.vertical.airborne.then_some(from.pos.y);
+                        }
+                        if let Some(left) = self.left_at[who] {
+                            assert!(
+                                body.pos.y <= left + JUMP_RISE + 2e-3,
+                                "player {cid} is {:.3} m over where it left its footing, more \
+                                 than a jump, at {body:?}, {}",
+                                body.pos.y - left,
+                                self.what()
+                            );
+                        }
+                        if !body.vertical.airborne {
+                            self.left_at[who] = None;
+                        }
                         // Up, a step. Down: a fall's worst tick; or, for a
                         // body on its feet before and after, the floor
                         // followed down as far as the ground's own rule
@@ -3800,6 +3865,7 @@ pub fn vehicle_voyage(data: &[u8]) -> VoyageReport {
         tarn,
         hurt_at: [None; N],
         changed_at: [None; N],
+        left_at: [None; N],
         empty_at: HashMap::new(),
         report: VoyageReport::default(),
     };

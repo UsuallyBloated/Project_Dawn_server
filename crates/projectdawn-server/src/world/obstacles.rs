@@ -615,6 +615,32 @@ impl Obstacles {
         best
     }
 
+    /// The highest top of a standable prism that any part of a body of
+    /// `radius` at `p` is over, no higher than `max_y`: what holds a body up
+    /// by its edge, where a rule keeps one up on a thing until no part of it
+    /// is over that thing (a deck's: `decks.rs`). "Over" is `is_free_at`'s
+    /// overlap (`FREE_SLACK` of it is none), so the two never disagree about
+    /// a body that only touches. `None` where there is none.
+    pub fn top_under(&self, p: P2, radius: f32, max_y: f32) -> Option<f32> {
+        if !(p.is_finite() && max_y.is_finite() && radius.is_finite()) {
+            return None;
+        }
+        let mut best: Option<f32> = None;
+        for i in self.walk_near(p, radius) {
+            let k = i as usize;
+            if self.flags[k] & FLAG_STAND == 0
+                || self.top[k] > max_y
+                || !self.blocks(i, p, radius - FREE_SLACK)
+            {
+                continue;
+            }
+            if best.is_none_or(|b| self.top[k] > b) {
+                best = Some(self.top[k]);
+            }
+        }
+        best
+    }
+
     /// The lowest underside of a walk prism over any part of a body of
     /// `radius` at `p`, whose underside is above `above`: the ceiling over
     /// the body (a jump stops under it, and a head never comes up into the

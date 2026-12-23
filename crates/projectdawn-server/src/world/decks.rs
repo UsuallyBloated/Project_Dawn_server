@@ -26,6 +26,13 @@
 //!   edge would jump sideways by its own radius.) So it walks over a gap
 //!   narrower than itself, and is never let down into one.
 //!
+//! On its feet a body stands on something: the deck's floor, or the top of a
+//! thing part of it is over. Its side may be over a top within a step above
+//! its feet (that is how a bench is walked onto); when it comes down past
+//! where that is still a step, with nothing under it to hold it up, the thing
+//! is a wall to it and it is put out of its side, by as far as it was into it
+//! and no further (`Deck::step`).
+//!
 //! The client takes the same step for its own body (its
 //! `scripts/deck_walk.gd`), held to this one by
 //! `data/deck_step_fixtures.txt` (`tools/check_deck_step.gd`).
@@ -55,12 +62,18 @@ pub const MAX_GANGWAY_OUT: f32 = 3.0;
 const WALL_THICK: f32 = 1.0;
 const WALL_UNDER: f32 = 1.0;
 const WALL_OVER: f32 = 100.0;
-/// How many times the height of an edge is halved toward (`edge_under`): a
-/// tick's fall is under 0.6 m, so ten leave it known to under a millimetre.
-const EDGE_HALVINGS: usize = 10;
+/// Two heights this near are one, m: a body a hair under a top's height is
+/// standing on it (the client's sums are not the server's).
+const LEVEL_EPS: f32 = 0.001;
 /// How finely the load check reads whether the deck lies inside the hull, m.
 const EDGE_SAMPLE: f32 = 0.05;
 const FLOOR_SAMPLE: f32 = 0.25;
+/// How near a reach (a step, a jump) the rise from one floor to a top beside
+/// it may not be, m. At the reach itself the answer turns on the last bit of
+/// a sum, and the client's sum is not the server's.
+const REACH_MARGIN: f32 = 0.01;
+/// Two things on a deck this near each other are stepped or jumped between.
+const BESIDE: f32 = 1.0;
 
 /// How high a jump rises over where it began, m.
 fn jump_rise() -> f32 {
@@ -341,6 +354,32 @@ impl Deck {
                 highest = highest.max(p.top);
             }
         }
+        // No top stands exactly a step or a jump over the floor, or over a
+        // top beside it.
+        let tops: Vec<Prism> = self
+            .standing()
+            .filter(|p| p.flags & FLAG_STAND != 0)
+            .collect();
+        let beside = |a: &Prism, b: &Prism| {
+            a.corners.iter().any(|c| depth_in(&b.corners, *c) > -BESIDE)
+                || b.corners.iter().any(|c| depth_in(&a.corners, *c) > -BESIDE)
+        };
+        for (i, a) in tops.iter().enumerate() {
+            let under = std::iter::once(self.floor)
+                .chain(tops[..i].iter().filter(|b| beside(a, b)).map(|b| b.top));
+            for other in under {
+                let rise = (a.top - other).abs();
+                for reach in [STEP_UP, jump_rise()] {
+                    if (rise - reach).abs() < REACH_MARGIN {
+                        return Err(format!(
+                            "a top at {} stands {rise:.3} m from a floor at {other}, too near \
+                             the reach of {reach} m to call",
+                            a.top
+                        ));
+                    }
+                }
+            }
+        }
         let head = highest + jump_rise() + BODY_HEIGHT;
         if !(head <= top) {
             return Err(format!(
@@ -469,6 +508,8 @@ impl Deck {
     /// steps up nothing, except that what it could have stepped onto where it
     /// jumped is no wall to it until it comes down past there: it may have been
     /// part-way over that when it jumped, and would be shoved out of its side.
+    /// (On a deck `from_y` is where the body left its footing, for as long as
+    /// it is in the air: `come_to` keeps it so.)
     fn span(vertical: &Vertical, y: f32) -> Span {
         if !vertical.airborne {
             Span::on_foot(y)
@@ -484,25 +525,19 @@ impl Deck {
 
     /// The height a body whose middle is at `p` stays up at when it would come
     /// down from `from` to `to` and part of it is over something in between:
-    /// that thing's top (found by halving, to under a millimetre).
-    fn edge_under(&self, vertical: &Vertical, p: P2, from: f32, to: f32) -> f32 {
-        let free = |y: f32| {
-            self.solids
-                .is_free_at(p, BODY_RADIUS, Self::span(vertical, y))
-        };
-        if !free(from) {
-            return from;
-        }
-        let (mut up, mut down) = (from, to);
-        for _ in 0..EDGE_HALVINGS {
-            let middle = (up + down) * 0.5;
-            if free(middle) {
-                up = middle;
-            } else {
-                down = middle;
-            }
-        }
-        up
+    /// the top of the highest such thing, where it has room standing there.
+    /// `None` when nothing under it holds it up (what it is against is
+    /// higher than it was).
+    ///
+    /// It stands on the top itself. (Asked as "the lowest height it fits at",
+    /// a body on its feet may be half a metre under a top it could step onto:
+    /// one run off a top half a metre to a run's reach high stood that far
+    /// under it, in the air beside it, until it took another step.)
+    fn edge_under(&self, p: P2, from: f32, to: f32) -> Option<f32> {
+        self.solids
+            .top_under(p, BODY_RADIUS, from + LEVEL_EPS)
+            .filter(|top| *top > to)
+            .filter(|top| self.solids.is_free_at(p, BODY_RADIUS, Span::on_foot(*top)))
     }
 
     /// Across the deck from `here` towards `want`, a body filling `span`:
@@ -536,8 +571,9 @@ impl Deck {
     ///
     /// Held here, whatever is asked: the body's circle stays inside the
     /// outline and out of everything on the deck its height meets; its feet
-    /// are never under the floor; its head never goes up into an underside; and
-    /// it comes down only where there is room for the whole of it.
+    /// are never under the floor; its head never goes up into an underside; it
+    /// comes down only where there is room for the whole of it; and on its
+    /// feet it stands on something.
     pub fn step(&self, body: &mut OnDeck, (dx, dz): (f32, f32), jump: bool, dt: f32) -> bool {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let (dx, dz) = if dx.is_finite() && dz.is_finite() {
@@ -551,8 +587,62 @@ impl Deck {
         if jumped {
             body.vertical = fall::jump(from.y);
         }
-        let span = Self::span(&body.vertical, from.y);
-        let mut to = self.walk(here, P2::new(from.x + dx, from.z + dz), span);
+        let start = body.vertical;
+        let span = Self::span(&start, from.y);
+        let to = self.walk(here, P2::new(from.x + dx, from.z + dz), span);
+        let (to, y, vertical) = self
+            .come_to(&start, from, to, dt)
+            .or_else(|(at, low)| {
+                // It would come down against the side of something it was
+                // part-way onto (a top within a step of where it stood, or of
+                // where it jumped from) with nothing under it to hold it up:
+                // that is a wall to it now, and it is put out of it, by as
+                // far as it was into it and no further than its own radius.
+                // (Left there, on its feet at the height it last had room
+                // at, it stood in the air beside the thing.)
+                let out = self.solids.pushed_clear_at(at, BODY_RADIUS, low);
+                let room = at.dist_to(out) <= BODY_RADIUS + FREE_SLACK
+                    && self.holds(out)
+                    && self.solids.is_free_at(out, BODY_RADIUS, low)
+                    && self.solids.is_free_at(out, BODY_RADIUS, span);
+                if room {
+                    self.come_to(&start, from, out, dt)
+                } else {
+                    Err((at, low))
+                }
+            })
+            // No room beside it either: it does not go across, and comes down
+            // where it is if it can.
+            .or_else(|_| self.come_to(&start, from, here, dt))
+            // Wedged (a gap under it narrower than itself, between something
+            // it was part-way onto and a wall): it stays as it is.
+            .unwrap_or((here, from.y, Vertical::default()));
+        body.pos = Vec3f {
+            x: to.x,
+            y,
+            z: to.z,
+        };
+        body.vertical = vertical;
+        jumped
+    }
+
+    /// The rest of a step, for a body that began it at `from` in the state
+    /// `start` and is now across the deck at `to`: up onto a top within a
+    /// step, down after one, or on with its jump or fall. Where it ends, how
+    /// high, and in what state; or, when it would come down where it has no
+    /// room and nothing under it holds it up, where that is and what it would
+    /// fill there.
+    fn come_to(
+        &self,
+        start: &Vertical,
+        from: Vec3f,
+        to: P2,
+        dt: f32,
+    ) -> Result<(P2, f32, Vertical), (P2, Span)> {
+        let here = P2::of(from);
+        let mut to = to;
+        let mut vertical = *start;
+        let span = Self::span(&vertical, from.y);
         let mut floor = self.floor_at(to, from.y + span.up);
         // A step up under something that hangs too low for the head is not
         // taken (`Terrain::head_meets_underside`).
@@ -565,16 +655,22 @@ impl Deck {
             to = here;
             floor = self.floor_at(here, from.y);
         }
+        // Where it left its footing, for a body in the air already.
+        let left_at = vertical.airborne.then_some(vertical.from_y);
         // (What a landing would cost is not read: nothing, on a deck.)
-        let (mut y, _) = fall::vertical_step(
-            &mut body.vertical,
-            from.y,
-            floor,
-            true,
-            here.dist_to(to),
-            dt,
-        );
-        if y > from.y && body.vertical.airborne {
+        let (mut y, _) =
+            fall::vertical_step(&mut vertical, from.y, floor, true, here.dist_to(to), dt);
+        // `fall.rs` raises `from_y` as a body rises, to measure its fall from
+        // the top of it. A fall here costs nothing, and `span` reads `from_y`
+        // as where the body left its footing: raised, the step it had there
+        // went up with it, half a metre over its feet at every height of a
+        // jump, so a jump mounted what stood a jump and a step up (1.7 m),
+        // and a body whose side alone had got over such a thing came to
+        // stand in the air beside it (the review of 2026-12-22).
+        if vertical.airborne {
+            vertical.from_y = left_at.unwrap_or(from.y);
+        }
+        if y > from.y && vertical.airborne {
             // Going up, the head stops under what hangs over it.
             if let Some(under) = self
                 .solids
@@ -582,24 +678,19 @@ impl Deck {
                 .filter(|under| y + BODY_HEIGHT > *under)
             {
                 y = (under - BODY_HEIGHT).max(from.y);
-                body.vertical.vy = body.vertical.vy.min(0.0);
+                vertical.vy = vertical.vy.min(0.0);
             }
         }
         if y < from.y {
-            // Part of it is still over what it stood on, or over what it is
-            // coming down beside: it stands on the edge of that.
-            let after = Self::span(&body.vertical, y);
+            let after = Self::span(&vertical, y);
             if !self.solids.is_free_at(to, BODY_RADIUS, after) {
-                y = self.edge_under(&body.vertical, to, from.y, y);
-                body.vertical = Vertical::default();
+                // Part of it is still over what it stood on, or over what it
+                // is coming down beside: it stands on the edge of that.
+                y = self.edge_under(to, from.y, y).ok_or((to, after))?;
+                vertical = Vertical::default();
             }
         }
-        body.pos = Vec3f {
-            x: to.x,
-            y,
-            z: to.z,
-        };
-        jumped
+        Ok((to, y, vertical))
     }
 }
 
@@ -708,6 +799,23 @@ posts = [[0.0, -4.4, 0.2, 1.0, 6.0]]
             body.pos,
             body.vertical
         );
+        assert!(
+            stands(deck, body),
+            "{what}: on its feet with nothing under them at {:?}",
+            body.pos
+        );
+    }
+
+    /// On its feet a body stands on something: the floor under its middle, or
+    /// the top of a thing part of it is over.
+    fn stands(deck: &Deck, body: &OnDeck) -> bool {
+        let (p, y) = (P2::of(body.pos), body.pos.y);
+        body.vertical.airborne
+            || (y - deck.floor_at(p, y + 1e-3)).abs() < 2e-3
+            || deck
+                .solids
+                .top_under(p, BODY_RADIUS, y + 1e-3)
+                .is_some_and(|top| (y - top).abs() < 2e-3)
     }
 
     /// Flat out every way for ten seconds, a body ends against the rail and
@@ -844,9 +952,9 @@ posts = [[0.0, -4.4, 0.2, 1.0, 6.0]]
     /// a body on its feet is set down a drop within the snap and what a
     /// floor's steepest slope falls over its step, and falls a longer one. So
     /// a body run off a top 0.8 m high is on the deck the tick it is clear of
-    /// it, and one walked off the same top falls beside it; either way it is
-    /// never lower than the top while any of it is over it, bar the step a
-    /// body on its feet may always be under a top (`STEP_UP`).
+    /// it, and one walked off the same top falls beside it; either way it
+    /// stands on the top while any of it is over it, and one that stops there
+    /// stays there.
     #[test]
     fn a_body_run_off_a_low_top_is_set_down_and_one_walked_off_it_falls() {
         const LOW_CRATE: &str = r#"
@@ -861,13 +969,13 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
         let (top, floor, edge) = (1.8, 1.0, -1.3);
         assert!(top - floor > STEP_UP && top - floor < fall::max_drop(STEP));
         // What both ways off must keep: nothing sideways it did not take, and
-        // over the crate, no lower than a step under its top.
+        // over the crate, on it.
         let over = |body: &OnDeck| body.pos.z - BODY_RADIUS < edge - 2.0 * FREE_SLACK;
         let held = |body: &OnDeck, what: &str| {
             sound(&deck, body, what);
             assert!(
-                !over(body) || body.pos.y >= top - STEP_UP - 1e-4,
-                "{what}: down in the crate at {:?}",
+                !over(body) || (body.pos.y - top).abs() < 2e-3,
+                "{what}: not on the crate while over it, at {:?}",
                 body.pos
             );
         };
@@ -902,6 +1010,19 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
             body.pos
         );
 
+        // One step off it and no more: its middle past the edge and its side
+        // still over the crate, it stands on the edge, at the top, for as
+        // long as it stands. (It stood half a metre under the top, in the
+        // air beside the crate.)
+        let mut body = stood(&deck, 1.4, -1.45);
+        deck.step(&mut body, (0.0, STEP), false, DT);
+        assert!(body.pos.z > edge && over(&body), "{:?}", body.pos);
+        for _ in 0..40 {
+            deck.step(&mut body, (0.0, 0.0), false, DT);
+            held(&body, "stopped on the edge");
+            assert!(!body.vertical.airborne);
+        }
+
         // At a walk (a fifth of a run's step): up on the top while any of it
         // is over the crate, then a fall of more than a tick.
         let slow = STEP / 5.0;
@@ -934,6 +1055,108 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
             fell >= 3 && landed,
             "fell for {fell} ticks, landed {landed}"
         );
+    }
+
+    /// A jump is a jump, 1.2 m, whatever stands beside it: nothing higher
+    /// than that over where the body left its footing is mounted, and a body
+    /// comes down from every jump onto something. (The step a body has on
+    /// its feet went up with it: at each height of its jump it had half a
+    /// metre over its feet, so a jump mounted a top 1.7 m up, or left the
+    /// body standing in the air beside one.)
+    #[test]
+    fn a_jump_reaches_a_jump_and_no_step_more() {
+        // Tops a jump reaches (1.1 m), does not quite (1.3 m), and reached
+        // only with the step it never had (1.6 m), each with a run-up.
+        for (rise, reached) in [(1.1f32, true), (1.3, false), (1.6, false)] {
+            let table = format!(
+                r#"
+floor = 1.0
+capacity = 8
+outline = [[2.2, 5.5], [-2.2, 5.5], [-2.2, -3.0], [-0.8, -5.5], [0.8, -5.5], [2.2, -3.0]]
+gangways = [[1.6, 1.0, 3.9, 1.0], [-1.6, 2.0, -3.9, 2.0]]
+boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, {}]]
+"#,
+                1.0 + rise
+            );
+            let raw: RawDeck = toml::from_str(&table).expect("the table reads");
+            let deck = Deck::build(&raw).expect("the deck builds");
+            let mut mounted = false;
+            // From every distance short of the box, at a run and at a walk,
+            // jumping on the first tick and walking on at it.
+            for start in 0..12 {
+                for pace in [STEP, STEP / 2.0] {
+                    let z = -0.85 + start as f32 * 0.06;
+                    let mut body = stood(&deck, 1.4, z);
+                    for tick in 0..30 {
+                        deck.step(&mut body, (0.0, -pace), tick == 0, DT);
+                        let what = format!("{rise} m, from {z}, {pace} a tick, tick {tick}");
+                        sound(&deck, &body, &what);
+                        assert!(
+                            body.pos.y <= 1.0 + jump_rise() + 1e-3,
+                            "{what}: {} is more than a jump over the floor",
+                            body.pos.y
+                        );
+                        mounted |=
+                            !body.vertical.airborne && (body.pos.y - (1.0 + rise)).abs() < 2e-3;
+                    }
+                    assert!(!body.vertical.airborne, "{rise} m: never came down");
+                }
+            }
+            assert_eq!(mounted, reached, "a top {rise} m up");
+        }
+    }
+
+    /// A body's side may be over a top within a step above its feet. When it
+    /// comes down past where that is still a step, with nothing under it, it
+    /// is put out of the thing's side and stands on the floor: never left on
+    /// its feet in the air beside it. (A bench with a crate beside it: off
+    /// the end of the bench along the crate's side, on foot and by a jump.)
+    #[test]
+    fn a_body_come_down_beside_a_step_it_was_part_way_onto_is_put_out_of_it() {
+        const BENCH_AND_CRATE: &str = r#"
+floor = 1.0
+capacity = 8
+outline = [[2.2, 5.5], [-2.2, 5.5], [-2.2, -3.0], [-0.8, -5.5], [0.8, -5.5], [2.2, -3.0]]
+gangways = [[-1.6, 1.0, -3.9, 1.0]]
+boxes = [[0.0, 0.5, 1.0, 2.0, 1.0, 1.45], [1.0, -2.6, 2.0, 2.0, 1.0, 1.9]]
+"#;
+        let raw: RawDeck = toml::from_str(BENCH_AND_CRATE).expect("the table reads");
+        let deck = Deck::build(&raw).expect("the deck builds");
+        let (bench, crate_side) = (1.45, 1.0);
+        for (pace, jump) in [(STEP, false), (0.05, false), (STEP / 2.0, true)] {
+            // On the bench, a quarter of a metre from the crate's side: part
+            // of it is over the crate, a step up from here.
+            let mut body = stood(&deck, 0.75, 1.2);
+            assert!((body.pos.y - bench).abs() < 1e-4);
+            let mut came_down = false;
+            // (Three metres of it: past the bench's end, still beside the
+            // crate.)
+            for tick in 0..(3.0 / pace) as usize {
+                let before = body.pos;
+                deck.step(&mut body, (0.0, -pace), jump && tick == 0, DT);
+                let what = format!("{pace} a tick, jump {jump}, tick {tick}");
+                sound(&deck, &body, &what);
+                // Sideways, no further than it was into the crate.
+                assert!(
+                    (body.pos.x - before.x).abs() <= BODY_RADIUS + 1e-4
+                        && body.pos.x <= before.x + 1e-4,
+                    "{what}: from {before:?} to {:?}",
+                    body.pos
+                );
+                if !jump {
+                    assert!(!body.vertical.airborne, "{what}: in the air");
+                }
+                came_down |= !body.vertical.airborne && (body.pos.y - 1.0).abs() < 1e-4;
+            }
+            assert!(came_down, "{pace} a tick, jump {jump}: never came down");
+            assert!(
+                (body.pos.y - 1.0).abs() < 1e-4
+                    && body.pos.x <= crate_side - BODY_RADIUS + 2e-3
+                    && body.pos.x >= crate_side - BODY_RADIUS - 0.01,
+                "{pace} a tick, jump {jump}: ended at {:?}",
+                body.pos
+            );
+        }
     }
 
     #[test]
@@ -1163,7 +1386,12 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
                 loop {
                     let before = left.len();
                     left.retain(|p| {
-                        if stood.iter().any(|w| (w.y - p.top).abs() < 1e-3) {
+                        // (Over it: the raised deck at the stern is as high
+                        // as a crate at the bow.)
+                        let on_it = |w: &Vec3f| {
+                            (w.y - p.top).abs() < 1e-3 && depth_in(&p.corners, P2::of(*w)) >= 0.0
+                        };
+                        if stood.iter().any(on_it) {
                             return false;
                         }
                         let to = middle(p);
@@ -1213,9 +1441,10 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
     /// How many cases of each sort the answers file holds, by name: a body
     /// that went where it asked, was held or turned aside, stepped up, came
     /// down or stayed up at an edge, jumped, was going up, was coming down,
-    /// landed, was stopped by an underside, was turned aside in the air, and
-    /// began inside something.
-    const FIXTURE_SORTS: [(&str, usize); 11] = [
+    /// landed, was stopped by an underside, was turned aside in the air,
+    /// began inside something, and was put out of the side of something it
+    /// came down beside.
+    const FIXTURE_SORTS: [(&str, usize); 12] = [
         ("free", 30),
         ("held", 120),
         ("up", 60),
@@ -1227,6 +1456,7 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
         ("under", 40),
         ("turned", 60),
         ("inside", 40),
+        ("aside", 40),
     ];
     const FIXTURE_HEADER: &str = "\
 # Written by `cargo test` (world/decks.rs, step_fixtures); do not edit.
@@ -1292,6 +1522,17 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
         out
     }
 
+    /// How many cases of a sort one deck gives the file. (Nothing on the test
+    /// deck is a step over something that is itself stood on, so nobody there
+    /// is put out of the side of anything.)
+    fn fixture_quota(sort: &str, deck: &str, n: usize) -> usize {
+        if sort == "aside" && deck == "test" {
+            0
+        } else {
+            n / 2
+        }
+    }
+
     fn same_body(a: &OnDeck, b: &OnDeck) -> bool {
         let (v, w) = (a.vertical, b.vertical);
         a.pos.distance_to(b.pos) <= FIXTURE_NEAR
@@ -1314,7 +1555,9 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
         let mut rng = rand::rngs::StdRng::seed_from_u64(0xDECC);
         let mut left: std::collections::BTreeMap<(&str, usize), usize> = FIXTURE_SORTS
             .iter()
-            .flat_map(|&(sort, n)| (0..decks.len()).map(move |d| ((sort, d), n / 2)))
+            .flat_map(|&(sort, n)| {
+                (0..decks.len()).map(move |d| ((sort, d), fixture_quota(sort, &decks[d].0, n)))
+            })
             .collect();
         let mut walks = 0;
         while left.values().any(|n| *n > 0) {
@@ -1347,6 +1590,17 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
                 let (dx, dz) = (a.cos() * pace * dt, a.sin() * pace * dt);
                 let jump = rng.gen_bool(0.12);
                 let from = body;
+                let aside = {
+                    let start = if jump && !from.vertical.airborne {
+                        fall::jump(from.pos.y)
+                    } else {
+                        from.vertical
+                    };
+                    let here = P2::of(from.pos);
+                    let want = P2::new(from.pos.x + dx, from.pos.z + dz);
+                    let to = deck.walk(here, want, Deck::span(&start, from.pos.y));
+                    deck.come_to(&start, from.pos, to, dt).is_err()
+                };
                 let jumped = deck.step(&mut body, (dx, dz), jump, dt);
                 let turned =
                     P2::of(body.pos).dist_to(P2::new(from.pos.x + dx, from.pos.z + dz)) > 2e-3;
@@ -1355,6 +1609,8 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
                 let arc = from.vertical.vy * dt - 0.5 * fall::GRAVITY * dt * dt;
                 let sort = if tick == 0 && inside {
                     "inside"
+                } else if aside {
+                    "aside"
                 } else if jumped {
                     "jump"
                 } else if !from.vertical.airborne {
@@ -1492,7 +1748,11 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
         }
         for (sort, n) in FIXTURE_SORTS {
             let held = counts.get(sort).copied().unwrap_or(0);
-            assert!(held >= n, "{held} cases of {sort}. {STALE}");
+            let wanted: usize = decks
+                .iter()
+                .map(|(id, ..)| fixture_quota(sort, id, n))
+                .sum();
+            assert!(held >= wanted, "{held} cases of {sort}. {STALE}");
         }
     }
 
@@ -1545,6 +1805,22 @@ boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
         bad(&|r| r.boxes[2][5] = 9.0, "a cupboard over the kind's top");
         bad(&|r| r.boxes[2][5] = 0.5, "a cupboard upside down");
         bad(&|r| r.posts[0][2] = 0.0, "a post with no width");
+        bad(&|r| r.boxes[0][5] = 1.5, "a bench exactly a step up");
+        bad(&|r| r.boxes[1][5] = 2.225, "a crate exactly a jump up");
+        bad(
+            &|r| r.boxes.push([-2.2, 0.8, -1.2, 1.4, 1.0, 1.95]),
+            "a box a step over the bench beside it",
+        );
+        // (The same box across the deck from the bench is a jump off the
+        // floor and nothing to the bench.)
+        assert_eq!(
+            check(
+                &|r| r.boxes.push([0.9, 3.0, 2.0, 3.6, 1.0, 1.95]),
+                7.0,
+                &SEATS
+            ),
+            Ok(())
+        );
         bad(
             &|r| r.boxes = vec![[0.0, 0.0, 0.1, 0.1, 1.0, 1.2]; 80],
             "more on the deck than fits a table",

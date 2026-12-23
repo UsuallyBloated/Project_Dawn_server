@@ -1605,6 +1605,60 @@ mod tests {
         (now, top)
     }
 
+    /// Up a gentle slope and off the cliff it ends at. Now and then the last
+    /// step before the edge ends a hair past it, on the cliff's face, and still
+    /// higher than it began: it is taken like any other (refused, the body
+    /// stood at the edge for as long as the key was held), and nobody stands
+    /// there: the tick after, the body has left the ground, also when its
+    /// player has let go of the key, and down it goes.
+    #[test]
+    fn a_body_that_comes_over_a_crest_is_off_the_ground_in_the_next_tick() {
+        let heights = (0..5).flat_map(|_| [2.0f32, 3.0, 4.0, 0.0, -4.0]).collect();
+        let terrain = Terrain::from_heights(4, 2.0, [0.0; 3], -10.0, heights).unwrap();
+        let east = Vec3f {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut over_the_crest = 0;
+        for k in 0..200 {
+            let (mut server, mut conn) = walker(0.0);
+            conn.pos = terrain.ground_vec(Vec3f {
+                x: -1.5 + 0.002 * k as f32,
+                y: 0.0,
+                z: 0.1,
+            });
+            let mut now = Instant::now();
+            for _ in 0..12 {
+                if conn.pos.x > 0.0 {
+                    break;
+                }
+                (now, _) = walk_for(&mut server, &mut conn, &terrain, east, 1, false, now);
+            }
+            assert!(conn.pos.x > 0.0, "start {k}: it stands at {:?}", conn.pos);
+            if conn.vertical.airborne {
+                continue;
+            }
+            // (On the face it has come over: this once.)
+            over_the_crest += 1;
+            let stood = conn.pos;
+            let let_go = Vec3f { x: 0.0, ..east };
+            (now, _) = walk_for(&mut server, &mut conn, &terrain, let_go, 1, false, now);
+            assert!(
+                conn.vertical.airborne,
+                "start {k}: it stands on the face at {:?}",
+                conn.pos
+            );
+            walk_for(&mut server, &mut conn, &terrain, let_go, 10, false, now);
+            assert!(
+                conn.pos.y < stood.y - 1.0,
+                "start {k}: it has not gone down from {stood:?}: {:?}",
+                conn.pos
+            );
+        }
+        assert!(over_the_crest > 3, "{over_the_crest}");
+    }
+
     /// The walk soak's find of 2026-12-10: walking up a ramp under a deck,
     /// the body stops where its head would meet the underside (it used to
     /// take one more step, its head a little into the deck, and a jump from

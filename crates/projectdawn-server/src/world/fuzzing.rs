@@ -1874,6 +1874,16 @@ on {terrain:?}"
                         }
                     }
                 }
+                // Whether what it stands on now is a face the step went up.
+                // (One it goes down is a cliff it has just come over the crest
+                // of, by a step that began lower than that: it stands on it
+                // for the rest of this tick and has left the ground in the
+                // next, whatever it asks for; the last branch here has that.)
+                let up_a_face = {
+                    let (gx, gz) = terrain.gradient(after.x, after.z);
+                    let up = gx * (after.x - before.x) + gz * (after.z - before.z);
+                    up > 1e-5 && (gx * gx + gz * gz).sqrt() > climb_limit + 1e-5
+                };
                 if after.y > before.y && (onto_a_top || off_a_top) {
                     // Onto a top, or off one onto higher ground: a step up,
                     // and never onto a face (judged for a body that began
@@ -1885,9 +1895,8 @@ on {terrain:?}"
                         what()
                     );
                     if free_before && !onto_a_top {
-                        let (gx, gz) = terrain.gradient(after.x, after.z);
                         assert!(
-                            (gx * gx + gz * gz).sqrt() <= climb_limit + 1e-5,
+                            !up_a_face,
                             "a step off a top climbed onto a face, {}",
                             what()
                         );
@@ -1899,12 +1908,7 @@ on {terrain:?}"
                             "a step climbed steeper than the slope limit, {}",
                             what()
                         );
-                        let (gx, gz) = terrain.gradient(after.x, after.z);
-                        assert!(
-                            (gx * gx + gz * gz).sqrt() <= climb_limit + 1e-5,
-                            "a step climbed onto a face, {}",
-                            what()
-                        );
+                        assert!(!up_a_face, "a step climbed onto a face, {}", what());
                     }
                 } else {
                     assert!(onto_a_top || floor, "a body stands on a face, {}", what());

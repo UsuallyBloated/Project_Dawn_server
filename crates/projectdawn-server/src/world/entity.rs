@@ -243,6 +243,10 @@ pub struct Entity {
     /// once, that took two casts). Empty for everything but a charmed pet.
     /// `tick::wipe_hate` clears a player from it as from the live ledger.
     pub charm_ledger: HashMap<EntityId, f32>,
+    /// What the mob had used of its second of grace when it was charmed
+    /// (`grace_used`), kept on the pet and given back with the ledger: a mob
+    /// held below its target is no fresher for having been charmed there.
+    pub charm_grace: f32,
     /// Named-mob enrage. `None` for ordinary mobs and for named mobs whose
     /// `enrage_threshold` is 0. Once it fires it stays on for the rest of the
     /// life — enrage is a last stand, not a temporary buff, so unlike
@@ -284,21 +288,41 @@ pub struct Entity {
     pub held_marks: Vec<(Option<EntityId>, f32, Instant)>,
 
     /// What a stuck clock that was put aside had used of its second of grace
-    /// (`EVADE_GRACE_SECS`), and when. A clock that starts within
-    /// `MOB_STUCK_SECS` of that carries on from there: the second is one a
-    /// fight, not one a clock. Without it a new clock, with a new second in
-    /// which every blow lands, was to be had for the asking by players the
-    /// mob could not reach: two of them on one rock taking turns to be given
-    /// up on, or out-hating each other; one walking a metre nearer along a
-    /// roof, or behind a fence (the review of 2026-12-22). Gone once the mob
-    /// has had a clean second, reached someone or left the chase.
-    pub held_carry: Option<(Instant, f32)>,
+    /// (`EVADE_GRACE_SECS`), and when; `None` while a clock runs. A clock that
+    /// starts within `MOB_STUCK_SECS` of that carries on from there: the
+    /// second is one a hold, not one a clock. Without it a new clock, with a
+    /// new second in which every blow lands, was to be had for the asking by
+    /// players the mob could not reach: two of them on one rock taking turns
+    /// to be given up on, or out-hating each other; one walking a metre nearer
+    /// along a roof, or behind a fence (the review of 2026-12-22). `let_go`
+    /// says when it is given back.
+    pub held_carry: Option<HeldCarry>,
 
-    /// Whether its last step was aimed at a goal it is cut off from
-    /// (`cut_off_from`) while it was held or had lately been, or that stands
-    /// on something it is under. `step_on`'s word to the stuck clock. No
-    /// distance made good is progress toward a goal like that, and a root
-    /// does not stop the clock.
+    /// Whether the ground itself has refused it a step since it was last free
+    /// (`let_go`): a face, or swimming depth. Only then is it asked whether
+    /// the ground lies between it and its target (`cut_off_from`). Hills,
+    /// ponds and gullies lie on the straight line of half of all chases, and
+    /// a mob that had only bumped a tree evaded for as long as one did.
+    pub held_by_ground: bool,
+
+    /// Whether it has been turned off somebody it was held out from, onto
+    /// somebody else, since it was last free. The way back to somebody it
+    /// cannot get to is no way to them, however free its first metres: two
+    /// out of its reach in two places drew it to and fro between them, open
+    /// all the way each time. So for a mob that has been drawn off once a
+    /// step with something still in its way is a held one.
+    pub drawn_off: bool,
+
+    /// Since when each of its steps has been taken as aimed (`Stride::Clear`),
+    /// while it is held or lately was; `None` after one that was not. A
+    /// second of them and it is free.
+    pub clean_since: Option<Instant>,
+
+    /// Whether it is cut off from its goal (`cut_off_from`), asked while it is
+    /// held or lately was, or is under something its goal stands on. `step_on`'s
+    /// word to the stuck clock, and `held_still`'s when it can take no step.
+    /// No distance made good is progress toward a goal like that, and neither
+    /// a root nor a stun stops the clock.
     pub cut_off: bool,
 
     /// The way this entity is walking along something that held its step
@@ -332,9 +356,10 @@ pub enum Stride {
 /// The stuck clock (the first hills): started by a step that did not get on
 /// with it (the slope rule refused it at a face, or something on the ground
 /// held it and it is walking round), and kept until the entity comes
-/// `STUCK_PROGRESS_M` closer to the same goal than it was then, or has had
-/// `STUCK_CLEAN_SECS` of steps all taken as aimed (`Stride::Clear`); a change
-/// of goal hands it on. Read against `MOB_STUCK_SECS`. One step taken does not
+/// `STUCK_PROGRESS_M` closer to the same goal than it was then, has had
+/// `STUCK_CLEAN_SECS` of steps all taken as aimed (`Stride::Clear`), or swings
+/// at somebody (`Entity::let_go`); a change of goal hands it on, and coming
+/// within reach does not stop it. Read against `MOB_STUCK_SECS`. One step taken does not
 /// stop it: a mob sliding along a face's foot after a player walking the lip
 /// above moves, and gets no closer. A whole second of clear steps does: a mob
 /// that bumped one tree in a chase and has run freely since is not held,
@@ -354,9 +379,20 @@ pub struct StuckClock {
     pub start_dist: f32,
     /// The last step that did not get on with it (`Entity::is_evading`).
     pub last_refused: Instant,
-    /// Since when every step has been taken as aimed; `None` after one that
-    /// was not.
-    pub clean_since: Option<Instant>,
+}
+
+/// What is left of a stuck clock that was put aside (`Entity::held_carry`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeldCarry {
+    /// When it was put aside, or the last tick the mob stood rooted or frozen
+    /// since.
+    pub aside: Instant,
+    /// How much of its second of grace the clock had used, seconds.
+    pub used: f32,
+    /// The clock's last held step: the mob evades until
+    /// `EVADE_REFUSAL_RECENT_SECS` after it, clock or no clock. `None` when
+    /// what it carries is from before a charm.
+    pub last_refused: Option<Instant>,
 }
 
 impl StuckClock {
@@ -461,6 +497,7 @@ impl Entity {
             command_at: None,
             charm_expires_at: None,
             charm_ledger: HashMap::new(),
+            charm_grace: 0.0,
             enrage: None,
             stance: PetStance::Follow,
             stats: PrimaryStats::default(),
@@ -469,6 +506,9 @@ impl Entity {
             stuck: None,
             held_marks: Vec::new(),
             held_carry: None,
+            held_by_ground: false,
+            drawn_off: false,
+            clean_since: None,
             cut_off: false,
             detour: None,
             roam: None,
@@ -530,6 +570,7 @@ impl Entity {
             command_at: None,
             charm_expires_at: None,
             charm_ledger: HashMap::new(),
+            charm_grace: 0.0,
             enrage: None,
             stance: PetStance::Follow,
             stats: base,
@@ -538,6 +579,9 @@ impl Entity {
             stuck: None,
             held_marks: Vec::new(),
             held_carry: None,
+            held_by_ground: false,
+            drawn_off: false,
+            clean_since: None,
             cut_off: false,
             detour: None,
             roam: None,
@@ -564,8 +608,16 @@ impl Entity {
         e.last_bcast_pos = pet.pos;
         e.hp = pet.hp;
         e.max_hp = pet.max_hp;
-        // Who had hurt it before the charm still has (see `charm_ledger`).
+        // Who had hurt it before the charm still has (see `charm_ledger`),
+        // and what it had used of its second is used (`charm_grace`).
         e.aggro = pet.charm_ledger.clone();
+        if pet.charm_grace > 0.0 {
+            e.held_carry = Some(HeldCarry {
+                aside: now,
+                used: pet.charm_grace,
+                last_refused: None,
+            });
+        }
         // A wanderer is a wanderer again, its walk forgotten. Its home is the
         // one it had when charmed, never where the charm ended (often in
         // town, where the charmer took it).
@@ -747,8 +799,13 @@ impl Entity {
 
     /// WoW's evade (the user's call, 2026-11-05): a mob that cannot fight
     /// back takes no damage. True while it walks home (`Leash`), and while
-    /// it chases a target the slope rule holds it below: held past
-    /// `EVADE_GRACE_SECS` and refused within `EVADE_REFUSAL_RECENT_SECS`.
+    /// something holds it out of its target's reach: held past
+    /// `EVADE_GRACE_SECS` and refused within `EVADE_REFUSAL_RECENT_SECS`. A
+    /// target that comes within its reach ends that when it swings at them
+    /// (`tick_attack`) or has stood there for those same few ticks, not by
+    /// touching it; and one who comes out where it can get to them, when they
+    /// have been there for that long. (A tick would do before, and a tick is
+    /// enough for a whole group's swings and casts to land in.)
     /// Without it, a caster on a ledge above a mob nuked it for the 8 s it was
     /// held and the whole walk home, and a mob pulled past its leash could be
     /// nuked all the way home; neither ever hit back. Never a pet: a pet has
@@ -761,11 +818,17 @@ impl Entity {
         }
         match self.state {
             EnemyState::Leash => true,
-            EnemyState::Chase => self.stuck.is_some_and(|c| {
-                now.duration_since(c.since).as_secs_f32() >= crate::world::EVADE_GRACE_SECS
-                    && now.duration_since(c.last_refused).as_secs_f32()
-                        <= crate::world::EVADE_REFUSAL_RECENT_SECS
-            }),
+            EnemyState::Chase | EnemyState::Attack => {
+                let last_refused = self
+                    .stuck
+                    .map(|c| c.last_refused)
+                    .or(self.held_carry.and_then(|c| c.last_refused));
+                last_refused.is_some_and(|at| {
+                    self.grace_used(now) >= crate::world::EVADE_GRACE_SECS
+                        && now.duration_since(at).as_secs_f32()
+                            <= crate::world::EVADE_REFUSAL_RECENT_SECS
+                })
+            }
             _ => false,
         }
     }
@@ -783,11 +846,57 @@ impl Entity {
         }
         self.state = new_state;
         self.state_entered_at = now;
+        // In reach of its target and out of it again is one fight.
+        if !matches!(new_state, EnemyState::Chase | EnemyState::Attack) {
+            self.let_go();
+        }
+        self.detour = None;
+    }
+
+    /// Nothing holds this entity: the clock, what it used of its second, where
+    /// it was held and by what are all forgotten, and the next thing that
+    /// holds it has its second (`EVADE_GRACE_SECS`).
+    ///
+    /// Three things let go of a mob, and nothing else does: a swing of its own
+    /// (`tick_attack`: it has somebody to strike at), a second of running free
+    /// (`stuck_too_long`), and the end of the fight (`transition`). Everything
+    /// else a player can do to one that cannot get to them was at some time a
+    /// new second of blows for the asking: walking a metre nearer, taking
+    /// turns, a root, a stun, a charm, a step into its reach and out again.
+    fn let_go(&mut self) {
         self.stuck = None;
         self.held_marks.clear();
         self.held_carry = None;
+        self.held_by_ground = false;
+        self.drawn_off = false;
+        self.clean_since = None;
         self.cut_off = false;
-        self.detour = None;
+    }
+
+    /// Held, or held a moment ago and not free since.
+    fn held_lately(&self) -> bool {
+        self.stuck.is_some() || self.held_carry.is_some()
+    }
+
+    /// How much of its second of grace it has used by `now`, held or lately
+    /// held.
+    pub fn grace_used(&self, now: Instant) -> f32 {
+        match (self.stuck, self.held_carry) {
+            (Some(c), _) => c.grace_used(now),
+            (None, Some(carry)) => carry.used,
+            (None, None) => 0.0,
+        }
+    }
+
+    /// The clock stops and what it used of its second stays used.
+    fn put_clock_aside(&mut self, now: Instant) {
+        if let Some(c) = self.stuck.take() {
+            self.held_carry = Some(HeldCarry {
+                aside: now,
+                used: c.grace_used(now),
+                last_refused: Some(c.last_refused),
+            });
+        }
     }
 
     /// One step of `step` metres toward `goal`, standing on the ground: turned
@@ -836,15 +945,15 @@ impl Entity {
             if terrain.float_height(shore.x, shore.z).is_some() {
                 // Nowhere to go (its home is under water too): held, as any
                 // land creature at swimming depth is.
+                self.held_by_ground = true;
                 return Stride::Held;
             }
             self.pos = shore;
             self.detour = None;
             return Stride::Clear;
         }
-        // A step whose share over the ground is less than this is aimed
-        // (nearly) straight up or down at its goal (`step_toward` is three
-        // dimensional): a goal it cannot get any closer to.
+        // A step shorter than this share of a whole one: its goal is (nearly)
+        // straight over it or under it, and it cannot get any closer.
         const STRAIGHT_UP: f32 = 0.05;
         // Sine and cosine of the two turns tried.
         const TURNS: [(f32, f32); 2] = [
@@ -869,8 +978,7 @@ impl Entity {
             let r = obstacles.resolve_at(from, to, BODY_RADIUS, span);
             (P2::new(r.x, r.z), r.deflected)
         };
-        // Held, or held a moment ago and not free since (`held_carry`).
-        let held_lately = self.stuck.is_some() || self.held_carry.is_some();
+        let held_lately = self.held_lately();
         // Its target stands out of its reach on something over the mob's
         // own head: a bridge it has walked under, a roof it is inside under.
         // Its steps there are as free as steps get and bring it no nearer to
@@ -889,6 +997,10 @@ impl Entity {
         // to show the first).
         let cut_off = under_it || (held_lately && self.cut_off_from(terrain, goal));
         self.cut_off = cut_off;
+        // Or held, and there is a wall right in front of it: held yet,
+        // whether or not this step meets it. (Swinging wide at the corner of a
+        // pen its target is shut in, it runs back in at the next side of it.)
+        let held_yet = cut_off || (held_lately && self.wall_ahead(obstacles, goal, span));
 
         // Walking along a wall: leave it once the way to the goal is open.
         if self.detour.is_some() {
@@ -942,7 +1054,7 @@ impl Entity {
                 // wide at each corner, finds the next few metres open, runs
                 // back in straight and is held again, a lap after lap of
                 // "clear" seconds that would never let it give up.
-                stride = if cut_off {
+                stride = if held_yet {
                     Stride::Held
                 } else if !held_lately
                     || obstacles.run_clear_at(from, P2::of(goal), BODY_RADIUS, span)
@@ -954,7 +1066,7 @@ impl Entity {
             } else if from.dist_to(direct) >= enough {
                 // A glance.
                 end = direct;
-                if !cut_off {
+                if !held_yet {
                     stride = Stride::Glance;
                 }
             } else {
@@ -1004,6 +1116,7 @@ impl Entity {
             .filter(|float| !(on_a_top && footed.y > *float))
         {
             if !self.is_pet() {
+                self.held_by_ground = true;
                 return Stride::Held;
             }
             self.pos = Vec3f {
@@ -1013,7 +1126,11 @@ impl Entity {
             };
             return stride;
         }
-        if !terrain.foot_step_ok(self.pos, to) || terrain.head_meets_underside(self.pos, footed) {
+        if !terrain.foot_step_ok(self.pos, to) {
+            self.held_by_ground = true;
+            return Stride::Held;
+        }
+        if terrain.head_meets_underside(self.pos, footed) {
             return Stride::Held;
         }
         // Off a top more than a step over the ground below it: the top it
@@ -1050,14 +1167,16 @@ impl Entity {
             } else {
                 0.0
             };
-            if along < enough
-                || out.dist_to(P2::of(footed)) > BODY_RADIUS + FREE_SLACK
-                || !obstacles.is_free_at(out, BODY_RADIUS, Span::on_foot(slid.y))
-                || !terrain.foot_step_ok(self.pos, slid)
-                || terrain.head_meets_underside(self.pos, slid)
+            let by_ground = !terrain.foot_step_ok(self.pos, slid)
                 || terrain
                     .float_height(slid.x, slid.z)
-                    .is_some_and(|float| slid.y <= float + 0.05)
+                    .is_some_and(|float| slid.y <= float + 0.05);
+            self.held_by_ground |= by_ground;
+            if by_ground
+                || along < enough
+                || out.dist_to(P2::of(footed)) > BODY_RADIUS + FREE_SLACK
+                || !obstacles.is_free_at(out, BODY_RADIUS, Span::on_foot(slid.y))
+                || terrain.head_meets_underside(self.pos, slid)
             {
                 return Stride::Held;
             }
@@ -1065,6 +1184,39 @@ impl Entity {
         }
         self.pos = footed;
         stride
+    }
+
+    /// Whether something too wide to step round stands in the way within the
+    /// next `DETOUR_LOOKAHEAD` metres to `goal`: neither the straight run there
+    /// is clear, nor one `ASIDE` metres to either side of it. A wall, a house,
+    /// a crag; not a tree or a post, which cost a mob a step aside, and not
+    /// what lies past the place it would strike from (the crate its goal
+    /// stands on the edge of).
+    fn wall_ahead(
+        &self,
+        obstacles: &crate::world::obstacles::Obstacles,
+        goal: Vec3f,
+        span: Span,
+    ) -> bool {
+        /// How far to each side is looked: past any trunk, and the body.
+        const ASIDE: f32 = 1.0;
+        let from = P2::of(self.pos);
+        let left = from.dist_to(P2::of(goal));
+        if left <= 0.0 {
+            return false;
+        }
+        let (dx, dz) = ((goal.x - from.x) / left, (goal.z - from.z) / left);
+        let (reach, over) = (self.melee_range(), goal.y - self.pos.y);
+        let on_the_map = (reach * reach - over * over).max(0.0).sqrt();
+        let look = (left - on_the_map).min(crate::world::DETOUR_LOOKAHEAD);
+        if look <= 0.0 {
+            return false;
+        }
+        [0.0, ASIDE, -ASIDE].into_iter().all(|aside| {
+            let at = P2::new(from.x - dz * aside, from.z + dx * aside);
+            let ahead = P2::new(at.x + dx * look, at.z + dz * look);
+            !obstacles.run_clear_at(at, ahead, BODY_RADIUS, span)
+        })
     }
 
     /// Where one step of `step` metres toward `goal` takes this entity from
@@ -1079,8 +1231,7 @@ impl Entity {
         step: f32,
     ) -> Vec3f {
         self.pos = at;
-        self.stuck = None;
-        self.held_carry = None;
+        self.let_go();
         self.detour = None;
         let _ = self.step_on(terrain, goal, step);
         self.pos
@@ -1138,11 +1289,34 @@ impl Entity {
             .map_or(dist, |&(_, mark, _)| dist.min(mark))
     }
 
+    /// Its clock goes with it when it turns on another goal, `dist` away (the
+    /// threat switch, a target gone): with what it has used of its second, and
+    /// the time to give up begun again, until the mob is free or nearer to
+    /// them than it was when they last held it out. (Put aside instead, it
+    /// left the mob open all the way back to a wall it had just been held at,
+    /// as often as two out of its reach drew it off each other; the keep-away
+    /// soak, 2026-12-23.)
+    fn turn_clock_to(&mut self, goal: Option<EntityId>, dist: f32, now: Instant) {
+        let Some(c) = self.stuck.filter(|c| c.goal != goal) else {
+            return;
+        };
+        self.mark(c.goal, c.start_dist, now);
+        self.drawn_off = true;
+        self.clean_since = None;
+        self.stuck = Some(StuckClock {
+            since: back(now, c.grace_used(now)),
+            goal,
+            start_dist: self.marked(goal, dist, now),
+            ..c
+        });
+    }
+
     /// The stuck clock after a step toward `goal`, now `dist` away, was tried
-    /// (`StuckClock`): cleared by coming `STUCK_PROGRESS_M` closer or by a
-    /// second of clear steps, handed on by a change of goal, started by a held
-    /// step; a glance does not start it, and while it runs is no different
-    /// from a held step. True once it has run `MOB_STUCK_SECS`.
+    /// (`StuckClock`): put aside by coming `STUCK_PROGRESS_M` closer, ended by
+    /// a second of clear steps, handed on by a change of goal, started by a
+    /// held step. A glance does not start it; while it runs a glance is no
+    /// clear step, and once the mob has been drawn off somebody it is no
+    /// different from a held one. True once it has run `MOB_STUCK_SECS`.
     fn stuck_too_long(
         &mut self,
         stride: Stride,
@@ -1150,83 +1324,73 @@ impl Entity {
         dist: f32,
         now: Instant,
     ) -> bool {
-        if self.held_carry.is_some_and(|(at, _)| {
-            now.duration_since(at).as_secs_f32() >= crate::world::MOB_STUCK_SECS
-        }) {
-            self.held_carry = None;
+        let age = |at: Instant| now.duration_since(at).as_secs_f32();
+        if self
+            .held_carry
+            .is_some_and(|carry| age(carry.aside) >= crate::world::MOB_STUCK_SECS)
+        {
+            // Not held again since: that hold is over.
+            self.let_go();
         }
-        if let Some(c) = self.stuck {
-            if c.goal != goal {
-                // Turned on another (the threat switch, a target gone): the
-                // clock goes on for them, with what it has used of its second
-                // and the time to give up begun again, until the mob has had
-                // a clean second or is nearer to them than it was when they
-                // last held it out. (Put aside instead, it left the mob open
-                // all the way back to a wall it had just been held at, as
-                // often as two out of its reach drew it off each other; the
-                // keep-away soak, 2026-12-23.)
-                self.mark(c.goal, c.start_dist, now);
-                self.stuck = Some(StuckClock {
-                    since: back(now, c.grace_used(now)),
-                    goal,
-                    start_dist: self.marked(goal, dist, now),
-                    clean_since: None,
-                    ..c
-                });
-            } else if dist <= c.start_dist - crate::world::STUCK_PROGRESS_M && !self.cut_off {
-                // (Toward a goal it is cut off from a smaller distance is the
-                // goal's doing: walking the top, swimming along the shore.)
-                self.held_carry = Some((now, c.grace_used(now)));
-                self.stuck = None;
-                self.mark(goal, dist, now);
-            }
+        self.turn_clock_to(goal, dist, now);
+        if !self.cut_off
+            && self
+                .stuck
+                .is_some_and(|c| dist <= c.start_dist - crate::world::STUCK_PROGRESS_M)
+        {
+            // (Toward a goal it is cut off from a smaller distance is the
+            // goal's doing: walking the top, swimming along the shore.)
+            self.put_clock_aside(now);
+            self.mark(goal, dist, now);
         }
-        if stride == Stride::Held {
-            match self.stuck.as_mut() {
-                Some(c) => {
+        match stride {
+            Stride::Held => {
+                self.clean_since = None;
+                if let Some(c) = self.stuck.as_mut() {
                     c.last_refused = now;
-                    c.clean_since = None;
-                }
-                None => {
-                    // Held again soon after the last clock was cleared by
-                    // progress toward the same goal: progress counts from
-                    // the nearer of here and there. A mob held along a wall
-                    // that worked a metre closer, drifted back out and was
-                    // held again, a lap of a few seconds, cleared its clock
-                    // on every lap and never gave up (the mob fuzz's third
-                    // find, 2026-12-12).
+                } else {
+                    // Held again soon after the last clock was put aside for
+                    // progress toward the same goal: progress counts from the
+                    // nearer of here and there. A mob held along a wall that
+                    // worked a metre closer, drifted back out and was held
+                    // again, a lap of a few seconds, cleared its clock on
+                    // every lap and never gave up (the mob fuzz's third find,
+                    // 2026-12-12).
                     let start_dist = self.marked(goal, dist, now);
                     // What the last clock used of its second is used.
-                    let used = self.held_carry.map_or(0.0, |(_, used)| used);
+                    let used = self.held_carry.take().map_or(0.0, |carry| carry.used);
                     self.stuck = Some(StuckClock {
                         since: back(now, used),
                         goal,
                         start_dist,
                         last_refused: now,
-                        clean_since: None,
-                    })
+                    });
                 }
             }
-        } else if let Some(c) = self.stuck.as_mut() {
-            if stride == Stride::Glance {
-                // Held, no nearer than it was and with something still in the
-                // way: held out yet. (A mob walking back along the outside of
-                // a wall its target is shut in behind was open for as long as
-                // the walk took.)
-                c.last_refused = now;
-                c.clean_since = None;
-            } else {
-                let since = *c.clean_since.get_or_insert(now);
-                if now.duration_since(since).as_secs_f32() >= crate::world::STUCK_CLEAN_SECS {
-                    // Free: the next thing that holds it has its second.
-                    self.stuck = None;
-                    self.held_carry = None;
+            Stride::Glance => {
+                self.clean_since = None;
+                // Something is still in its way. For a mob drawn to and fro
+                // that is being held out yet (`drawn_off`). For any other it
+                // is a run through a wood: there is always another tree on
+                // the line to somebody running, and a mob that had bumped one
+                // evaded for as long as it ran free between the rest.
+                if self.drawn_off {
+                    if let Some(c) = self.stuck.as_mut() {
+                        c.last_refused = now;
+                    }
+                }
+            }
+            Stride::Clear => {
+                if self.held_lately() {
+                    let since = *self.clean_since.get_or_insert(now);
+                    if age(since) >= crate::world::STUCK_CLEAN_SECS {
+                        self.let_go();
+                    }
                 }
             }
         }
-        self.stuck.is_some_and(|c| {
-            now.duration_since(c.since).as_secs_f32() >= crate::world::MOB_STUCK_SECS
-        })
+        self.stuck
+            .is_some_and(|c| age(c.since) >= crate::world::MOB_STUCK_SECS)
     }
 
     /// The present attacker with the most threat on this mob within its
@@ -1588,21 +1752,21 @@ impl Entity {
         self.tick_cc(dt);
         let prev_target = self.target;
         let mut events = AiEvents::default();
-        // Mez and stun skip the entire state machine (mob stands frozen).
+        // Mez and stun skip the entire state machine (mob stands frozen); a
+        // mob that is held stays held (`frozen`).
         if self.is_mezzed() || self.is_stunned() {
-            return events;
-        }
-        // Track 11 — pets run a distinct state machine. They follow
-        // their owner by default and inherit attack targets from the
-        // owner's last melee/spell hit (set by the tick loop before
-        // this AI pass runs).
-        if self.is_pet() {
+            self.frozen(targets, now, terrain);
+        } else if self.is_pet() {
+            // Track 11 — pets run a distinct state machine. They follow
+            // their owner by default and inherit attack targets from the
+            // owner's last melee/spell hit (set by the tick loop before
+            // this AI pass runs).
             self.tick_pet_ai(targets, enemy_targets, dt, now, &mut events, terrain);
         } else {
             match self.state {
                 EnemyState::Idle => self.tick_idle(targets, hidden, now, terrain),
                 EnemyState::Chase => self.tick_chase(targets, dt, now, terrain),
-                EnemyState::Attack => self.tick_attack(targets, now, &mut events),
+                EnemyState::Attack => self.tick_attack(targets, dt, now, &mut events, terrain),
                 EnemyState::Leash => events.healed_home = self.tick_leash(dt, now, terrain),
                 EnemyState::Dead => {}
             }
@@ -1663,7 +1827,7 @@ impl Entity {
                 let melee = self.melee_range();
                 if dist <= melee {
                     // In melee range — swing on cadence.
-                    self.stuck = None;
+                    self.let_go();
                     self.face_toward(target_pos);
                     let due = match self.last_attack_at {
                         None => true,
@@ -1687,7 +1851,7 @@ impl Entity {
                         // The follow branch takes over, and the inheritance
                         // pre-pass may hand it back to try again.
                         self.target = None;
-                        self.stuck = None;
+                        self.let_go();
                     }
                 }
             }
@@ -1701,7 +1865,7 @@ impl Entity {
                 // commanded otherwise or the inheritance/damage path
                 // re-targets us.
                 if self.stance == PetStance::Guard {
-                    self.stuck = None;
+                    self.let_go();
                     return;
                 }
                 let Some(owner_pos) = owner_pos_opt else {
@@ -1725,10 +1889,10 @@ impl Entity {
                         // An owner it cannot reach (on a ledge): EQ's pets warp
                         // to their owner. Only to where the owner already is.
                         self.pos = terrain.support_vec(owner_pos, 0.0);
-                        self.stuck = None;
+                        self.let_go();
                     }
                 } else {
-                    self.stuck = None;
+                    self.let_go();
                 }
             }
         }
@@ -1798,32 +1962,7 @@ impl Entity {
         // rooted in the open takes its blows as it does anywhere, and the
         // root is not held against it.
         if self.is_rooted() {
-            match self.stuck {
-                // But one held below its target when the root took it is no
-                // nearer to that target for being rooted too. Its clock runs
-                // on: it evades, and gives up in its time. (Cleared, the
-                // root was fifteen seconds of blows from the top of a crate
-                // with a new second of grace at the end of them.)
-                Some(mut c) if self.cut_off => {
-                    c.last_refused = now;
-                    c.clean_since = None;
-                    self.stuck = Some(c);
-                    if now.duration_since(c.since).as_secs_f32() >= crate::world::MOB_STUCK_SECS {
-                        self.give_up_on(target_id, targets, now);
-                    }
-                }
-                // Any other clock stops, and what it used of its second
-                // stays used through the root.
-                Some(c) => {
-                    self.held_carry = Some((now, c.grace_used(now)));
-                    self.stuck = None;
-                }
-                None => {
-                    if let Some((_, used)) = self.held_carry {
-                        self.held_carry = Some((now, used));
-                    }
-                }
-            }
+            self.held_still(target_id, Some(target_pos), targets, now, terrain);
             return;
         }
         let snare = self.snare_factor();
@@ -1832,6 +1971,81 @@ impl Entity {
         let stride = self.step_on(terrain, target_pos, step);
         let dist = self.pos.distance_to(target_pos);
         if self.stuck_too_long(stride, Some(target_id), dist, now) {
+            self.give_up_on(target_id, targets, now);
+        }
+    }
+
+    /// A tick in which a mob is stunned or mezzed. It does nothing; but one that is
+    /// after somebody out of its reach is as held as it was (`held_still`).
+    fn frozen(
+        &mut self,
+        targets: &[(EntityId, Vec3f)],
+        now: Instant,
+        terrain: &crate::world::terrain::Terrain,
+    ) {
+        let Some(target_id) = self.target.filter(|_| !self.is_pet()) else {
+            return;
+        };
+        let at = target_pos(targets, target_id);
+        let out_of_reach = match self.state {
+            EnemyState::Chase => true,
+            // (`tick_attack`'s own bound.)
+            EnemyState::Attack => {
+                at.is_none_or(|at| self.pos.distance_to(at) > self.melee_range() * 1.2)
+            }
+            _ => false,
+        };
+        if out_of_reach {
+            self.held_still(target_id, at, targets, now, terrain);
+        }
+    }
+
+    /// A tick of a chase in which the mob can take no step after its target,
+    /// who is `at` (`None` when they are gone, dead or out of the world): it
+    /// is rooted, stunned or mezzed. One that was held when that took it is no
+    /// nearer to its target for it. Its clock runs on, it evades, and it gives
+    /// up in its time. (Cleared by it, the clock was fifteen seconds of blows
+    /// from the top of a crate for a root, with a new second at the end of
+    /// them; left to go stale, two and a half for every stun.)
+    ///
+    /// That holds in every tick its target is where it cannot get to them, of
+    /// whoever it is after by now: no step of its own will say so. In a tick
+    /// it could get to them, or had only bumped a tree, the clock is put
+    /// aside, and a mob rooted in the open takes its blows there as it does
+    /// anywhere.
+    fn held_still(
+        &mut self,
+        target_id: EntityId,
+        at: Option<Vec3f>,
+        targets: &[(EntityId, Vec3f)],
+        now: Instant,
+        terrain: &crate::world::terrain::Terrain,
+    ) {
+        // (Under what its target stands on it is held as it is, as a walking
+        // one is.)
+        let under_it = at.is_some_and(|at| self.under_its_perch(terrain, at));
+        if !under_it && !self.held_lately() {
+            return;
+        }
+        if let Some(carry) = self.held_carry.as_mut() {
+            // What was used stays used through it.
+            carry.aside = now;
+        }
+        let Some(at) = at else {
+            // Nobody to ask about: as it was.
+            if let Some(c) = self.stuck.as_mut().filter(|_| self.cut_off) {
+                c.last_refused = now;
+            }
+            return;
+        };
+        self.cut_off = under_it || self.cut_off_from(terrain, at);
+        if !self.cut_off {
+            self.put_clock_aside(now);
+            return;
+        }
+        // As a step that was held is.
+        let dist = self.pos.distance_to(at);
+        if self.stuck_too_long(Stride::Held, Some(target_id), dist, now) {
             self.give_up_on(target_id, targets, now);
         }
     }
@@ -1866,26 +2080,37 @@ impl Entity {
     }
 
     /// Whether this entity is cut off from `goal`: no straight walk from
-    /// here would bring it within reach, solids on the way apart (those it
-    /// goes round). The goal stands on something this entity would walk into
-    /// (a crate, a rock, a roof); or, for a mob hunting it, a face or swimming
-    /// depth lies between them, or it is over the mob's head where the walk
-    /// ends (a bridge, a roof on posts). A mob is a straight walker, so what a
-    /// straight walk cannot do it does not do by itself: only the goal's
-    /// moving changes the answer.
+    /// here would bring it anywhere it could strike at them from, solids on
+    /// the way apart (those it goes round). They stand on something too high
+    /// or too wide to be struck at over its edge (a crate, a rock, a roof), or
+    /// over the mob's head where the walk ends (a bridge, a roof on posts); or
+    /// a face or swimming depth lies between them. A mob is a straight walker,
+    /// so what a straight walk cannot do it does not do by itself: only the
+    /// goal's moving changes the answer.
     ///
-    /// Asked of a mob that has been held, never of one that has not: hills,
-    /// rivers and roofs lie between a mob and its target in half of all
+    /// Asked of a mob that has been held, never of one that has not; and about
+    /// the ground between them only of one that the ground has held
+    /// (`held_by_ground`), or that has been drawn to and fro (`drawn_off`):
+    /// hills, rivers and roofs lie between a mob and its target in half of all
     /// chases, and the walk that is refused in the end is the walk that says
-    /// so. A pet is not asked about the ground: it swims, and one left behind
-    /// is brought to its owner by its own clock. Nor is a mob on its way
-    /// home, which is evading all the way.
+    /// so.
+    ///
+    /// A pet is not asked about any of that, nor is a mob on its way home:
+    /// whether their goal stands on something they would walk into is all.
+    /// The pet swims, and one left behind is brought to its owner by its own
+    /// clock; the mob is evading all the way.
     fn cut_off_from(&self, terrain: &crate::world::terrain::Terrain, goal: Vec3f) -> bool {
-        let hunting = !self.is_pet() && self.state == EnemyState::Chase;
-        !terrain
-            .obstacles()
-            .is_free_at(P2::of(goal), BODY_RADIUS, Span::on_foot(self.pos.y))
-            || (hunting && !terrain.walk_reaches(self.pos, goal, self.melee_range()))
+        let hunting =
+            !self.is_pet() && matches!(self.state, EnemyState::Chase | EnemyState::Attack);
+        if !hunting {
+            return !terrain.obstacles().is_free_at(
+                P2::of(goal),
+                BODY_RADIUS,
+                Span::on_foot(self.pos.y),
+            );
+        }
+        let heed_ground = self.held_by_ground || self.drawn_off;
+        !terrain.walk_reaches(self.pos, goal, self.melee_range(), heed_ground)
     }
 
     /// EQ's rule: a mob that cannot reach its target (above a face, on a
@@ -1916,16 +2141,24 @@ impl Entity {
             self.transition(EnemyState::Leash, now);
             return;
         };
+        self.drawn_off = true;
+        self.clean_since = None;
         self.stuck = Some(StuckClock {
             since: back(now, crate::world::EVADE_GRACE_SECS),
             goal: Some(next),
             start_dist: self.marked(Some(next), self.pos.distance_to(at), now),
             last_refused: now,
-            clean_since: None,
         });
     }
 
-    fn tick_attack(&mut self, targets: &[(EntityId, Vec3f)], now: Instant, events: &mut AiEvents) {
+    fn tick_attack(
+        &mut self,
+        targets: &[(EntityId, Vec3f)],
+        dt: f32,
+        now: Instant,
+        events: &mut AiEvents,
+        terrain: &crate::world::terrain::Terrain,
+    ) {
         self.maybe_switch_target_by_threat(targets);
         let Some(target_id) = self.target else {
             self.next_hater_or_home(targets, now);
@@ -1939,8 +2172,21 @@ impl Entity {
         let dist = self.pos.distance_to(target_pos);
         // Tolerance multiplier matches the GDScript `melee_range * 1.2`
         // hysteresis: avoids flapping Chase↔Attack at the boundary.
+        //
+        // A mob takes the step into its attack in one tick and swings in the
+        // next at the soonest, so somebody can touch its reach and be gone.
+        // What held it out of their reach has not let go of it for that: only
+        // the swing below lets go. (Coming within reach did. From a crate
+        // 1.4 m high, a hop in and out of it every second was a new second of
+        // everybody's blows each time, with never a swing back; the review of
+        // 2026-12-23.)
+        //
+        // And it is after them again in this same tick: with a tick for each
+        // turn, somebody in its reach for one and out of it for the next had
+        // a mob beside them that neither stepped nor swung nor was held.
         if dist > self.melee_range() * 1.2 {
             self.transition(EnemyState::Chase, now);
+            self.tick_chase(targets, dt, now, terrain);
             return;
         }
         self.face_toward(target_pos);
@@ -1950,6 +2196,7 @@ impl Entity {
         };
         if due {
             self.last_attack_at = Some(now);
+            self.let_go();
             events.hit = Some(HitIntent {
                 target: target_id,
                 amount: self.melee_swing_damage(),
@@ -4435,9 +4682,7 @@ mod tests {
                 turns += 1;
                 if put_aside {
                     // As coming a metre nearer leaves it.
-                    if let Some(c) = e.stuck.take() {
-                        e.held_carry = Some((now, c.grace_used(now)));
-                    }
+                    e.put_clock_aside(now);
                 } else {
                     // Every half second the one it is not after makes more of
                     // a nuisance of themselves (a pet's owner, a taunt).
@@ -4496,8 +4741,9 @@ mod tests {
     }
 
     /// Behind a fence it cannot pass, the same walk toward it: the clock is
-    /// cleared by each metre (the mob may yet find its way round), and what
-    /// each clock used of the second is used.
+    /// put aside at each metre (the mob may yet find its way round), what each
+    /// clock used of the second is used, and with the fence in front of it a
+    /// mob is held whether or not the step it takes meets it.
     #[test]
     fn a_metre_nearer_behind_a_fence_is_no_second_of_grace() {
         use crate::world::obstacles::Prism;
@@ -4511,22 +4757,17 @@ mod tests {
         let ann: EntityId = 1;
         let start = Instant::now();
         let mut e = chaser(on_plate(12.0, 0.7), ann, start);
-        let (mut now, mut held, mut x) = (start, false, -4.0f32);
-        // The ticks in which some clock was inside its second.
-        let mut in_grace = 0;
+        let (mut now, mut held, mut open, mut x) = (start, false, 0, -4.0f32);
         while e.state == EnemyState::Chase && now < start + Duration::from_secs(60) {
             now += Duration::from_millis(50);
             if held {
                 x = (x + 0.05).min(2.5);
             }
             let targets = vec![(ann, on_plate(x, 0.0))];
-            let _ = open_tick(&mut e, &targets, &t, now, &mut held);
-            in_grace += usize::from(e.stuck.is_some_and(|c| {
-                now.duration_since(c.since).as_secs_f32() < crate::world::EVADE_GRACE_SECS
-            }));
+            open += usize::from(open_tick(&mut e, &targets, &t, now, &mut held));
         }
         assert!(x > 0.0, "the target walked to {x}");
-        assert!(in_grace <= GRACE_TICKS, "{in_grace} ticks of grace");
+        assert!(open <= GRACE_TICKS, "open for {open} ticks");
         assert_eq!(e.state, EnemyState::Leash, "it goes home");
     }
 
@@ -4595,7 +4836,6 @@ mod tests {
             goal: Some(ann),
             start_dist: 20.0,
             last_refused: start,
-            clean_since: None,
         });
         e.apply_cc(ActiveCc {
             kind: CcKind::Root,
@@ -4609,6 +4849,712 @@ mod tests {
                 !e.is_evading(now),
                 "a mob that bumped a tree evades through a root"
             );
+        }
+    }
+
+    /// One more tick of a fight in which the mob may be in reach of its
+    /// target now and then: whether a blow would land in it (`open_tick`
+    /// counts a chase alone), and whether the mob swung.
+    fn fight_tick(
+        e: &mut Entity,
+        targets: &[(EntityId, Vec3f)],
+        t: &crate::world::terrain::Terrain,
+        now: Instant,
+        held_yet: &mut bool,
+    ) -> (bool, bool) {
+        let events = e.tick_ai(targets, &[], &[], 0.05, now, t);
+        *held_yet |= e.stuck.is_some();
+        let fighting = matches!(e.state, EnemyState::Chase | EnemyState::Attack);
+        (
+            *held_yet && fighting && !e.is_evading(now),
+            events.hit.is_some(),
+        )
+    }
+
+    /// Where somebody up on a thing `half` across is who stands `off` metres
+    /// in from the side the mob is at.
+    fn in_from(mob: Vec3f, half: f32, off: f32, y: f32) -> Vec3f {
+        // Through the point of its edge that is nearest to the mob.
+        let edge = (mob.x.clamp(-half, half), mob.z.clamp(-half, half));
+        let (dx, dz) = (edge.0 - mob.x, edge.1 - mob.z);
+        let k = off / (dx * dx + dz * dz).sqrt().max(1e-3);
+        Vec3f {
+            x: (mob.x + dx * k).clamp(-half, half),
+            y,
+            z: (mob.z + dz * k).clamp(-half, half),
+        }
+    }
+
+    /// A crate just low enough for a mob beside it to strike over its edge.
+    const LOW: f32 = 1.4;
+
+    /// One `half` across, at the end of a lane too narrow for a mob to turn
+    /// aside in: it stays where the lane meets the crate.
+    fn low_top(half: f32) -> crate::world::terrain::Terrain {
+        use crate::world::obstacles::{Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        let mut thing = Prism::rect(-half, -half, half, half, 0.0, LOW);
+        thing.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+        ground_with(&[
+            thing,
+            Prism::rect(half, 0.45, half + 9.0, 0.75, 0.0, 4.0),
+            Prism::rect(half, -0.75, half + 9.0, -0.45, 0.0, 4.0),
+        ])
+    }
+
+    /// Stepping within the mob's reach and hopping out again before it can
+    /// swing is no way to a second of grace. (The step into its attack put the
+    /// clock away, and a mob does not swing in the tick it takes that step.
+    /// From a crate 1.4 m high, somebody in its reach for one tick in every
+    /// eighteen kept it open to everyone up there for good: no swing at
+    /// anybody, and it never went home. The review of 2026-12-23; as old as
+    /// the rule.)
+    #[test]
+    fn a_touch_of_its_reach_is_no_second_of_grace() {
+        let (half, ann) = (3.0f32, 1);
+        let t = low_top(half);
+        let start = Instant::now();
+        let mut e = chaser(on_plate(9.0, 0.0), ann, start);
+        let (mut now, mut held, mut open) = (start, false, 0);
+        let (mut touches, mut swings, mut beat) = (0, 0, 0usize);
+        let mut held_at = None;
+        while matches!(e.state, EnemyState::Chase | EnemyState::Attack)
+            && now < start + Duration::from_secs(60)
+        {
+            now += Duration::from_millis(50);
+            // In for a tick, off again on a jump's arc at a run, and back.
+            let (off, up) = match beat {
+                _ if !held => (2.0, 0.0),
+                0 => (1.10, 0.0),
+                1..=13 => {
+                    let s = beat as f32 * 0.05;
+                    let far = 1.35 + 0.15 * (beat - 1) as f32;
+                    (far.min(1.9), 7.0 * s - 10.0 * s * s)
+                }
+                n => (1.9 - 0.25 * (n - 14) as f32, 0.0),
+            };
+            let targets = vec![(ann, in_from(e.pos, half, off, LOW + up))];
+            let (blow, swung) = fight_tick(&mut e, &targets, &t, now, &mut held);
+            open += usize::from(blow);
+            swings += usize::from(swung);
+            touches += usize::from(e.state == EnemyState::Attack);
+            if held {
+                held_at.get_or_insert(now);
+                beat = (beat + 1) % 18;
+            }
+        }
+        assert_eq!(swings, 0, "the test means her never to be swung at");
+        assert!(touches >= 5, "she was in its reach {touches} times");
+        assert!(
+            open <= GRACE_TICKS,
+            "open for {open} ticks over {touches} touches of its reach"
+        );
+        assert_eq!(e.state, EnemyState::Leash, "it gives up and goes home");
+        let took = now.duration_since(held_at.unwrap()).as_secs_f32();
+        assert!(
+            took <= crate::world::MOB_STUCK_SECS + 0.2,
+            "it gave up {took} s after it was held"
+        );
+    }
+
+    /// Nor when a stun lands in the tick she is there: it stands in its attack
+    /// for the length of it with her gone from its reach, and is as held as it
+    /// was.
+    #[test]
+    fn a_stun_in_the_tick_of_a_touch_does_not_open_it() {
+        let (half, ann) = (3.0f32, 1);
+        let t = low_top(half);
+        for cc in [ActiveCc::new_stun(3.0), ActiveCc::new_mez(12.0)] {
+            let start = Instant::now();
+            let mut e = chaser(on_plate(9.0, 0.0), ann, start);
+            let (mut now, mut held, mut open) = (start, false, 0);
+            let (mut beat, mut landed) = (0u32, false);
+            while matches!(e.state, EnemyState::Chase | EnemyState::Attack)
+                && now < start + Duration::from_secs(60)
+            {
+                now += Duration::from_millis(50);
+                beat += u32::from(held);
+                // Half a second into the hold she is in its reach for a tick.
+                let off = if beat == 10 { 1.10 } else { 2.0 };
+                if beat == 11 && !landed {
+                    assert_eq!(e.state, EnemyState::Attack, "she touched its reach");
+                    landed = true;
+                    e.apply_cc(cc.clone());
+                }
+                let targets = vec![(ann, in_from(e.pos, half, off, LOW))];
+                let (blow, swung) = fight_tick(&mut e, &targets, &t, now, &mut held);
+                assert!(!swung, "the test means her never to be swung at");
+                open += usize::from(blow);
+            }
+            assert!(landed);
+            assert!(open <= GRACE_TICKS, "{cc:?}: open for {open} ticks");
+            assert_eq!(e.state, EnemyState::Leash, "{cc:?}: it goes home");
+        }
+    }
+
+    /// Nor is stepping in and out of its reach from one tick to the next a way
+    /// to stand beside a mob and never be swung at. (It took a tick to turn
+    /// to its attack and a tick to turn back to the chase, and did nothing in
+    /// either: in for one and out for the next, it neither stepped nor swung
+    /// nor was held, for good. A bard whose song runs them four tenths of a
+    /// metre a tick can do that on open ground.)
+    #[test]
+    fn a_mob_danced_in_and_out_of_reach_still_comes_on() {
+        let ann: EntityId = 1;
+        let t = ground_with(&[]);
+        let start = Instant::now();
+        let mut e = chaser(on_plate(8.0, 0.0), ann, start);
+        let reach = e.melee_range();
+        let mut now = start;
+        // In for a tick and out for one, between two spots of the ground.
+        let (near, far) = (8.0 - reach + 0.02, 8.0 - reach * 1.2 - 0.02);
+        let mut swung = None;
+        for tick in 0..100 {
+            now += Duration::from_millis(50);
+            let at = if tick % 2 == 0 { near } else { far };
+            let events = e.tick_ai(&[(ann, on_plate(at, 0.0))], &[], &[], 0.05, now, &t);
+            if events.hit.is_some() {
+                swung = Some(tick);
+                break;
+            }
+        }
+        assert!(
+            swung.is_some_and(|tick| tick <= 10),
+            "it swung at {swung:?}, standing at {:?}",
+            e.pos
+        );
+    }
+
+    /// The same dance from the edge of a low crate is worth the second any
+    /// other hold is.
+    #[test]
+    fn a_dance_at_the_edge_of_its_reach_is_worth_one_second() {
+        let (half, ann) = (3.0f32, 1);
+        let t = low_top(half);
+        let start = Instant::now();
+        let mut e = chaser(on_plate(9.0, 0.0), ann, start);
+        let mut now = start;
+        // At the edge until it swings at her.
+        loop {
+            now += Duration::from_millis(50);
+            let targets = vec![(ann, in_from(e.pos, half, 0.9, LOW))];
+            let events = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+            if events.hit.is_some() {
+                break;
+            }
+            assert!(now < start + Duration::from_secs(20), "it never swung");
+        }
+        // Then out of it for a tick and in for a tick, until it gives up.
+        let (swung_at, mut held, mut open) = (now, false, 0usize);
+        for tick in 0.. {
+            now += Duration::from_millis(50);
+            let off = if tick % 2 == 0 { 2.2 } else { 0.9 };
+            let targets = vec![(ann, in_from(e.pos, half, off, LOW))];
+            let (blow, swung) = fight_tick(&mut e, &targets, &t, now, &mut held);
+            assert!(!swung, "the test means her never to be hit");
+            if !matches!(e.state, EnemyState::Chase | EnemyState::Attack) {
+                break;
+            }
+            open += usize::from(blow);
+            assert!(
+                now < swung_at + Duration::from_secs(60),
+                "open for {open} ticks and still there"
+            );
+        }
+        assert!(open <= GRACE_TICKS, "open for {open} ticks");
+    }
+
+    /// Somebody who comes into the open for a tick and is gone again opens a
+    /// mob to nobody: it would be struck in just those ticks, by everyone, and
+    /// have none of them to get anywhere in. It is open to them half a second
+    /// after it was last held (`EVADE_REFUSAL_RECENT_SECS`), as it is when
+    /// it comes round the end of a wall. (A swimmer dipping in and out of
+    /// where a mob can wade to, with the mob behind her on the shore.)
+    #[test]
+    fn a_dip_into_the_open_is_no_open_mob() {
+        let ann: EntityId = 1;
+        let t = top_of(1.0);
+        // The mob on its feet, rooted, and stunned; and how long she is down.
+        for (what, cc) in [
+            ("walking", None),
+            ("rooted", Some(ActiveCc::new_root(60.0))),
+            ("stunned", Some(ActiveCc::new_stun(60.0))),
+        ] {
+            for dip in [1usize, 4, 9] {
+                let start = Instant::now();
+                let mut e = chaser(on_plate(8.0, 0.7), ann, start);
+                let (mut now, mut held, mut open) = (start, false, 0);
+                let on_top = vec![(ann, up(0.0, 0.0))];
+                while !e.is_evading(now) {
+                    now += Duration::from_millis(50);
+                    let _ = open_tick(&mut e, &on_top, &t, now, &mut held);
+                    assert!(now < start + Duration::from_secs(20), "never held");
+                }
+                if let Some(cc) = cc.clone() {
+                    e.apply_cc(cc);
+                }
+                for tick in 0..400usize {
+                    now += Duration::from_millis(50);
+                    // Down for `dip` ticks of every twenty, five metres off on
+                    // the side the mob is at.
+                    let side = if e.pos.x.abs() >= e.pos.z.abs() {
+                        (e.pos.x.signum(), 0.0)
+                    } else {
+                        (0.0, e.pos.z.signum())
+                    };
+                    let down = on_plate(e.pos.x + 5.0 * side.0, e.pos.z + 5.0 * side.1);
+                    let targets = if tick % 20 < dip {
+                        vec![(ann, down)]
+                    } else {
+                        on_top.clone()
+                    };
+                    let blow = open_tick(&mut e, &targets, &t, now, &mut held);
+                    if e.state != EnemyState::Chase {
+                        break;
+                    }
+                    open += usize::from(blow);
+                }
+                assert_eq!(
+                    open, 0,
+                    "{what}, down for {dip} ticks of twenty: open for {open} ticks"
+                );
+            }
+        }
+    }
+
+    /// A swing at them is what gives a mob its second back: somebody on a low
+    /// crate who steps to its edge to fight is struck at there and may strike
+    /// back, and the mob does not go home. They never get more for a swing
+    /// than they would on the ground, where a mob is open from one of its
+    /// swings to the next.
+    #[test]
+    fn a_swing_is_worth_a_second() {
+        let (half, ann) = (3.0f32, 1);
+        let t = low_top(half);
+        let start = Instant::now();
+        let mut e = chaser(on_plate(9.0, 0.0), ann, start);
+        let (mut now, mut held, mut open) = (start, false, 0);
+        let (mut swings, mut away) = (0usize, 0u32);
+        for _ in 0..1_200 {
+            now += Duration::from_millis(50);
+            // At the edge until it has swung at her, then back for three
+            // seconds.
+            let off = if held && away == 0 { 0.9 } else { 2.2 };
+            let targets = vec![(ann, in_from(e.pos, half, off, LOW))];
+            let (blow, swung) = fight_tick(&mut e, &targets, &t, now, &mut held);
+            open += usize::from(blow);
+            away = away.saturating_sub(1);
+            if swung {
+                swings += 1;
+                away = 60;
+                assert!(!e.is_evading(now), "it evades as it swings");
+            }
+            assert!(
+                matches!(e.state, EnemyState::Chase | EnemyState::Attack),
+                "it gave up on somebody it is fighting"
+            );
+        }
+        let between = (e.attack_interval() * 20.0) as usize;
+        assert!(swings >= 10, "it swung {swings} times");
+        assert!(
+            open >= swings * 15 && open <= swings * between + GRACE_TICKS,
+            "open for {open} ticks over {swings} swings"
+        );
+    }
+
+    /// Nor do a stun or a mez open a mob held below its target. (It took no
+    /// step while it stood frozen, so half a second in it was no longer held
+    /// "lately", and no longer giving up: a Shield Bash in the grace second
+    /// was worth three more, three Warriors taking turns kept it open for
+    /// good, and so did an Enchanter whose next Mesmerize landed with the blow
+    /// that broke the last. The review of 2026-12-23; as old as the rule.)
+    #[test]
+    fn a_stun_or_a_mez_does_not_open_a_mob_held_below_its_target() {
+        let ann: EntityId = 1;
+        let t = top_of(1.0);
+        let targets = vec![(ann, up(0.0, 0.0))];
+        let mut wrong = Vec::new();
+        // What it is, how often one of them has it ready, how many of them,
+        // and how long into the hold the first one lands.
+        for (what, cc, every, hands, after) in [
+            ("a stun", ActiveCc::new_stun(3.0), 8.0f32, 1usize, 0.9f32),
+            ("three stunning", ActiveCc::new_stun(3.0), 8.0, 3, 0.9),
+            ("three stunning", ActiveCc::new_stun(3.0), 8.0, 3, 0.0),
+            ("a mez", ActiveCc::new_mez(12.0), 12.0, 1, 0.9),
+            ("two mezzing", ActiveCc::new_mez(12.0), 12.0, 2, 0.5),
+        ] {
+            let start = Instant::now();
+            let mut e = chaser(on_plate(8.0, 0.7), ann, start);
+            let (mut now, mut held, mut open, mut landed) = (start, false, 0, 0);
+            let mut held_at = None;
+            let mut ready = vec![start; hands];
+            while e.state == EnemyState::Chase && now < start + Duration::from_secs(90) {
+                now += Duration::from_millis(50);
+                // What they do comes before what it does in a tick, and none
+                // of it touches a mob that evades: a blow, which ends a mez
+                // and waits for the next one to be ready, and that.
+                let since = held_at.map_or(-1.0, |at| now.duration_since(at).as_secs_f32());
+                if since >= 0.0 && !e.is_evading(now) {
+                    let next = ready.iter_mut().find(|r| **r <= now);
+                    if !e.is_mezzed() || next.is_some() {
+                        open += 1;
+                        e.clear_mez();
+                        if let Some(next) = next.filter(|_| since >= after && !e.is_stunned()) {
+                            *next = now + Duration::from_secs_f32(every);
+                            e.apply_cc(cc.clone());
+                            landed += 1;
+                        }
+                    }
+                }
+                let _ = open_tick(&mut e, &targets, &t, now, &mut held);
+                if held {
+                    held_at.get_or_insert(now);
+                }
+            }
+            let took = held_at.map_or(0.0, |at| now.duration_since(at).as_secs_f32());
+            if landed == 0 {
+                wrong.push(format!("{what} from {after} s in: none landed"));
+            }
+            if open > GRACE_TICKS
+                || e.state != EnemyState::Leash
+                || took > crate::world::MOB_STUCK_SECS + 0.2
+            {
+                wrong.push(format!(
+                    "{what} from {after} s in: struck in {open} ticks, {landed} landed, {:?} \
+                     after {took:.1} s",
+                    e.state
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// In the open a stun, a mez and a root are what they are anywhere,
+    /// whatever the mob had bumped on its way when they landed.
+    #[test]
+    fn a_mob_frozen_on_its_way_to_somebody_is_open() {
+        use crate::world::obstacles::Prism;
+        let ann: EntityId = 1;
+        let t = ground_with(&[Prism::rect(5.0, -0.3, 5.6, 0.3, 0.0, 3.0)]);
+        let targets = vec![(ann, on_plate(-12.0, 0.0))];
+        for cc in [
+            ActiveCc::new_stun(12.0),
+            ActiveCc::new_mez(12.0),
+            ActiveCc::new_root(12.0),
+        ] {
+            let start = Instant::now();
+            let mut e = chaser(on_plate(8.0, 0.0), ann, start);
+            let mut now = until_stuck(&mut e, &targets, &[], &t, start);
+            e.apply_cc(cc.clone());
+            for _ in 0..230 {
+                now += Duration::from_millis(50);
+                let _ = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+                assert!(!e.is_evading(now), "{cc:?}: it evades in the open");
+                assert_eq!(e.state, EnemyState::Chase, "{cc:?}: it gave up");
+            }
+        }
+    }
+
+    /// Whether a mob can get to somebody is asked of where they are now, and
+    /// of who it is after now, though a root keeps it from taking a step: it
+    /// is open to them half a second after it was last held out from anybody.
+    /// (The word of its last step stood for as long as the root did. A
+    /// Druid's root on a wolf below their rock, and they jumped down to shoot
+    /// it: it evaded, and gave them up eight seconds on; the same for the
+    /// tank who came for it, and for the next on its list.)
+    #[test]
+    fn a_rooted_mob_is_open_to_who_comes_into_the_open() {
+        let t = top_of(1.0);
+        let (ann, bob): (EntityId, EntityId) = (1, 2);
+        for case in ["she comes down", "a tank comes", "the next on its list"] {
+            let start = Instant::now();
+            let mut e = chaser(on_plate(8.0, 0.7), ann, start);
+            let (mut now, mut held) = (start, false);
+            let mut held_at = None;
+            let mut rooted = false;
+            // Ann on the rock, until the mob has evaded for a second.
+            let on_top = vec![(ann, up(0.0, 0.0))];
+            while held_at.is_none_or(|at| now < at + Duration::from_secs(2)) {
+                now += Duration::from_millis(50);
+                let _ = open_tick(&mut e, &on_top, &t, now, &mut held);
+                if held {
+                    let at: Instant = *held_at.get_or_insert(now);
+                    if !rooted && now >= at + Duration::from_millis(500) {
+                        rooted = true;
+                        e.apply_cc(ActiveCc::new_root(20.0));
+                    }
+                }
+                assert!(now < start + Duration::from_secs(20), "never held");
+            }
+            assert!(
+                e.is_evading(now) && e.is_rooted(),
+                "{case}: held up to here"
+            );
+            // Ten metres off on the side it is at, nothing between them.
+            let (dx, dz) = if e.pos.x.abs() >= e.pos.z.abs() {
+                (10.0 * e.pos.x.signum(), 0.0)
+            } else {
+                (0.0, 10.0 * e.pos.z.signum())
+            };
+            let open_ground = on_plate(e.pos.x + dx, e.pos.z + dz);
+            let targets = match case {
+                "she comes down" => vec![(ann, open_ground)],
+                _ => vec![(ann, up(0.0, 0.0)), (bob, open_ground)],
+            };
+            e.threat
+                .insert(bob, if case == "a tank comes" { 1_000.0 } else { 1.0 });
+            let who = if case == "she comes down" { ann } else { bob };
+            let mut after = 0;
+            while e.is_rooted() {
+                now += Duration::from_millis(50);
+                let _ = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+                assert_eq!(e.state, EnemyState::Chase, "{case}: it gave up on {who}");
+                if e.target == Some(who) {
+                    after += 1;
+                    assert!(
+                        after <= 11 || !e.is_evading(now),
+                        "{case}: it evades somebody in the open, {after} ticks after it turned \
+                         to them"
+                    );
+                }
+            }
+            assert!(after > 100, "{case}: it was after them for {after} ticks");
+        }
+    }
+
+    /// What it had used of its second stays used through a root, however long
+    /// she stands in the open meanwhile: up on her rock again she has none.
+    #[test]
+    fn a_long_root_gives_no_second_back() {
+        let t = top_of(1.0);
+        let ann: EntityId = 1;
+        let start = Instant::now();
+        let mut e = chaser(on_plate(8.0, 0.7), ann, start);
+        let (mut now, mut held) = (start, false);
+        let on_top = vec![(ann, up(0.0, 0.0))];
+        while !e.is_evading(now) {
+            now += Duration::from_millis(50);
+            let _ = open_tick(&mut e, &on_top, &t, now, &mut held);
+            assert!(now < start + Duration::from_secs(20), "never held");
+        }
+        e.apply_cc(ActiveCc::new_root(20.0));
+        let out = |v: f32| v + 10.0 * v.signum();
+        let down = vec![(ann, on_plate(out(e.pos.x), out(e.pos.z)))];
+        for _ in 0..200 {
+            now += Duration::from_millis(50);
+            let _ = e.tick_ai(&down, &[], &[], 0.05, now, &t);
+        }
+        assert!(e.is_rooted() && !e.is_evading(now), "open to her out there");
+        for tick in 0..60 {
+            now += Duration::from_millis(50);
+            let blow = open_tick(&mut e, &on_top, &t, now, &mut held);
+            assert!(!blow, "open {tick} ticks after she was up again");
+        }
+    }
+
+    /// A tree bumped in a chase costs a mob that half second and no more,
+    /// though there is always another tree between it and somebody running
+    /// through a wood. (Every free step with a tree somewhere ahead counted as
+    /// held once one had been: it evaded for seven seconds, in full stride,
+    /// and then gave up.)
+    #[test]
+    fn a_mob_running_through_a_wood_is_open() {
+        use crate::world::obstacles::Prism;
+        let ann: EntityId = 1;
+        let trunks: Vec<Prism> = (0..9)
+            .map(|k| Prism::round(-32.0 + 8.0 * k as f32, 0.0, 0.35, 6, 0.0, 6.0))
+            .collect();
+        let t = ground_with(&trunks);
+        for speed in [3.0f32, 3.6, 4.5] {
+            let start = Instant::now();
+            let mut e = chaser(on_plate(-38.0, 0.0), ann, start);
+            e.mob.speed = speed;
+            let mut now = start;
+            let (mut evading, mut ticks, mut bumps) = (0, 0, 0);
+            for tick in 0..260 {
+                now += Duration::from_millis(50);
+                let targets = vec![(ann, on_plate(-28.0 + 0.25 * tick as f32, 0.3))];
+                let before = e.stuck.map(|c| c.last_refused);
+                let _ = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+                if e.state != EnemyState::Chase {
+                    break;
+                }
+                ticks += 1;
+                evading += usize::from(e.is_evading(now));
+                bumps += usize::from(before != e.stuck.map(|c| c.last_refused));
+            }
+            assert!(bumps > 0, "{speed} m/s: it met no tree");
+            assert!(ticks > 150, "{speed} m/s: {ticks} ticks");
+            assert!(
+                evading * 10 <= ticks * 3,
+                "{speed} m/s: evading for {evading} of {ticks} ticks"
+            );
+        }
+    }
+
+    /// Somebody on a crate low enough for the mob to strike at them from the
+    /// ground is somebody it can get to, whatever it bumped on its way: it is
+    /// open as it comes, and it comes. (Standing on anything at all was being
+    /// cut off, once it had bumped something: it evaded all the way to them,
+    /// and one that was snared gave up before it got there.)
+    #[test]
+    fn a_crate_it_can_strike_over_is_no_perch() {
+        use crate::world::obstacles::{Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        let ann: EntityId = 1;
+        for (top, half) in [(1.0f32, 0.8f32), (1.0, 0.5), (1.4, 0.5)] {
+            let mut low = Prism::rect(-half, -half, half, half, 0.0, top);
+            low.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+            // And a post in its way.
+            let t = ground_with(&[low, Prism::rect(19.0, -0.3, 19.6, 0.3, 0.0, 4.0)]);
+            let targets = vec![(
+                ann,
+                Vec3f {
+                    x: 0.0,
+                    y: top,
+                    z: 0.0,
+                },
+            )];
+            for (speed, snared) in [(2.5f32, 0.0f32), (4.0, 0.0), (4.2, 0.5)] {
+                let start = Instant::now();
+                let mut e = chaser(on_plate(22.0, 0.0), ann, start);
+                e.mob.speed = speed;
+                let (mut now, mut held, mut evading) = (start, false, 0);
+                while e.state == EnemyState::Chase && now < start + Duration::from_secs(60) {
+                    now += Duration::from_millis(50);
+                    if snared > 0.0 && !held {
+                        e.active_cc.clear();
+                        e.apply_cc(ActiveCc::new_snare(snared, 30.0));
+                    }
+                    let _ = open_tick(&mut e, &targets, &t, now, &mut held);
+                    evading += usize::from(e.is_evading(now));
+                }
+                let what = format!("{top} m crate, {speed} m/s, snared {snared}");
+                assert!(held, "{what}: the post held it");
+                assert_eq!(e.state, EnemyState::Attack, "{what}: it gets there");
+                assert!(evading <= 20, "{what}: evading for {evading} ticks");
+            }
+        }
+    }
+
+    /// A pond or a gully that lies between a mob and its target holds nobody
+    /// who never comes to it: whether the ground is in the way is asked of a
+    /// mob the ground has stopped. (A mob that had bumped a tree evaded for as
+    /// long as the straight line to somebody running round a pond crossed it,
+    /// with not a step refused.)
+    #[test]
+    fn a_pond_it_never_comes_to_does_not_hold_a_mob() {
+        use crate::world::obstacles::{Obstacles, Prism};
+        let ann: EntityId = 1;
+        let mut heights = Vec::with_capacity(61 * 61);
+        for iz in 0..=60 {
+            for ix in 0..=60 {
+                let (x, z) = (ix as f32 - 30.0, iz as f32 - 30.0);
+                let off = (9.0 - (x * x + z * z).sqrt()).max(0.0);
+                heights.push((10.0 - 1.5 * off).max(4.0));
+            }
+        }
+        let t = crate::world::terrain::Terrain::from_heights(60, 1.0, [0.0; 3], 0.0, heights)
+            .unwrap()
+            .with_waters(std::sync::Arc::new(
+                crate::world::water::Waters::new(vec![crate::world::water::Water {
+                    name: "the pond".into(),
+                    center: [0.0, 0.0],
+                    level: 9.0,
+                    radius: 12.0,
+                }])
+                .unwrap(),
+            ))
+            .with_obstacles(std::sync::Arc::new(
+                Obstacles::from_prisms(&[Prism::rect(19.0, -0.3, 19.6, 0.3, 0.0, 14.0)]).unwrap(),
+            ));
+        let bank = |x: f32, z: f32| Vec3f { x, y: 10.0, z };
+        let start = Instant::now();
+        let mut e = chaser(bank(22.0, 0.0), ann, start);
+        let (mut now, mut held, mut evading, mut across) = (start, false, 0, 0);
+        for tick in 0..100 {
+            now += Duration::from_millis(50);
+            let her = bank(-11.0, 1.0 + 0.15 * tick as f32);
+            // How near the pond's middle the straight line to her passes.
+            let (dx, dz) = (her.x - e.pos.x, her.z - e.pos.z);
+            let off = (e.pos.x * dz - e.pos.z * dx).abs() / (dx * dx + dz * dz).sqrt();
+            let _ = open_tick(&mut e, &[(ann, her)], &t, now, &mut held);
+            across += usize::from(held && off < 7.0);
+            evading += usize::from(e.is_evading(now));
+            assert!(
+                e.pos.xz_distance_to(bank(0.0, 0.0)) > 9.5,
+                "it came to the water at {:?}",
+                e.pos
+            );
+        }
+        assert!(held, "the post held it");
+        assert!(across > 40, "the pond lay between them for {across} ticks");
+        assert_eq!(evading, 0, "evading, with nothing in its way");
+    }
+
+    /// A second of running free gives a mob its second back, also when the
+    /// clock had been put aside by then (it had come a metre nearer first).
+    #[test]
+    fn a_mob_that_has_run_free_has_its_second_back() {
+        use crate::world::obstacles::Prism;
+        let ann: EntityId = 1;
+        // A post in its way at first, and a long wall further on.
+        let t = ground_with(&[
+            Prism::rect(5.0, -0.3, 5.6, 0.3, 0.0, 3.0),
+            Prism::rect(-9.4, -30.0, -9.0, 30.0, 0.0, 3.0),
+        ]);
+        let start = Instant::now();
+        let mut e = chaser(on_plate(8.0, 0.0), ann, start);
+        let (mut now, mut held) = (start, false);
+        // She stands this side of the wall until it has run a while, then is
+        // on the far side of it.
+        while e.pos.x > -0.5 {
+            now += Duration::from_millis(50);
+            let _ = open_tick(&mut e, &[(ann, on_plate(-6.0, 0.0))], &t, now, &mut held);
+            assert!(now < start + Duration::from_secs(20));
+        }
+        assert!(held, "the post held it");
+        let beyond = vec![(ann, on_plate(-13.0, 0.0))];
+        let (mut open, mut at_the_wall) = (0, None);
+        while e.state == EnemyState::Chase && !e.is_evading(now) {
+            now += Duration::from_millis(50);
+            let _ = open_tick(&mut e, &beyond, &t, now, &mut held);
+            if e.stuck.is_some() {
+                at_the_wall.get_or_insert(now);
+            }
+            open += usize::from(at_the_wall.is_some() && !e.is_evading(now));
+            assert!(now < start + Duration::from_secs(40), "never held");
+        }
+        assert!(
+            (18..=GRACE_TICKS).contains(&open),
+            "its second at the wall was {open} ticks"
+        );
+    }
+
+    /// And so does having been held by nothing for as long as a mob takes to
+    /// give up (`MOB_STUCK_SECS`), when it has glanced off one thing after
+    /// another all that time and never had a whole clean second.
+    #[test]
+    fn what_held_a_mob_long_ago_is_forgotten() {
+        let tick = Duration::from_millis(50);
+        for (later, used) in [(7.5f32, 1.0f32), (8.5, 0.0)] {
+            let start = Instant::now();
+            let mut e = chaser(on_plate(8.0, 0.0), 1, start);
+            let mut now = start;
+            for _ in 0..30 {
+                now += tick;
+                assert!(!e.stuck_too_long(Stride::Held, Some(1), 9.0, now));
+            }
+            // A metre and a half nearer, and its clock is put aside.
+            now += tick;
+            assert!(!e.stuck_too_long(Stride::Glance, Some(1), 7.5, now));
+            assert!(e.stuck.is_none() && e.held_carry.is_some());
+            let again = now + Duration::from_secs_f32(later);
+            while now < again {
+                now += tick;
+                assert!(!e.stuck_too_long(Stride::Glance, Some(1), 7.0, now));
+            }
+            now += tick;
+            assert!(!e.stuck_too_long(Stride::Held, Some(1), 7.0, now));
+            assert_eq!(e.grace_used(now), used, "held again {later} s on");
         }
     }
 
@@ -5236,6 +6182,64 @@ mod tests {
         assert_eq!(e.state, EnemyState::Attack, "it reaches him");
     }
 
+    /// Two of them in two places it cannot get to have one second of grace
+    /// between them as well, one on a crate and one over the river. The way
+    /// from the crate to the river's edge is no run at anybody: it is held all
+    /// along it from the tick it gives up on the one and turns to the other.
+    /// (Open all that way, it was struck by both, who were both on its list
+    /// again for it, and it went to and fro between them for good.)
+    #[test]
+    fn a_mob_that_gives_up_on_one_is_held_on_the_way_to_the_next() {
+        use crate::world::obstacles::{Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        // Sixty metres of level ground with a river across it, thirteen metres
+        // off, and a crate in the middle.
+        let heights = (0..=60)
+            .flat_map(|iz: i32| {
+                let bed = (13..=21).contains(&(iz - 30));
+                (0..=60).map(move |_| if bed { -4.0 } else { 0.0 })
+            })
+            .collect();
+        let mut thing = Prism::rect(-1.0, -1.0, 1.0, 1.0, 0.0, PERCH);
+        thing.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+        let t = crate::world::terrain::Terrain::from_heights(60, 1.0, [0.0; 3], -10.0, heights)
+            .unwrap()
+            .with_waters(std::sync::Arc::new(
+                crate::world::water::Waters::new(vec![crate::world::water::Water {
+                    name: "the river".into(),
+                    center: [0.0, 0.0],
+                    level: -0.5,
+                    radius: 60.0,
+                }])
+                .unwrap(),
+            ))
+            .with_obstacles(std::sync::Arc::new(
+                Obstacles::from_prisms(&[thing]).unwrap(),
+            ));
+        let (ann, bob): (EntityId, EntityId) = (1, 2);
+        let targets = vec![(ann, up(0.0, 0.0)), (bob, on_plate(0.0, 23.5))];
+        for (first, second) in [(ann, bob), (bob, ann)] {
+            let start = Instant::now();
+            let mut e = chaser(on_plate(0.7, 6.0), first, start);
+            e.threat.insert(second, 5.0);
+            let (mut now, mut held, mut open) = (start, false, 0);
+            let mut after = std::collections::HashSet::new();
+            while e.state == EnemyState::Chase && now < start + Duration::from_secs(120) {
+                now += Duration::from_millis(50);
+                if open_tick(&mut e, &targets, &t, now, &mut held) {
+                    open += 1;
+                    for who in [ann, bob] {
+                        *e.threat.entry(who).or_insert(0.0) += 10.0;
+                        *e.aggro.entry(who).or_insert(0.0) += 10.0;
+                    }
+                }
+                after.extend(e.target);
+            }
+            assert_eq!(after.len(), 2, "it was after both of them");
+            assert!(open <= GRACE_TICKS, "from {first}: open for {open} ticks");
+            assert_eq!(e.state, EnemyState::Leash, "from {first}: it goes home");
+        }
+    }
+
     /// Only a mob on the hunt is asked whether a straight walk would get it
     /// there. A pet that has bumped something swims after its owner over deep
     /// water (it was no worse off for the bump, and is not fetched to them in
@@ -5250,7 +6254,6 @@ mod tests {
                 goal,
                 start_dist: far,
                 last_refused: start,
-                clean_since: None,
             })
         };
         let start = Instant::now();
@@ -5292,6 +6295,7 @@ mod tests {
         e.pos = on_plate(0.0, -20.0);
         e.transition(EnemyState::Leash, start);
         e.stuck = bumped(start, None, 30.0);
+        e.held_by_ground = true;
         let mut now = start;
         let mut last = e.pos;
         while e.state == EnemyState::Leash && now < start + Duration::from_secs(60) {

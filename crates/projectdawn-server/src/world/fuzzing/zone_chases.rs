@@ -23,6 +23,10 @@ struct Sum {
     evading: u64,
     /// The time those took, all told.
     ticks: u64,
+    /// The same two of the chases it gave up or ran out of time in, which a
+    /// share of the others alone says nothing about.
+    lost_in_sight: u64,
+    lost_evading: u64,
 }
 
 impl Sum {
@@ -33,13 +37,17 @@ impl Sum {
     fn evading_share(&self) -> f64 {
         self.evading as f64 / self.in_sight.max(1) as f64
     }
+
+    fn lost_evading_share(&self) -> f64 {
+        self.lost_evading as f64 / self.lost_in_sight.max(1) as f64
+    }
 }
 
 /// A mob that can walk to somebody gets there, and is open nearly all the way.
-/// (On the same 1,500 pairs the rule before 2026-12-22's and this one ended
+/// (On the same 3,000 pairs the rule before 2026-12-22's and this one ended
 /// every chase alike. What changed is the share of the way a mob evades among
-/// solids: one tick in 400 after somebody standing, one in 140 after somebody
-/// running, where it was one in 900 and one in 370; in the open next to none,
+/// solids: one tick in 100 after somebody standing, one in 150 after somebody
+/// running, where it was one in 240 and one in 280; in the open next to none,
 /// before and after.) More on request:
 /// `PD_ZONE_CHASES=4000 cargo test --release a_mob_that_can_walk -- --nocapture`.
 #[test]
@@ -98,7 +106,7 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
             mob.transition(EnemyState::Chase, start);
             let sum = &mut sums[usize::from(runs) * 2 + usize::from(among)];
             sum.chases += 1;
-            let (mut in_sight, mut evading) = (0u64, 0u64);
+            let (mut in_sight, mut evading, mut there) = (0u64, 0u64, false);
             let mut heading = toward;
             for tick in 0..1_200u32 {
                 let now = start + TICK_DT * (tick + 1);
@@ -119,9 +127,8 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
                 let _ = mob.tick_ai(&[(1, her)], &[], &[], TICK_DT.as_secs_f32(), now, &terrain);
                 match mob.state {
                     EnemyState::Attack => {
+                        there = true;
                         sum.reached += 1;
-                        sum.in_sight += in_sight;
-                        sum.evading += evading;
                         sum.ticks += u64::from(tick);
                         break;
                     }
@@ -136,6 +143,13 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
                     evading += u64::from(mob.is_evading(now));
                 }
             }
+            if there {
+                sum.in_sight += in_sight;
+                sum.evading += evading;
+            } else {
+                sum.lost_in_sight += in_sight;
+                sum.lost_evading += evading;
+            }
         }
     }
     for (who, s) in [
@@ -149,11 +163,12 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
     {
         println!(
             "{who}: {} chases, it got there in {:.1}%, gave up {:.1}%; evading {:.2}% of the ticks \
-             in sight of those, {:.1} s on the way",
+             in sight of those ({:.2}% of the others), {:.1} s on the way",
             s.chases,
             100.0 * s.reached_share(),
             100.0 * f64::from(s.gave_up) / f64::from(s.chases.max(1)),
             100.0 * s.evading_share(),
+            100.0 * s.lost_evading_share(),
             s.ticks as f64 * 0.05 / f64::from(s.reached.max(1)),
         );
     }
@@ -169,9 +184,17 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
     assert!(among.reached_share() > 0.85, "{among:?}");
     assert!(open.evading_share() < 0.005, "{open:?}");
     assert!(among.evading_share() < 0.02, "{among:?}");
-    // Somebody running draws it round things, and it is held more.
+    // Somebody running draws it round things, and it is held more; and one it
+    // loses is one it may be struck by all the same, on the way.
+    assert!(open_running.reached_share() > 0.5, "{open_running:?}");
+    assert!(among_running.reached_share() > 0.4, "{among_running:?}");
     assert!(open_running.evading_share() < 0.01, "{open_running:?}");
     assert!(among_running.evading_share() < 0.03, "{among_running:?}");
+    assert!(open_running.lost_evading_share() < 0.03, "{open_running:?}");
+    assert!(
+        among_running.lost_evading_share() < 0.10,
+        "{among_running:?}"
+    );
 }
 
 /// Whether there are solids to go round within twelve metres of a point: six

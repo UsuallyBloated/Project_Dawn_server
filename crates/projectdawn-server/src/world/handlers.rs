@@ -851,6 +851,17 @@ pub fn handle_message(
                 // handshake — drop silently.
                 return Outcome::Continue;
             }
+            // Nobody walks the world before entering it. A body that has
+            // connected and not yet sent EnterWorld is in nobody's sight: no
+            // mob can find it, no player is told of it, it does not breathe.
+            // Moved by its Moves all the same, as it was until 2026-12-22, a
+            // modified client that held EnterWorld back walked the whole
+            // zone unseen and unhurt (past every camp, to a corpse, to a
+            // named mob's door), was told who and what was in each place it
+            // crossed, and entered, or quit and was saved, where it liked.
+            if !conn.in_world {
+                return Outcome::Continue;
+            }
             // A forged non-finite direction (NaN/Inf) would slip through
             // clamp_length below (`len > max` is false for NaN) and poison
             // conn.pos — after which every `dist > RANGE` gate passes, since

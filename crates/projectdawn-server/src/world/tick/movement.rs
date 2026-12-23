@@ -590,7 +590,12 @@ pub(super) fn run_movement(
     // a mutable borrow on `connections` while also needing it for
     // the fan-out reads.
     let mut cell_changes: Vec<(ClientId, (i32, i32), (i32, i32))> = Vec::new();
-    for (client_id, conn) in connections.iter_mut().filter(|(_, c)| c.ready) {
+    // (Only bodies in the world: one that has connected and not entered is
+    // where it was saved until it does, whatever its client sends.)
+    for (client_id, conn) in connections
+        .iter_mut()
+        .filter(|(_, c)| c.ready && c.in_world)
+    {
         move_body(
             &mut *server,
             *client_id,

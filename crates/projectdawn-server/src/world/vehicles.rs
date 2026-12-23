@@ -1011,11 +1011,21 @@ pub fn way_off(terrain: &Terrain, kind: &VehicleKind, pose: Pose, from: P2) -> O
         .or_else(|| under_the_hull(terrain, kind, pose))
 }
 
+/// Whether an air vehicle's hull this far over something is low over it: no
+/// further than one lands from (`VEHICLE_LAND_HEIGHT`), and a hair for the
+/// rounding. (The one place that says so: with the hair allowed over the spot
+/// people step down to and not over the floor she lies above, a ship just at
+/// the limit was low by the one and not by the other; the voyage soak,
+/// 2026-12-23.) A height that is no number is not low.
+pub fn low_enough(height: f32) -> bool {
+    height <= VEHICLE_LAND_HEIGHT + 1e-3
+}
+
 /// Whether a body leaving a vehicle at `pose` steps down to `spot` and does
-/// not drop to it: off an air vehicle it is no further under the hull's base
-/// than one lands from (`VEHICLE_LAND_HEIGHT`). A boat lies on the water.
+/// not drop to it: an air vehicle is low over it (`low_enough`). A boat lies
+/// on the water.
 fn no_drop(kind: &VehicleKind, pose: Pose, spot: Vec3f) -> bool {
-    kind.medium != Medium::Air || pose.pos.y - spot.y <= VEHICLE_LAND_HEIGHT + 1e-3
+    kind.medium != Medium::Air || low_enough(pose.pos.y - spot.y)
 }
 
 /// The spot under a vehicle a body leaving it may be set down on, when there
@@ -1175,8 +1185,9 @@ pub struct Vehicle {
     /// one). Where on the deck is the body's own (`connection::Place::Deck`).
     pub walkers: Vec<ClientId>,
     /// The last spot under the hull's middle a body could be set down on
-    /// (`landing_spot`): where everyone aboard goes when the vehicle ends,
-    /// and where anyone aboard is saved.
+    /// (`set_down_spot`): where everyone aboard goes when the vehicle ends,
+    /// and where anyone aboard is saved, unless it has landed
+    /// (`tick/vehicles.rs`, `landed_on`).
     pub set_down: Vec3f,
     /// Rises with every step taken: the watchers' interpolation.
     pub sequence: u32,

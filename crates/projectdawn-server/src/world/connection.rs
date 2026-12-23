@@ -83,9 +83,11 @@ pub struct Aboard {
     /// it in place of the seat's, so a vehicle and everyone aboard it change
     /// cell in the same tick.
     pub vehicle_pos: Vec3f,
-    /// The vehicle's set-down spot as of the last vehicle step: bare ground
-    /// a foot reaches, where this body is put when it leaves the vehicle any
-    /// way but by landing, and what a save writes (never a seat in the air).
+    /// Where this body is put when something other than itself takes it off
+    /// the vehicle, and what a save writes (never a seat in the air), as of
+    /// the last vehicle step: the ground an air vehicle that is low has landed
+    /// on, else the vehicle's set-down spot. Bare ground a foot reaches, or
+    /// off a boat water a swimmer does.
     pub set_down: Vec3f,
 }
 
@@ -1357,10 +1359,10 @@ impl PerConnection {
 
     /// The position a save writes: where the body is, except that nobody is
     /// saved in the air or in a seat: a GM in flight on the ground under them,
-    /// a body aboard a vehicle at the vehicle's set-down spot (bare ground a
-    /// foot reaches, wherever the vehicle was when the save came). Every login
-    /// starts on foot, and a body saved in the air would read to the movement
-    /// step as a walk-off.
+    /// a body aboard a vehicle where that would set it down (`Aboard::set_down`,
+    /// wherever the vehicle was when the save came). Every login starts on
+    /// foot, and a body saved in the air would read to the movement step as a
+    /// walk-off.
     pub fn saved_pos(&self) -> Vec3f {
         if let Some(a) = self.aboard {
             return a.set_down;

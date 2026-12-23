@@ -1151,16 +1151,21 @@ fn low_spot(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<Vec3f> 
     })
 }
 
-/// Where everyone aboard a vehicle is put when it ends where it is, and
-/// whether it had landed there, by the soak's own reading of the design: an
-/// air vehicle that is low has, and they get off it; from any other they are
-/// put at its set-down spot.
-fn ends_at(terrain: &Terrain, v: &VehicleWas) -> (Vec3f, bool) {
-    let low = match v.kind.medium {
-        Medium::Air => low_spot(terrain, v.kind, v.pose),
+/// Where everyone aboard a vehicle is put when it ends where it is, or when
+/// anything else but themselves takes them off it there, and whether it had
+/// landed, by the soak's own reading of the design: an air vehicle that is
+/// low has, and they get off it; from any other they are put at its set-down
+/// spot.
+fn left_at(terrain: &Terrain, kind: &VehicleKind, pose: Pose, set_down: Vec3f) -> (Vec3f, bool) {
+    let low = match kind.medium {
+        Medium::Air => low_spot(terrain, kind, pose),
         Medium::Water => None,
     };
-    (low.unwrap_or(v.set_down), low.is_some())
+    (low.unwrap_or(set_down), low.is_some())
+}
+
+fn ends_at(terrain: &Terrain, v: &VehicleWas) -> (Vec3f, bool) {
+    left_at(terrain, v.kind, v.pose, v.set_down)
 }
 
 /// The level of the water at (x, z) when a boat of this kind floats on it,
@@ -2766,12 +2771,13 @@ impl Voyage {
             );
             assert!(conn.untouchable());
             let saved = conn.saved_pos();
+            let (at, landed) = left_at(terrain, vehicle.kind, vehicle.pose, vehicle.set_down);
             assert!(
                 fits(terrain, vehicle.kind.medium, saved)
-                    && (saved.x - vehicle.set_down.x).abs() <= EPS
-                    && (saved.z - vehicle.set_down.z).abs() <= EPS,
-                "player {cid} aboard would be saved at {saved:?}, not the vehicle's set-down \
-                 spot, {}",
+                    && (saved.x - at.x).abs() <= EPS
+                    && (saved.z - at.z).abs() <= EPS,
+                "player {cid} aboard would be saved at {saved:?}, not at {at:?} (the vehicle \
+                 landed: {landed}), {}",
                 self.what()
             );
             let filed = conn.aoi_pos();
@@ -2934,9 +2940,9 @@ impl Voyage {
             .filter(|(_, c)| c.hp <= 0.0 && !c.death_processed)
             .map(|(cid, c)| {
                 let seat = c.aboard.and_then(|a| {
-                    self.vehicles
-                        .get(&a.vehicle)
-                        .map(|v| (a.set_down, v.kind.medium))
+                    let v = self.vehicles.get(&a.vehicle)?;
+                    let (at, _) = left_at(&self.terrain, v.kind, v.pose, v.set_down);
+                    Some((at, v.kind.medium))
                 });
                 (*cid, seat)
             })

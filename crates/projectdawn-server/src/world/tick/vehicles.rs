@@ -32,7 +32,9 @@
 //!   over. `Obstacles::place` is never used for it.
 //! - Every server move of a body takes it off its vehicle first
 //!   (`PerConnection::teleport_to`), a death sets it down before the corpse
-//!   is made (`set_down_the_dying`), and a save writes the set-down spot.
+//!   is made (`set_down_the_dying`), and a save writes where it would be set
+//!   down: the ground an air vehicle has landed on, else its set-down spot
+//!   (`landed_on`).
 //! - A vehicle is its owner's deed: with the deed out of the owner's
 //!   holdings, or the owner out of the world, it ends, and everyone aboard
 //!   is set down. One vehicle a player.
@@ -43,10 +45,7 @@ use crate::world::decks::{Deck, OnDeck};
 use crate::world::obstacles::P2;
 use crate::world::terrain::Terrain;
 use crate::world::vehicles::{self as rules, Medium, Pose, Vehicle, VehicleKind, HELM};
-use crate::world::{
-    fall, VEHICLE_CHANGE_COOLDOWN, VEHICLE_COMBAT_LOCKOUT, VEHICLE_LAND_HEIGHT,
-    VEHICLE_PLACE_COOLDOWN,
-};
+use crate::world::{fall, VEHICLE_CHANGE_COOLDOWN, VEHICLE_COMBAT_LOCKOUT, VEHICLE_PLACE_COOLDOWN};
 use protocol::world::{ANY_SEAT, ON_DECK};
 
 /// The refusal for taking a seat, or summoning a vehicle, in a fight.
@@ -291,11 +290,11 @@ fn set_down(server: &mut RenetServer, cid: ClientId, conn: &mut PerConnection, s
     handlers::send_teleport(server, cid, spot);
 }
 
-/// A body that is dying aboard a vehicle is set down first, at the vehicle's
-/// set-down spot: the corpse lies where the body is, and under an airship
-/// that could be a crag's top or the mountains past the zone's edge (the
-/// design's section 3.7). The death sweep calls it before it reads where
-/// anyone died.
+/// A body that is dying aboard a vehicle is set down first, where its vehicle
+/// would leave it (`Aboard::set_down`): the corpse lies where the body is, and
+/// under an airship that could be a crag's top or the mountains past the
+/// zone's edge (the design's section 3.7). The death sweep calls it before it
+/// reads where anyone died.
 pub(in crate::world) fn set_down_the_dying(
     server: &mut RenetServer,
     connections: &mut HashMap<ClientId, PerConnection>,
@@ -706,10 +705,9 @@ fn put_away(
 }
 
 /// Whether an air vehicle is low enough over the floor under its hull for
-/// anyone to get off it (keep-only-when-low: a height that is no number is
-/// not).
+/// anyone to get off it.
 fn is_low(terrain: &Terrain, vehicle: &Vehicle) -> bool {
-    vehicle.height_over_floor(terrain) <= VEHICLE_LAND_HEIGHT
+    rules::low_enough(vehicle.height_over_floor(terrain))
 }
 
 /// Where everyone aboard an air vehicle is set down when it goes from where it
@@ -721,6 +719,18 @@ fn landing(terrain: &Terrain, vehicle: &Vehicle) -> Result<Vec3f, &'static str> 
         return Err(TOO_HIGH);
     }
     rules::under_the_hull(terrain, vehicle.kind, vehicle.pose).ok_or(NO_LANDING)
+}
+
+/// The ground an air vehicle that is low has landed on, for everyone aboard it
+/// who leaves by no doing of their own: it ends, they die, they are saved
+/// there and never seen again. `None` for one that is up in the air or over
+/// nowhere a body may be set down, and for a boat: those leave them at their
+/// set-down spot.
+fn landed_on(terrain: &Terrain, vehicle: &Vehicle) -> Option<Vec3f> {
+    if vehicle.kind.medium != Medium::Air {
+        return None;
+    }
+    landing(terrain, vehicle).ok()
 }
 
 /// Which seat a `Board` for `seat` gets aboard a `vehicle` that has no deck:
@@ -1027,7 +1037,7 @@ fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
 /// are told it is gone, and it leaves the world.
 ///
 /// However it ends, an air vehicle that is low is one that has landed: they
-/// are set down on the ground it is low over (`landing`), where it could have
+/// are set down on the ground it is low over (`landed_on`), where it could have
 /// been put away, and nobody has fallen. From anywhere else, and from a boat,
 /// they are set down at its set-down spot (asked again as it is used). An
 /// owner whose deed went while they rode up there pays what a fall from the
@@ -1049,7 +1059,7 @@ fn end_vehicle(
     };
     let terrain = parts.terrain;
     let flies = vehicle.kind.medium == Medium::Air;
-    let landed = landing(terrain, &vehicle).ok().filter(|_| flies);
+    let landed = landed_on(terrain, &vehicle);
     let spot = landed
         .unwrap_or_else(|| checked_set_down(terrain, Some(vehicle.kind.medium), vehicle.set_down));
     let name = &vehicle.kind.name;
@@ -1306,11 +1316,19 @@ pub(in crate::world) fn step_vehicles(
         }
     }
     // 4. Everyone aboard is where their seat is, or where their own step on
-    //    the deck takes them, and knows where they would be set down.
-    for vehicle in parts.vehicles.values() {
+    //    the deck takes them, and knows where they would be set down: a
+    //    vehicle that has landed is one they could step off, whatever takes
+    //    them from it. (Saved, or dead, aboard a ship that lay on a hill by
+    //    her bow they were back wherever her middle had last been over ground
+    //    to stand on, the far side of a lake; the review of 2026-12-23.)
+    for vehicle in parts.vehicles.values().filter(|v| !v.is_empty()) {
+        let set_down = landed_on(parts.terrain, vehicle).unwrap_or(vehicle.set_down);
         if let Some(deck) = &vehicle.kind.deck {
             for cid in &vehicle.walkers {
                 if let Some(conn) = parts.connections.get_mut(cid) {
+                    if let Some(a) = conn.aboard.as_mut() {
+                        a.set_down = set_down;
+                    }
                     walk_the_deck(&mut *parts.server, conn, vehicle, deck, now, dt, in_world);
                 }
             }
@@ -1324,7 +1342,7 @@ pub(in crate::world) fn step_vehicles(
             };
             if let Some(a) = conn.aboard.as_mut().filter(|a| a.vehicle == vehicle.id) {
                 a.vehicle_pos = vehicle.pose.pos;
-                a.set_down = vehicle.set_down;
+                a.set_down = set_down;
                 conn.pos = vehicle.pose.seat(place);
                 conn.vertical = fall::Vertical::default();
             }
@@ -1394,7 +1412,6 @@ fn walk_the_deck(
     let jumped = deck.step(body, (dir.x * reach, dir.z * reach), jump, dt);
     let OnDeck { pos, yaw, .. } = *body;
     aboard.vehicle_pos = vehicle.pose.pos;
-    aboard.set_down = vehicle.set_down;
     conn.pos = vehicle.pose.place(pos);
     conn.yaw = rules::wrap_angle(vehicle.pose.yaw + yaw);
     // Its jump and its fall are the deck's: in the world it is carried.
@@ -1502,6 +1519,7 @@ mod cost;
 mod tests {
     use super::*;
     use crate::world::connection::Flight;
+    use crate::world::VEHICLE_LAND_HEIGHT;
     use protocol::world::ServerWorldMsg;
 
     fn conn_at(now: Instant) -> PerConnection {
@@ -1832,44 +1850,16 @@ mod tests {
     /// her deed gone they are set down there, and her owner pays for it.
     #[test]
     fn a_ship_that_ends_was_put_away_or_her_owner_falls() {
-        let (n, cell) = (40usize, 2.0f32);
-        let heights = (0..=n)
-            .flat_map(|iz| (0..=n).map(move |_| 60.0 - 0.7 * iz as f32 * cell))
-            .collect();
-        let slope = Terrain::from_heights(n, cell, [0.0; 3], -30.0, heights).expect("a slope");
-        let (edge, mesa) = (rules::tests::cliff_with_a_way_up(), rules::tests::cliff());
-        for (what, terrain, z) in [
-            ("edge", &edge, -3.0),
-            ("slope", &slope, 0.0),
-            ("mesa", &mesa, -3.0),
-        ] {
+        for (what, terrain, z) in &over_drops() {
             for why in [Ending::PutAway, Ending::DeedLost, Ending::OwnerGone] {
                 let start = Instant::now();
                 let now = start + VEHICLE_CHANGE_COOLDOWN * 2;
                 let mut server = RenetServer::new(crate::world::connection_config());
-                let (mut ship, deck) = airship();
                 let (owner, guest): (ClientId, ClientId) = (1, 2);
-                ship.owner = owner;
-                ship.pose.pos = Vec3f { x: 0.0, y: 80.0, z };
-                ship.pose.pos.y -= ship.height_over_floor(terrain);
-                // As the vehicle step leaves it: under her middle.
-                ship.set_down = terrain.ground_vec(ship.pose.pos);
+                let (ship, mut connections) = at_rest_with(terrain, *z, [owner, guest], start);
                 let (base, under) = (ship.pose.pos.y, ship.set_down.y);
                 assert!(base - under > 7.0, "{what}: her middle is over a drop");
                 let vid = ship.id;
-                let mut connections = HashMap::new();
-                for cid in [owner, guest] {
-                    let mut spawn = crate::world::connection::tests::test_spawn();
-                    spawn.char_id = cid as i64;
-                    (spawn.hp, spawn.max_hp) = (900.0, 900.0);
-                    let mut conn = PerConnection::from_spawn(spawn, start);
-                    conn.ready = true;
-                    conn.in_world = true;
-                    (conn.hp, conn.max_hp) = (900.0, 900.0);
-                    step_aboard(&mut conn, &ship, deck, 0);
-                    ship.walkers.push(cid);
-                    connections.insert(cid, conn);
-                }
                 let mut vehicles = HashMap::from([(vid, ship)]);
                 let mut parts = VehicleParts {
                     server: &mut server,
@@ -1885,7 +1875,7 @@ mod tests {
                     end_vehicle(&mut parts, vid, why, now, &[owner, guest]);
                 }
                 let (theirs, others) = (&connections[&owner], &connections[&guest]);
-                let could_be_put_away = what != "mesa";
+                let could_be_put_away = *what != "mesa";
                 if why == Ending::PutAway && !could_be_put_away {
                     assert!(
                         vehicles.contains_key(&vid) && theirs.aboard.is_some(),
@@ -1918,6 +1908,126 @@ mod tests {
                     "{what}, {why:?}: what her owner paid"
                 );
                 assert_eq!(others.hp, 900.0, "{what}, {why:?}: a guest pays nothing");
+            }
+        }
+    }
+
+    /// Where an airship may lie with her middle over a drop: over a cliff's
+    /// edge, low over the top by her bow; on a slope with her bow uphill; and
+    /// over the edge of a top nobody walks up to, where nobody may be set
+    /// down. What it is, the ground, and where along it she is.
+    fn over_drops() -> [(&'static str, Terrain, f32); 3] {
+        let (n, cell) = (40usize, 2.0f32);
+        let heights = (0..=n)
+            .flat_map(|iz| (0..=n).map(move |_| 60.0 - 0.7 * iz as f32 * cell))
+            .collect();
+        let slope = Terrain::from_heights(n, cell, [0.0; 3], -30.0, heights).expect("a slope");
+        [
+            ("edge", rules::tests::cliff_with_a_way_up(), -3.0),
+            ("slope", slope, 0.0),
+            ("mesa", rules::tests::cliff(), -3.0),
+        ]
+    }
+
+    /// An airship at rest over the ground at `z`, the first of `who` her
+    /// owner, all of them on her deck.
+    fn at_rest_with(
+        terrain: &Terrain,
+        z: f32,
+        who: [ClientId; 2],
+        start: Instant,
+    ) -> (Vehicle, HashMap<ClientId, PerConnection>) {
+        let (mut ship, deck) = airship();
+        ship.owner = who[0];
+        ship.pose.pos = Vec3f { x: 0.0, y: 80.0, z };
+        ship.pose.pos.y -= ship.height_over_floor(terrain);
+        // As the vehicle step leaves it: under her middle.
+        ship.set_down = terrain.ground_vec(ship.pose.pos);
+        let mut connections = HashMap::new();
+        for cid in who {
+            let mut spawn = crate::world::connection::tests::test_spawn();
+            spawn.char_id = cid as i64;
+            (spawn.hp, spawn.max_hp) = (900.0, 900.0);
+            let mut conn = PerConnection::from_spawn(spawn, start);
+            conn.ready = true;
+            conn.in_world = true;
+            (conn.hp, conn.max_hp) = (900.0, 900.0);
+            step_aboard(&mut conn, &ship, deck, 0);
+            ship.walkers.push(cid);
+            connections.insert(cid, conn);
+        }
+        (ship, connections)
+    }
+
+    /// Whoever is aboard a ship that has landed is on the ground she is low
+    /// over in everything the server makes of them: a save (a logout, a camp,
+    /// the checkpoint before a crash) and a death leave them there, where they
+    /// could have stepped off her. Up in the air, and over nowhere to be set
+    /// down, it is her set-down spot.
+    #[test]
+    fn whoever_is_left_aboard_a_landed_ship_is_on_the_ground_she_is_low_over() {
+        let dt = crate::world::TICK_DT.as_secs_f32();
+        for (what, terrain, z) in &over_drops() {
+            for up in [0.0f32, 2.5, 6.0] {
+                let start = Instant::now();
+                let mut server = RenetServer::new(crate::world::connection_config());
+                let (owner, guest): (ClientId, ClientId) = (1, 2);
+                let (mut ship, mut connections) = at_rest_with(terrain, *z, [owner, guest], start);
+                ship.pose.pos.y += up;
+                let (vid, base, under) = (ship.id, ship.pose.pos.y, ship.set_down.y);
+                let conn = connections.get_mut(&owner).expect("her owner");
+                conn.inventory
+                    .add_item(ship.deed, 1)
+                    .expect("room for the deed");
+                // (Steep as the slope is, two metres up is a drop from any
+                // part of her: nobody gets off there either.)
+                let landed = match *what {
+                    "edge" => up <= VEHICLE_LAND_HEIGHT,
+                    "slope" => up == 0.0,
+                    _ => false,
+                };
+                assert_eq!(landing(terrain, &ship).is_ok(), landed, "{what}, {up} m up");
+                let mut vehicles = HashMap::from([(vid, ship)]);
+                step_vehicles(
+                    &mut VehicleParts {
+                        server: &mut server,
+                        connections: &mut connections,
+                        enemies: &mut HashMap::new(),
+                        vehicles: &mut vehicles,
+                        aoi: &AoiGrid::default(),
+                        terrain,
+                    },
+                    start,
+                    dt,
+                    &[owner, guest],
+                );
+                let on_the_ground = |at: Vec3f| {
+                    let ground = (at.y - terrain.ground(at.x, at.z)).abs() < 1e-2;
+                    let off = base - at.y;
+                    ground
+                        && if landed {
+                            off <= VEHICLE_LAND_HEIGHT + 1e-2
+                        } else {
+                            (at.y - under).abs() < 1e-2
+                        }
+                };
+                for (cid, conn) in &connections {
+                    assert!(conn.aboard.is_some(), "{what}: player {cid} is aboard");
+                    let saved = conn.saved_pos();
+                    assert!(
+                        on_the_ground(saved),
+                        "{what}, {up} m up: player {cid} would be saved at {saved:?}, her base \
+                         at {base}, her set-down spot at {under}"
+                    );
+                }
+                connections.get_mut(&guest).expect("the guest").hp = 0.0;
+                set_down_the_dying(&mut server, &mut connections, terrain);
+                let dead = &connections[&guest];
+                assert!(
+                    dead.aboard.is_none() && on_the_ground(dead.pos),
+                    "{what}, {up} m up: the guest lies dead at {:?}",
+                    dead.pos
+                );
             }
         }
     }

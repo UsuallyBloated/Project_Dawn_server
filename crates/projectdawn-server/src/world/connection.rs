@@ -1249,6 +1249,36 @@ impl PerConnection {
         self.last_persisted_alignment = Some(self.alignment);
     }
 
+    /// The direction this body acts on this tick: what its last Move asked
+    /// for, or nothing. Nothing for a body whose link has dropped or whose
+    /// last Move is older than `STALE_MOVE_THRESHOLD` (one that dropped
+    /// mid-run would keep drifting for the whole linger window), for the
+    /// dead, and for one that is held: rooted, stunned or mesmerized.
+    ///
+    /// The hold is read here, every tick, by everything that moves a body on
+    /// its direction (the walk on the ground, the walk on a deck, a helm),
+    /// and not only where a Move arrives (the handler stores no direction for
+    /// a held body). Read only there, a direction stored the moment before a
+    /// root landed was walked until the body's next Move came: a client that
+    /// held its Moves back walked on for up to half a second (2.5 m at a run)
+    /// under every root, stun and mez.
+    pub fn acting_direction(&self, now: Instant) -> Vec3f {
+        let fresh = self.linkdead_since.is_none()
+            && self
+                .last_move_received
+                .is_some_and(|t| now.saturating_duration_since(t) < super::STALE_MOVE_THRESHOLD);
+        let held = self.hp <= 0.0
+            || self.death_processed
+            || super::buffs::is_rooted(&self.active_buffs)
+            || super::buffs::is_stunned(&self.active_buffs)
+            || super::buffs::is_mezzed(&self.active_buffs);
+        if fresh && !held {
+            self.latest_direction
+        } else {
+            Vec3f::ZERO
+        }
+    }
+
     /// Camp + linkdead: true once a body that dropped uncleanly has lingered at
     /// least `window`, i.e. the reaper should remove it now. A live connection
     /// (`linkdead_since == None`) is never expired. The tick loop's reaper

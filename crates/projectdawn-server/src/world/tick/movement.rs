@@ -89,14 +89,8 @@ fn move_body(
     // drifting through the world for the whole linger window. One that
     // dropped in mid-air still falls and lands (fall.rs; the fall design's
     // ledger, row 4): pulling the cable is no way out of a fall.
-    let dir = match conn.last_move_received {
-        Some(t)
-            if conn.linkdead_since.is_none() && now.duration_since(t) < STALE_MOVE_THRESHOLD =>
-        {
-            conn.latest_direction
-        }
-        _ => Vec3f::ZERO,
-    };
+    // (Nor does a body that is held, or dead: `acting_direction`.)
+    let dir = conn.acting_direction(now);
     // Track 6: any non-zero move auto-stands the connection. The
     // client side of regen.gd already does this for the local
     // player; the server mirrors it so a Sit intent dropped on
@@ -1504,6 +1498,56 @@ mod tests {
         conn.in_world = true;
         conn.pos = Vec3f { x, y: 0.0, z: 0.0 };
         (server, conn)
+    }
+
+    /// A root, a stun and a mez hold a body from the tick they land, not from
+    /// its next Move: the direction its last Move left is not walked. (It was,
+    /// for as long as the client sent no Move: half a second, 2.5 m at a run,
+    /// under every one of them.) Freed, with a Move still fresh, it walks.
+    #[test]
+    fn a_held_body_walks_nowhere_on_the_direction_it_had() {
+        let terrain = Terrain::flat(8, 10.0, 0.0);
+        let east = Vec3f {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        for effect in [
+            crate::world::buffs::BuffEffect::Root,
+            crate::world::buffs::BuffEffect::Stun,
+            crate::world::buffs::BuffEffect::Mez,
+        ] {
+            let (mut server, mut conn) = walker(0.0);
+            let began = Instant::now();
+            // Running east, its Move a tick old.
+            conn.latest_direction = east;
+            conn.last_move_received = Some(began);
+            tick(&mut server, &mut conn, &terrain, began);
+            assert!(conn.pos.x > 0.2, "{effect:?}: it was not running");
+            // The hold lands; no Move comes after it.
+            conn.active_buffs.push(crate::world::buffs::ActiveBuff {
+                name: "Test".to_string(),
+                effect,
+                remaining: 60.0,
+                tick_acc: 0.0,
+                applied_at: began,
+            });
+            let held_at = conn.pos;
+            for n in 1..8u32 {
+                tick(&mut server, &mut conn, &terrain, began + TICK_DT * n);
+                assert!(
+                    conn.pos.distance_to(held_at) < 1e-4,
+                    "{effect:?}: walked to {:?} {n} ticks into it",
+                    conn.pos
+                );
+            }
+            conn.active_buffs.clear();
+            tick(&mut server, &mut conn, &terrain, began + TICK_DT * 8);
+            assert!(
+                conn.pos.x > held_at.x + 0.2,
+                "{effect:?}: freed, it stood still"
+            );
+        }
     }
 
     /// `ticks` ticks heading `dir`, a jump asked for on the first when

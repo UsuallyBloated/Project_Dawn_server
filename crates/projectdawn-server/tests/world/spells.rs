@@ -1520,9 +1520,11 @@ async fn an_interrupted_cast_costs_mana_in_proportion() {
     let mut interrupted = false;
     let mut charged: Option<i32> = None;
     let mut settled: Option<(f32, f32)> = None;
+    let mut run = 0.0f32;
     'attempts: for _ in 0..3 {
         a.send_cast_start("Bind Affinity", 3.0);
-        let end = Instant::now() + Duration::from_millis(3_400);
+        let began = Instant::now();
+        let end = began + Duration::from_millis(3_400);
         while Instant::now() < end {
             tick_one(&mut a.client, &mut a.transport);
             while let Some(bytes) = a.client.receive_message(CHANNEL_SYSTEM) {
@@ -1536,6 +1538,7 @@ async fn an_interrupted_cast_costs_mana_in_proportion() {
                         if caster == a_char_id as u64 && reason.contains("interrupted") =>
                     {
                         interrupted = true;
+                        run = began.elapsed().as_secs_f32() / 3.0;
                     }
                     ServerWorldMsg::ChatMessage { text, .. }
                         if text.contains("concentration breaks") =>
@@ -1562,9 +1565,11 @@ async fn an_interrupted_cast_costs_mana_in_proportion() {
     }
     assert!(interrupted, "a hit during the bar interrupts the cast");
     let n = charged.expect("the caster is told what the interrupt cost");
+    // (A hit as the bar begins costs nothing yet; the word of it may be a few
+    // ticks on its way.)
     assert!(
-        (1..=10).contains(&n),
-        "the charge is a fraction of Bind Affinity's 10 mana, got {n}"
+        (0..=10).contains(&n) && (n as f32 - run * 10.0).abs() < 1.6,
+        "the charge is the share of Bind Affinity's 10 mana that had run ({run:.2}), got {n}"
     );
     let (mp, max_mp) = settled.expect("the true mana follows the CastFail");
     assert!(

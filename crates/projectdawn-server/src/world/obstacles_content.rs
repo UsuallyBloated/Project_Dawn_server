@@ -288,7 +288,7 @@ fn xz(v: Vec3f) -> P2 {
 /// shopkeeper's head is no wall to them (every solid in a body's way is a
 /// floor since 2026-12-11, and a floor is met only where it meets the body).
 fn free_standing(o: &Obstacles, at: Vec3f) -> bool {
-    let feet = terrain::compiled().ground(at.x, at.z);
+    let feet = npcs::floor_under(at.x, at.z);
     o.is_free_at(xz(at), BODY_RADIUS, Span::on_foot(feet))
 }
 

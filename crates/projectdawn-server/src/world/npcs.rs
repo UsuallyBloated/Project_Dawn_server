@@ -13,6 +13,7 @@
 //! Same `OnceLock` + `include_str!` pattern as `items.rs` / `named.rs`.
 
 use super::connection::Vec3f;
+use super::obstacles::{P2, STEP_UP};
 use serde::Deserialize;
 use std::sync::OnceLock;
 
@@ -65,16 +66,26 @@ struct NpcsFile {
     npc: Vec<Npc>,
 }
 
+/// The floor a person stands on at `(x, z)` of the compiled zone: the ground,
+/// or a building's floor laid on it no more than a step up (a shopkeeper's,
+/// behind their counter).
+pub(super) fn floor_under(x: f32, z: f32) -> f32 {
+    let ground = super::terrain::compiled().ground(x, z);
+    super::obstacles::compiled()
+        .stand_top(P2::new(x, z), ground + STEP_UP)
+        .map_or(ground, |floor| floor.max(ground))
+}
+
 fn table() -> &'static Vec<Npc> {
     static NPCS: OnceLock<Vec<Npc>> = OnceLock::new();
     NPCS.get_or_init(|| {
         let parsed: NpcsFile = crate::world::parse_embedded("npcs.toml", NPCS_TOML);
         let mut npcs = parsed.npc;
-        // Every NPC stands on the ground (the height model's decision 4):
-        // the file's y is a placeholder the ground overrides, so an authored
-        // height can never disagree with where the client draws the NPC.
+        // Every NPC stands on the floor where they are (the height model's
+        // decision 4): the file's y is a placeholder, so an authored height can
+        // never disagree with where the client draws the NPC.
         for n in &mut npcs {
-            n.pos[1] = super::terrain::compiled().ground(n.pos[0], n.pos[2]);
+            n.pos[1] = floor_under(n.pos[0], n.pos[2]);
         }
         for n in &npcs {
             for k in &n.kinds {
@@ -201,6 +212,21 @@ mod tests {
                 crate::world::safe_areas::containing(n.position()).map(|a| &a.name),
                 Some(&town.name),
                 "{id} is not in Coldrun's safe area"
+            );
+        }
+    }
+
+    /// Thalia and Brom keep shop indoors, behind their counters, and stand on
+    /// the floors laid there and not on the ground under them.
+    #[test]
+    fn a_shopkeeper_indoors_stands_on_the_shops_floor() {
+        let t = crate::world::terrain::compiled();
+        for id in ["thalia", "brom"] {
+            let at = lookup(id).unwrap().position();
+            let over = at.y - t.ground(at.x, at.z);
+            assert!(
+                (0.05..=0.5).contains(&over),
+                "{id} stands {over:.2} m over the ground"
             );
         }
     }

@@ -28,18 +28,20 @@
 # multi-zone lands, add one and gate on it — a position-only check can collide
 # across zones with overlapping coordinates.
 
-# Where they stand (2026-12-17): through Coldrun, the harbour town, each where
-# their trade belongs (`tools/blender/build_coldrun.py` SERVICE, client repo):
-# Thalia and Hadrik on the quay, Brom and Elara on the market, Sister Maelis
-# at the chapel and Aldric at the Charter Gate. The `y` is a placeholder; the
-# height is the compiled ground under each, read at load.
+# Where they stand: through Coldrun, the harbour town, each where their trade
+# belongs (`tools/blender/build_coldrun.py` SERVICE, client repo): Thalia
+# behind the counter of the counting house and Hadrik at his forge on the quay,
+# Brom behind his shop's counter and Elara at her stall on the market, Sister
+# Maelis at the chapel and Aldric at the Charter Gate. The `y` is a placeholder;
+# the height is the floor under each, the compiled ground or a building's floor
+# laid on it, read at load.
 
 [[npc]]
 id = "brom"
 name = "Brom"
 kinds = ["vendor", "quest"]
 faction = "greyveil_town"
-pos = [-835.0, 0.0, 722.2]
+pos = [-836.41, 0.0, 717.35]
 vendor_type = "Provisioner"
 stock = [
     "Flour",
@@ -80,7 +82,7 @@ id = "thalia"
 name = "Thalia Mourne"
 kinds = ["banker"]
 faction = "greyveil_town"
-pos = [-849.0, 0.0, 769.0]
+pos = [-849.0, 0.0, 762.32]
 
 [[npc]]
 id = "elara"

@@ -674,7 +674,7 @@ fn put_away(
     now: Instant,
     in_world: &[ClientId],
 ) {
-    let (Some(conn), Some(vehicle)) = (parts.connections.get(&cid), parts.vehicles.get(&vid))
+    let (Some(conn), Some(vehicle)) = (parts.connections.get(&cid), parts.vehicles.get_mut(&vid))
     else {
         return;
     };
@@ -687,9 +687,12 @@ fn put_away(
     }
     let aboard_it = conn.aboard.is_some_and(|a| a.vehicle == vid);
     if vehicle.kind.medium == Medium::Air && owner_lands_first(aboard_it, vehicle.helm(), cid) {
-        if let Some(why) = landing_refusal(parts.terrain, vehicle) {
-            handlers::send_refusal(&mut *parts.server, cid, why);
-            return;
+        match landing(parts.terrain, vehicle) {
+            Ok(spot) => vehicle.set_down = spot,
+            Err(why) => {
+                handlers::send_refusal(&mut *parts.server, cid, why);
+                return;
+            }
         }
     }
     let name = vehicle.kind.name.clone();
@@ -711,19 +714,15 @@ fn is_low(terrain: &Terrain, vehicle: &Vehicle) -> bool {
     vehicle.height_over_floor(terrain) <= VEHICLE_LAND_HEIGHT
 }
 
-/// Why an air vehicle's owner may not put it away where it is, if they may
+/// Where everyone aboard an air vehicle is set down when its owner lands it
+/// and puts it away where it is (`rules::under_the_hull`), or why they may
 /// not: it is more than `VEHICLE_LAND_HEIGHT` over the floor under its hull,
-/// or its middle is not over a spot a body may be set down on, no further
-/// under it than a vehicle lands from (which is where everyone aboard is put
-/// when it ends: `rules::under_the_hull`).
-fn landing_refusal(terrain: &Terrain, vehicle: &Vehicle) -> Option<&'static str> {
+/// or over nowhere a body may be set down.
+fn landing(terrain: &Terrain, vehicle: &Vehicle) -> Result<Vec3f, &'static str> {
     if !is_low(terrain, vehicle) {
-        Some(TOO_HIGH)
-    } else if rules::under_the_hull(terrain, vehicle.kind, vehicle.pose).is_none() {
-        Some(NO_LANDING)
-    } else {
-        None
+        return Err(TOO_HIGH);
     }
+    rules::under_the_hull(terrain, vehicle.kind, vehicle.pose).ok_or(NO_LANDING)
 }
 
 /// Which seat a `Board` for `seat` gets aboard a `vehicle` that has no deck:
@@ -1030,9 +1029,11 @@ fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
 /// again as it is used), the players who could see it are told it is gone,
 /// and it leaves the world. An owner whose deed went while they rode in the
 /// air pays what a fall from the vehicle's height costs (nothing over water
-/// deep enough to catch one): they had it under them and let it go. Nobody
-/// else pays: a passenger lost nothing and could have ridden down, and a
-/// boat is no height over anything.
+/// deep enough to catch one): they had it under them and let it go. Its
+/// height is over the floor under its hull or over the spot they are set down
+/// at, whichever is more: with its bow over a cliff's top and the rest over
+/// the valley the first is nothing. Nobody else pays: a passenger lost
+/// nothing and could have ridden down, and a boat is no height over anything.
 fn end_vehicle(
     parts: &mut VehicleParts<'_>,
     vid: EntityId,
@@ -1049,7 +1050,10 @@ fn end_vehicle(
     let middle = vehicle.pose.pos;
     let in_the_air = vehicle.kind.medium == Medium::Air;
     let height = if in_the_air {
-        vehicle.height_over_floor(terrain).max(0.0)
+        vehicle
+            .height_over_floor(terrain)
+            .max(middle.y - spot.y)
+            .max(0.0)
     } else {
         0.0
     };
@@ -1737,32 +1741,102 @@ mod tests {
         assert!(!conn.steering(), "on foot");
     }
 
-    /// An airship with her bow over a cliff's top and her middle over the
-    /// valley is low, and is not put away there: everyone aboard would be set
-    /// down on the valley's floor, 40 m under her, at no cost.
+    /// An airship is put away where she is low, and everyone aboard is set
+    /// down on the ground she is low over: in the valley under her middle,
+    /// with her bow over a cliff's top on that top, never 40 m under her at no
+    /// cost.
     #[test]
-    fn a_vehicle_is_not_put_away_over_ground_far_below_its_middle() {
-        let terrain = rules::tests::cliff();
+    fn a_vehicle_is_put_away_onto_the_ground_it_is_low_over() {
+        let (nobodys, terrain) = (rules::tests::cliff(), rules::tests::cliff_with_a_way_up());
         let (mut ship, _) = airship();
-        ship.pose.pos = Vec3f {
-            x: 0.0,
-            y: 40.0,
-            z: -3.0,
+        let mut landed_at = |terrain: &Terrain, y: f32, z: f32| {
+            ship.pose.pos = Vec3f { x: 0.0, y, z };
+            landing(terrain, &ship).map(|spot| (spot.y, spot.z))
         };
-        assert!(is_low(&terrain, &ship), "low over the cliff's top");
-        assert_eq!(landing_refusal(&terrain, &ship), Some(NO_LANDING));
-        ship.pose.pos = Vec3f {
-            x: 0.0,
-            y: 2.0,
-            z: 20.0,
-        };
-        assert_eq!(
-            landing_refusal(&terrain, &ship),
-            None,
-            "in the valley she is"
-        );
-        ship.pose.pos.y = 30.0;
-        assert_eq!(landing_refusal(&terrain, &ship), Some(TOO_HIGH));
+        let on_top = landed_at(&terrain, 20.0, -3.0).expect("low over the cliff's top");
+        assert!((on_top.0 - 20.0).abs() < 1e-3, "set down at {on_top:?}");
+        assert_eq!(landed_at(&terrain, 2.0, 20.0), Ok((0.0, 20.0)), "below it");
+        assert_eq!(landed_at(&terrain, 18.0, 20.0), Err(TOO_HIGH));
+        // Over a top nobody walks up to, not at all.
+        assert_eq!(landed_at(&nobodys, 40.0, -3.0), Err(NO_LANDING));
+    }
+
+    /// A ship with her bow over a cliff's top is low, and whichever way she
+    /// goes from there nobody has the 20 m to the valley's floor for nothing.
+    /// Put away, everyone aboard is set down on the top she is low over; with
+    /// her deed gone they are set down on the floor, and her owner pays for
+    /// all of it. (They paid for her height over the top: none. An owner who
+    /// destroyed the deed with her nose over an edge was at the foot of it
+    /// unhurt; the review of 2026-12-23.)
+    #[test]
+    fn a_ship_that_ends_over_a_cliffs_edge_is_no_free_way_down() {
+        let terrain = rules::tests::cliff_with_a_way_up();
+        for why in [Ending::PutAway, Ending::DeedLost] {
+            let start = Instant::now();
+            let now = start + VEHICLE_CHANGE_COOLDOWN * 2;
+            let mut server = RenetServer::new(crate::world::connection_config());
+            let (mut ship, deck) = airship();
+            let (owner, guest): (ClientId, ClientId) = (1, 2);
+            ship.owner = owner;
+            ship.pose = Pose {
+                pos: Vec3f {
+                    x: 0.0,
+                    y: 20.0,
+                    z: -3.0,
+                },
+                yaw: 0.0,
+            };
+            // As the vehicle step leaves it: under her middle.
+            ship.set_down = Vec3f {
+                x: 0.0,
+                y: 0.0,
+                z: -3.0,
+            };
+            assert!(is_low(&terrain, &ship), "low over the cliff's top");
+            let vid = ship.id;
+            let mut connections = HashMap::new();
+            for cid in [owner, guest] {
+                let mut spawn = crate::world::connection::tests::test_spawn();
+                spawn.char_id = cid as i64;
+                (spawn.hp, spawn.max_hp) = (900.0, 900.0);
+                let mut conn = PerConnection::from_spawn(spawn, start);
+                conn.ready = true;
+                conn.in_world = true;
+                (conn.hp, conn.max_hp) = (900.0, 900.0);
+                step_aboard(&mut conn, &ship, deck, 0);
+                ship.walkers.push(cid);
+                connections.insert(cid, conn);
+            }
+            let mut vehicles = HashMap::from([(vid, ship)]);
+            let mut parts = VehicleParts {
+                server: &mut server,
+                connections: &mut connections,
+                enemies: &mut HashMap::new(),
+                vehicles: &mut vehicles,
+                aoi: &AoiGrid::default(),
+                terrain: &terrain,
+            };
+            if why == Ending::PutAway {
+                put_away(&mut parts, owner, vid, now, &[owner, guest]);
+            } else {
+                end_vehicle(&mut parts, vid, why, now, &[owner, guest]);
+            }
+            assert!(vehicles.is_empty(), "{why:?}: she is gone");
+            let (theirs, others) = (&connections[&owner], &connections[&guest]);
+            let (at, cost) = match why {
+                Ending::PutAway => (20.0, 0.0),
+                _ => (0.0, fall::damage(20.0)),
+            };
+            for conn in [theirs, others] {
+                assert!(
+                    conn.aboard.is_none() && (conn.pos.y - at).abs() < 1e-2,
+                    "{why:?}: set down at {:?}",
+                    conn.pos
+                );
+            }
+            assert_eq!(900.0 - theirs.hp, cost, "{why:?}: what her owner paid");
+            assert_eq!(others.hp, 900.0, "{why:?}: a guest pays nothing");
+        }
     }
 
     /// A body set down from a vehicle asks for nothing on the ground: the

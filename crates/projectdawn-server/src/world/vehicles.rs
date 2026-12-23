@@ -991,9 +991,8 @@ pub fn set_down_spot(terrain: &Terrain, medium: Medium, x: f32, z: f32) -> Optio
 /// when there is anywhere: down the nearest gangway whose foot is a spot of
 /// the vehicle's medium (`set_down_spot`) from which the vehicle could be
 /// boarded (so a gangway leads through no wall and onto no ledge out of
-/// reach), else under the vehicle's middle, which is where everyone leaves a
-/// vehicle that has no deck: for an air vehicle, when that is no further
-/// under its hull than a vehicle lands from (`under_the_hull`).
+/// reach), else under the vehicle (`under_the_hull`), which is where everyone
+/// leaves a vehicle that has no deck.
 pub fn way_off(terrain: &Terrain, kind: &VehicleKind, pose: Pose, from: P2) -> Option<Vec3f> {
     let gangways = kind
         .deck
@@ -1010,20 +1009,37 @@ pub fn way_off(terrain: &Terrain, kind: &VehicleKind, pose: Pose, from: P2) -> O
         .or_else(|| under_the_hull(terrain, kind, pose))
 }
 
-/// The spot under a vehicle's middle a body leaving it may be set down on,
-/// when there is one: a spot of its medium (`set_down_spot`) and, for an air
-/// vehicle, no further under the hull's base than a vehicle lands from
-/// (`VEHICLE_LAND_HEIGHT`).
+/// The spot under a vehicle a body leaving it may be set down on, when there
+/// is one: a spot of its medium (`set_down_spot`) under its middle; for an air
+/// vehicle one no further under the hull's base than a vehicle lands from
+/// (`VEHICLE_LAND_HEIGHT`), under its middle or, where that will not do, under
+/// the part of its hull nearest the middle where it will.
 ///
 /// How low a vehicle is, is read under the highest ground its hull is over
 /// (`hull_floor`), which is what it would come to rest on. A long hull with
 /// its bow over a cliff's top is low there, with its middle over the valley:
 /// getting off was a body set down on the valley's floor at no cost, a free
 /// way down any height, and so was putting the vehicle away with everyone
-/// aboard (the review of 2026-12-22).
+/// aboard (the review of 2026-12-22). They get off by the bow, onto the top;
+/// and so they do from one that rests on a slope with its bow uphill, whose
+/// middle is further over the ground than that (and let nobody off it).
 pub fn under_the_hull(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<Vec3f> {
-    set_down_spot(terrain, kind.medium, pose.pos.x, pose.pos.z).filter(|spot| {
-        kind.medium != Medium::Air || pose.pos.y - spot.y <= VEHICLE_LAND_HEIGHT + 1e-3
+    let spot = |x: f32, z: f32| {
+        set_down_spot(terrain, kind.medium, x, z).filter(|spot| {
+            kind.medium != Medium::Air || pose.pos.y - spot.y <= VEHICLE_LAND_HEIGHT + 1e-3
+        })
+    };
+    spot(pose.pos.x, pose.pos.z).or_else(|| {
+        if kind.medium != Medium::Air {
+            return None;
+        }
+        let from_middle = |c: &HullCircle| c.x * c.x + c.z * c.z;
+        let mut parts: Vec<&HullCircle> = kind.hull.iter().collect();
+        parts.sort_by(|a, b| from_middle(a).total_cmp(&from_middle(b)));
+        parts.iter().find_map(|c| {
+            let (x, z) = pose.to_world(c.x, c.z);
+            spot(x, z)
+        })
     })
 }
 
@@ -1307,9 +1323,28 @@ pub(crate) mod tests {
         Terrain::from_heights(n, cell, [0.0; 3], 0.0, heights).expect("a cliff")
     }
 
+    /// The same edge, 20 m high, with a bank at one side that is walked up.
+    pub(crate) fn cliff_with_a_way_up() -> Terrain {
+        let (n, cell) = (40usize, 2.0f32);
+        let heights = (0..=n)
+            .flat_map(|iz| (0..=n).map(move |ix| (ix, iz)))
+            .map(|(ix, iz)| {
+                let (x, z) = (-40.0 + ix as f32 * cell, -40.0 + iz as f32 * cell);
+                match x {
+                    _ if z <= -10.0 => 20.0,
+                    x if x >= 24.0 => (20.0 - (z + 10.0) * 0.6).max(0.0),
+                    _ => 0.0,
+                }
+            })
+            .collect();
+        Terrain::from_heights(n, cell, [0.0; 3], 0.0, heights).expect("a cliff")
+    }
+
     /// Getting off an air vehicle is getting off near the ground. The spot
     /// under its middle is no way off when it is further under the hull than a
-    /// vehicle lands from, however low the hull is over what its bow is over.
+    /// vehicle lands from, however low the hull is over what its bow is over:
+    /// they get off by the bow, when that is ground a foot could have brought
+    /// them to.
     #[test]
     fn nobody_steps_off_a_hull_onto_ground_far_below_it() {
         let terrain = cliff();
@@ -1330,9 +1365,22 @@ pub(crate) mod tests {
         let deck = P2::new(0.0, 0.0);
         assert!(
             way_off(&terrain, ship, over_the_edge, deck).is_none(),
-            "a way off, 40 m down"
+            "a way off, 40 m down or onto a top nobody walks up to"
         );
         assert!(under_the_hull(&terrain, ship, over_the_edge).is_none());
+        // Over a top there is a way up to, the way off is by her bow.
+        let walked_up = cliff_with_a_way_up();
+        let there = Pose {
+            pos: V(0.0, 20.0, -3.0),
+            yaw: 0.0,
+        };
+        for off in [
+            way_off(&walked_up, ship, there, deck),
+            under_the_hull(&walked_up, ship, there),
+        ] {
+            let off = off.expect("a way off by her bow");
+            assert!((off.y - 20.0).abs() < 1e-3, "put down at {off:?}");
+        }
         // Come down into the valley, the same spot is the way off, from on
         // the ground and from as high as a vehicle lands from.
         for up in [0.0, VEHICLE_LAND_HEIGHT] {
@@ -1354,6 +1402,45 @@ pub(crate) mod tests {
             under_the_hull(&terrain, rowboat(), afloat).is_some(),
             set_down_spot(&terrain, Medium::Water, 0.0, 20.0).is_some()
         );
+    }
+
+    /// A ship that rests on a slope lets everyone off, whichever way she lies
+    /// on it. (She rests on the highest ground under her: with her bow uphill
+    /// on more than a gentle slope her middle and both gangways are further
+    /// over the ground than she may be got off from, and there was no way off
+    /// her at all, nor could she be put away. The review of 2026-12-23.)
+    #[test]
+    fn a_ship_at_rest_on_a_slope_lets_everyone_off() {
+        let ship = kind("airship").expect("the airship ships");
+        let (n, cell) = (40usize, 2.0f32);
+        for grade in [0.1f32, 0.36, 0.5, 0.7, 0.85] {
+            let heights = (0..=n)
+                .flat_map(|iz| (0..=n).map(move |_| 60.0 - grade * iz as f32 * cell))
+                .collect();
+            let terrain =
+                Terrain::from_heights(n, cell, [0.0; 3], -30.0, heights).expect("a slope");
+            for k in 0..8 {
+                let mut pose = Pose {
+                    pos: V(0.0, 80.0, 0.0),
+                    yaw: k as f32 * std::f32::consts::FRAC_PI_4,
+                };
+                pose.pos.y = hull_floor(&terrain, ship, pose);
+                let off = way_off(&terrain, ship, pose, P2::new(0.0, 0.0));
+                // (By a gangway as far down as she is boarded from.)
+                let far = VEHICLE_LAND_HEIGHT.max(ship.boarding_reach) + 1e-3;
+                assert!(
+                    off.is_some_and(|s| pose.pos.y - s.y <= far
+                        && (s.y - terrain.ground(s.x, s.z)).abs() < 1e-3),
+                    "grade {grade}, yaw {:.2}: {off:?} from {pose:?}",
+                    pose.yaw
+                );
+                assert!(
+                    under_the_hull(&terrain, ship, pose).is_some(),
+                    "grade {grade}, yaw {:.2}: not to be put away",
+                    pose.yaw
+                );
+            }
+        }
     }
 
     /// A long, tall test hull: three circles in a row (the bow 3 m ahead of

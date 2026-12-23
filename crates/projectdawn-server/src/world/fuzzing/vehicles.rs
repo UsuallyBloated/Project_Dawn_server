@@ -1131,6 +1131,25 @@ fn fits(terrain: &Terrain, medium: Medium, p: Vec3f) -> bool {
     }
 }
 
+/// Where everyone aboard an air vehicle that is low at `pose` gets off, but
+/// by a gangway, by the soak's own reading of the design: under its middle, or
+/// under the part of its hull nearest the middle, wherever first a body may be
+/// put on the ground no further under the hull than a vehicle lands from.
+fn low_spot(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<Vec3f> {
+    let mut parts: Vec<(f32, f32)> = kind.hull.iter().map(|c| (c.x, c.z)).collect();
+    parts.sort_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
+    parts.insert(0, (0.0, 0.0));
+    parts.into_iter().find_map(|(px, pz)| {
+        let (x, z) = circle_at(pose, px, pz);
+        let at = Vec3f {
+            x,
+            y: terrain.ground(x, z),
+            z,
+        };
+        (is_landing(terrain, at) && pose.pos.y - at.y <= VEHICLE_LAND_HEIGHT + EPS).then_some(at)
+    })
+}
+
 /// The level of the water at (x, z) when a boat of this kind floats on it,
 /// by the soak's own reading of the design: water a swimmer reaches from
 /// the town, at least the kind's draft deep and no steeper than a boat
@@ -1939,7 +1958,8 @@ impl Voyage {
                                 }
                             }
                             Medium::Air => {
-                                self.judge_set_down(cid, v.pose.pos, "got off", Medium::Air);
+                                let at = low_spot(terrain, v.kind, v.pose).unwrap_or(v.pose.pos);
+                                self.judge_set_down(cid, at, "got off", Medium::Air);
                             }
                             Medium::Water => {
                                 // Into the water where the boat lies; where
@@ -1971,11 +1991,11 @@ impl Voyage {
                             .iter()
                             .find(|(_, c)| c.aboard == Some((vid, HELM)))
                             .map(|(at_helm, _)| *at_helm);
-                        if v.kind.medium == Medium::Air
+                        let landed = v.kind.medium == Medium::Air
                             && owner_aboard
-                            && helm.is_none_or(|at_helm| at_helm == v.owner)
-                            && !boarded_by_others.contains(&vid)
-                        {
+                            && helm.is_none_or(|at_helm| at_helm == v.owner);
+                        let sure = !boarded_by_others.contains(&vid);
+                        if landed && sure {
                             assert!(
                                 height <= VEHICLE_LAND_HEIGHT + EPS,
                                 "a vehicle its owner could fly was put away {height:.2} m up, {}",
@@ -1985,10 +2005,16 @@ impl Voyage {
                                 self.report.put_away_helm_empty += 1;
                             }
                         }
-                        // (Someone who stepped down in the same tick is under
-                        // the vehicle, which is its set-down spot when it is
-                        // low over one.)
-                        self.judge_set_down(cid, v.set_down, "put away", v.kind.medium);
+                        // Landed, everyone is put where they would get off it;
+                        // else at its set-down spot.
+                        let low = low_spot(terrain, v.kind, v.pose).unwrap_or(v.set_down);
+                        let near = |at: Vec3f| conn.pos.xz_distance_to(at) <= EPS;
+                        let at = match (landed, sure) {
+                            (true, true) => low,
+                            (_, false) if near(low) => low,
+                            _ => v.set_down,
+                        };
+                        self.judge_set_down(cid, at, "put away", v.kind.medium);
                         self.report.set_down += 1;
                         if v.kind.medium == Medium::Water {
                             self.report.into_the_water += 1;
@@ -2054,7 +2080,10 @@ impl Voyage {
                     // only what the height costs (nothing over water deep
                     // enough to catch a fall).
                     let deed_went = cid == v.owner && !conn.inventory.holds(v.deed);
-                    let height = (v.pose.pos.y - floor_under(terrain, v.kind, v.pose)).max(0.0);
+                    // (Over the floor under its hull, or over where they are
+                    // set down: whichever is more.)
+                    let floor = floor_under(terrain, v.kind, v.pose).min(v.set_down.y);
+                    let height = (v.pose.pos.y - floor).max(0.0);
                     let (mx, mz) = (v.pose.pos.x, v.pose.pos.z);
                     let cushioned = terrain
                         .water_level(mx, mz)

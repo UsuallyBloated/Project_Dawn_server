@@ -346,8 +346,14 @@ async fn a_body_that_leaves_under_water_comes_back_as_it_left() {
     let h = start_with_terrain(lake()).await;
     let (mut c, char_id, session) = diver(&h, "Leava", false).await;
     let mut seq: u32 = 1;
-    // Up a metre and a half from the bed: neither the bed nor the surface.
-    steer(&mut c, &mut seq, v(0.0, 1.0, 0.0), 18).await;
+    // Up a metre and a half from the bed: neither the bed nor the surface. A stroke
+    // goes on for as long as it is the latest Move (half a second), so the last Moves
+    // ask for nothing and the body stops where the fifteen took it. (Left to run on,
+    // eighteen strokes and that half second came to 2.7 to 2.9 m at a swimmer's
+    // slowest pace, on the far edge of what is asked below: the test passed or
+    // failed by which tick its last Move fell in.)
+    steer(&mut c, &mut seq, v(0.0, 1.0, 0.0), 15).await;
+    steer(&mut c, &mut seq, v(0.0, 0.0, 0.0), 2).await;
     let depth = own_position_now(&mut c, char_id).await;
     assert!(
         depth.y > BED + 1.0 && depth.y < LEVEL - FLOAT_DRAFT - 1.0,

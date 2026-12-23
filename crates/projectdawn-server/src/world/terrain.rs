@@ -603,18 +603,62 @@ impl Terrain {
                 y: at.y,
                 z: from.z + (goal.z - from.z) * s,
             };
-            let footed = self.footing(at, to);
-            let deep = wet
-                && self.float_height(to.x, to.z).is_some_and(|float| {
-                    let on_a_top = self.deck_at(footed.x, footed.z, footed.y).is_some();
-                    !(on_a_top && footed.y > float)
-                });
+            let (footed, deep) = self.walk_piece(at, to, wet);
             if heed_ground && (deep || !self.foot_step_ok(at, to)) {
                 return false;
             }
             (at, dry) = (footed, !deep);
         }
         false
+    }
+
+    /// Whether the ground lets a land creature on its feet at `from` walk to
+    /// each of `legs` in turn, straight from one to the next, in the pieces of
+    /// `walk_reaches`: none up onto a face nor into swimming depth. Solids are
+    /// not asked about. Not finite: never.
+    pub fn lets_walk(&self, from: Vec3f, legs: &[P2]) -> bool {
+        if !(from.x.is_finite() && from.y.is_finite() && from.z.is_finite()) {
+            return false;
+        }
+        let mut at = from;
+        legs.iter().all(|&leg| {
+            let begin = P2::of(at);
+            let len = begin.dist_to(leg);
+            if !len.is_finite() {
+                return false;
+            }
+            let pieces = ((len / REACH_PIECE).ceil() as usize).max(1);
+            let wet = self.waters.near(
+                (begin.x + leg.x) * 0.5,
+                (begin.z + leg.z) * 0.5,
+                len * 0.5 + REACH_PIECE,
+            );
+            (1..=pieces).all(|k| {
+                let s = k as f32 / pieces as f32;
+                let to = Vec3f {
+                    x: begin.x + (leg.x - begin.x) * s,
+                    y: at.y,
+                    z: begin.z + (leg.z - begin.z) * s,
+                };
+                let (footed, deep) = self.walk_piece(at, to, wet);
+                let walks = !deep && self.foot_step_ok(at, to);
+                at = footed;
+                walks
+            })
+        })
+    }
+
+    /// One piece of such a walk, from its feet `at` to `to`: its footing there,
+    /// and whether that is in swimming depth (`wet`: there is water near the
+    /// walk at all).
+    fn walk_piece(&self, at: Vec3f, to: Vec3f, wet: bool) -> (Vec3f, bool) {
+        let footed = self.footing(at, to);
+        let deep = wet
+            && self.float_height(to.x, to.z).is_some_and(|float| {
+                let on_a_top = self.deck_at(footed.x, footed.z, footed.y).is_some();
+                !(on_a_top && footed.y > float)
+            });
+        (footed, deep)
     }
 
     /// The slope of the ground under a point, as (dh/dx, dh/dz): the plane of

@@ -5,20 +5,36 @@
 //! worth. A rule that made every mob evade would pass it. Here a mob is set
 //! down anywhere on the zone's own walkable ground, among its own rocks, trees
 //! and walls, on somebody ten to twenty-eight metres off who stands (an archer,
-//! a caster) or runs and then stands, and what is counted is how often it gets
+//! a caster) or runs and then stands, or on two of them who draw it off each
+//! other (a fight like any other), and what is counted is how often it gets
 //! there and how much of the way it cannot be hit.
 use super::mobs::template;
 use super::*;
 use crate::world::entity::{EnemyState, Entity};
-use rand::{Rng, SeedableRng};
+use rand::{rngs::StdRng, Rng, SeedableRng};
+
+/// What the people a mob is set on do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Act {
+    Stands,
+    /// For twenty seconds, a second at a time, more or less away from it, and
+    /// then she stands.
+    Runs,
+    /// Two of them stand, and for twenty seconds the one it is not after draws
+    /// it off the other every second or three, wherever it has got to.
+    TakeTurns,
+}
+
+/// The ticks the running and the turns go on for.
+const BUSY: u32 = 400;
 
 #[derive(Default, Debug)]
 struct Sum {
     chases: u32,
     reached: u32,
     gave_up: u32,
-    /// Ticks the two could see each other, of the chases in which it got
-    /// there, and those of them it spent evading.
+    /// Ticks the mob and whoever it was after could see each other, of the
+    /// chases in which it got there, and those of them it spent evading.
     in_sight: u64,
     evading: u64,
     /// The time those took, all told.
@@ -41,14 +57,113 @@ impl Sum {
     fn lost_evading_share(&self) -> f64 {
         self.lost_evading as f64 / self.lost_in_sight.max(1) as f64
     }
+
+    fn add(&mut self, c: Chase) {
+        self.chases += 1;
+        self.gave_up += u32::from(c.gave_up);
+        if c.there {
+            self.reached += 1;
+            self.ticks += u64::from(c.ticks);
+            self.in_sight += c.in_sight;
+            self.evading += c.evading;
+        } else {
+            self.lost_in_sight += c.in_sight;
+            self.lost_evading += c.evading;
+        }
+    }
+}
+
+/// How one chase went.
+#[derive(Default, Clone, Copy)]
+struct Chase {
+    there: bool,
+    gave_up: bool,
+    ticks: u32,
+    in_sight: u64,
+    evading: u64,
+}
+
+/// A mob at `from`, `speed` metres a second, after `people` (one of them, or
+/// two who take turns), until it is there, gives up or a minute has passed.
+fn chase(
+    terrain: &Terrain,
+    ok: &dyn Fn(f32, f32) -> bool,
+    from: Vec3f,
+    speed: f32,
+    people: &[Vec3f],
+    act: Act,
+    dice: &mut StdRng,
+) -> Chase {
+    let start = Instant::now();
+    let mut at: Vec<(u64, Vec3f)> = (1u64..).zip(people.iter().copied()).collect();
+    let mut mob = Entity::from_spawn(0, from, template(speed, 10.0), start);
+    for (id, _) in &at {
+        mob.threat.insert(*id, 10.0);
+    }
+    mob.target = Some(1);
+    mob.transition(EnemyState::Chase, start);
+    let mut c = Chase::default();
+    let mut heading = (people[0].z - from.z).atan2(people[0].x - from.x);
+    let mut turn_in = 0u32;
+    for tick in 0..1_200u32 {
+        let now = start + TICK_DT * (tick + 1);
+        let busy = tick < BUSY;
+        if act == Act::Runs && busy {
+            let her = &mut at[0].1;
+            if tick % 20 == 0 {
+                let away = (her.z - mob.pos.z).atan2(her.x - mob.pos.x);
+                heading = away + dice.gen_range(-1.2..1.2f32);
+            }
+            let (nx, nz) = (her.x + heading.cos() * 0.25, her.z + heading.sin() * 0.25);
+            if ok(nx, nz) {
+                *her = Vec3f {
+                    x: nx,
+                    y: terrain.ground(nx, nz),
+                    z: nz,
+                };
+            } else {
+                heading += dice.gen_range(0.8..2.4f32);
+            }
+        }
+        if act == Act::TakeTurns && busy {
+            if turn_in == 0 {
+                turn_in = dice.gen_range(20..=60);
+                if tick > 0 {
+                    let most = mob.threat.values().copied().fold(0.0f32, f32::max);
+                    let other = if mob.target == Some(1) { 2 } else { 1 };
+                    mob.threat.insert(other, most * 1.5 + 1.0);
+                }
+            }
+            turn_in -= 1;
+        }
+        let _ = mob.tick_ai(&at, &[], &[], TICK_DT.as_secs_f32(), now, terrain);
+        match mob.state {
+            EnemyState::Attack if act != Act::TakeTurns || !busy => {
+                (c.there, c.ticks) = (true, tick);
+                return c;
+            }
+            EnemyState::Attack | EnemyState::Chase => {}
+            _ => {
+                c.gave_up = true;
+                return c;
+            }
+        }
+        let after = at.iter().find(|p| mob.target == Some(p.0));
+        if after.is_some_and(|p| terrain.can_see(mob.pos, p.1)) {
+            c.in_sight += 1;
+            c.evading += u64::from(mob.is_evading(now));
+        }
+    }
+    c
 }
 
 /// A mob that can walk to somebody gets there, and is open nearly all the way.
-/// (On the same 3,000 pairs the rule before 2026-12-22's and this one ended
-/// every chase alike. What changed is the share of the way a mob evades among
-/// solids: one tick in 100 after somebody standing, one in 150 after somebody
-/// running, where it was one in 240 and one in 280; in the open next to none,
-/// before and after.) More on request:
+/// (On the same 3,000 pairs it gets to as many as it did under the rule before
+/// 2026-12-22's: somebody standing, 99 in 100 in the open and 95 among solids.
+/// What changed is the share of the way it evades among solids: one tick in
+/// 100 after somebody standing, one in 150 after somebody running and one in
+/// 75 between two who take turns, where it was one in 240, 280 and 210; in the
+/// open next to none, before and after.) More on request:
 /// `PD_ZONE_CHASES=4000 cargo test --release a_mob_that_can_walk -- --nocapture`.
 #[test]
 fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
@@ -57,8 +172,7 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
         .with_obstacles(crate::world::obstacles::compiled().clone());
     let map =
         crate::world::roam_map::RoamMap::build_from(&terrain, &crate::world::roam::SETTLEMENTS);
-    let mut rng = rand::rngs::StdRng::seed_from_u64(20261222);
-    let start = Instant::now();
+    let mut rng = StdRng::seed_from_u64(20261222);
     let on = |x: f32, z: f32| Vec3f {
         x,
         y: terrain.ground(x, z),
@@ -77,9 +191,9 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .map_or(400, |asked| asked.max(400));
-    // Somebody standing, in the open and among solids; somebody running, the
-    // same.
-    let mut sums: [Sum; 4] = Default::default();
+    // Each of `ACTS` in the open and among solids.
+    const ACTS: [Act; 3] = [Act::Stands, Act::Runs, Act::TakeTurns];
+    let mut sums: [[Sum; 2]; 3] = Default::default();
     let mut done = 0;
     while done < pairs {
         let (x, z) = (
@@ -96,90 +210,65 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
             continue;
         }
         done += 1;
-        let among = among_solids(&terrain, (x + px) * 0.5, (z + pz) * 0.5);
-        for runs in [false, true] {
-            let mut dice = rand::rngs::StdRng::seed_from_u64(seed);
-            let mut her = on(px, pz);
-            let mut mob = Entity::from_spawn(0, on(x, z), template(speed, 10.0), start);
-            mob.threat.insert(1, 10.0);
-            mob.target = Some(1);
-            mob.transition(EnemyState::Chase, start);
-            let sum = &mut sums[usize::from(runs) * 2 + usize::from(among)];
-            sum.chases += 1;
-            let (mut in_sight, mut evading, mut there) = (0u64, 0u64, false);
-            let mut heading = toward;
-            for tick in 0..1_200u32 {
-                let now = start + TICK_DT * (tick + 1);
-                // A runner goes for twenty seconds, a second at a time, more
-                // or less away from it, and then stands.
-                if runs && tick < 400 {
-                    if tick % 20 == 0 {
-                        let away = (her.z - mob.pos.z).atan2(her.x - mob.pos.x);
-                        heading = away + dice.gen_range(-1.2..1.2f32);
-                    }
-                    let (nx, nz) = (her.x + heading.cos() * 0.25, her.z + heading.sin() * 0.25);
-                    if ok(nx, nz) {
-                        her = on(nx, nz);
-                    } else {
-                        heading += dice.gen_range(0.8..2.4f32);
-                    }
-                }
-                let _ = mob.tick_ai(&[(1, her)], &[], &[], TICK_DT.as_secs_f32(), now, &terrain);
-                match mob.state {
-                    EnemyState::Attack => {
-                        there = true;
-                        sum.reached += 1;
-                        sum.ticks += u64::from(tick);
-                        break;
-                    }
-                    EnemyState::Chase => {}
-                    _ => {
-                        sum.gave_up += 1;
-                        break;
-                    }
-                }
-                if terrain.can_see(mob.pos, her) {
-                    in_sight += 1;
-                    evading += u64::from(mob.is_evading(now));
-                }
-            }
-            if there {
-                sum.in_sight += in_sight;
-                sum.evading += evading;
-            } else {
-                sum.lost_in_sight += in_sight;
-                sum.lost_evading += evading;
+        let (from, her) = (on(x, z), on(px, pz));
+        let run = |people: &[Vec3f], act: Act, dice: &mut StdRng| {
+            chase(&terrain, &ok, from, speed, people, act, dice)
+        };
+        let among = usize::from(among_solids(&terrain, (x + px) * 0.5, (z + pz) * 0.5));
+        let mut dice = StdRng::seed_from_u64(seed);
+        let to_her = run(&[her], Act::Stands, &mut dice);
+        sums[0][among].add(to_her);
+        let mut dice = StdRng::seed_from_u64(seed);
+        sums[1][among].add(run(&[her], Act::Runs, &mut dice));
+        // And him, as far off on another side, when it can walk to them both.
+        let him = (0..20).find_map(|_| {
+            let (far, toward) = (
+                dice.gen_range(10.0..28.0f32),
+                dice.gen_range(0.0..std::f32::consts::TAU),
+            );
+            let (hx, hz) = (x + toward.cos() * far, z + toward.sin() * far);
+            ok(hx, hz).then(|| on(hx, hz))
+        });
+        if let Some(him) = him.filter(|_| to_her.there) {
+            if run(&[him], Act::Stands, &mut dice).there {
+                let among = among.max(usize::from(among_solids(
+                    &terrain,
+                    (x + him.x) * 0.5,
+                    (z + him.z) * 0.5,
+                )));
+                sums[2][among].add(run(&[her, him], Act::TakeTurns, &mut dice));
             }
         }
     }
-    for (who, s) in [
-        "standing, in the open",
-        "standing, among solids",
-        "running, in the open",
-        "running, among solids",
-    ]
-    .iter()
-    .zip(&sums)
-    {
-        println!(
-            "{who}: {} chases, it got there in {:.1}%, gave up {:.1}%; evading {:.2}% of the ticks \
-             in sight of those ({:.2}% of the others), {:.1} s on the way",
-            s.chases,
-            100.0 * s.reached_share(),
-            100.0 * f64::from(s.gave_up) / f64::from(s.chases.max(1)),
-            100.0 * s.evading_share(),
-            100.0 * s.lost_evading_share(),
-            s.ticks as f64 * 0.05 / f64::from(s.reached.max(1)),
-        );
+    for (act, two) in ACTS.iter().zip(&sums) {
+        for (place, s) in ["in the open", "among solids"].iter().zip(two) {
+            println!(
+                "{act:?}, {place}: {} chases, it got there in {:.1}%, gave up {:.1}%; evading \
+                 {:.2}% of the ticks in sight of those ({:.2}% of the others), {:.1} s on the way",
+                s.chases,
+                100.0 * s.reached_share(),
+                100.0 * f64::from(s.gave_up) / f64::from(s.chases.max(1)),
+                100.0 * s.evading_share(),
+                100.0 * s.lost_evading_share(),
+                s.ticks as f64 * 0.05 / f64::from(s.reached.max(1)),
+            );
+        }
     }
-    let [open, among, open_running, among_running] = &sums;
+    let [[open, among], [open_running, among_running], [open_turns, among_turns]] = &sums;
     assert!(
-        open.chases > 150 && among.chases > 60,
-        "{} pairs in the open and {} among solids",
+        open.chases > 150
+            && among.chases > 60
+            && open_turns.chases > 120
+            && among_turns.chases > 40,
+        "{} pairs in the open and {} among solids, {} and {} with two of them",
         open.chases,
-        among.chases
+        among.chases,
+        open_turns.chases,
+        among_turns.chases,
     );
     // Somebody standing: it gets there, and a blow lands nearly all the way.
+    // (By the few it does not get to it is held as by anybody out of its
+    // reach.)
     assert!(open.reached_share() > 0.95, "{open:?}");
     assert!(among.reached_share() > 0.85, "{among:?}");
     assert!(open.evading_share() < 0.005, "{open:?}");
@@ -195,6 +284,12 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
         among_running.lost_evading_share() < 0.10,
         "{among_running:?}"
     );
+    // Two of them it can walk to: what drew it off the one is nothing to the
+    // other, and it gets to one of them when they leave off.
+    assert!(open_turns.reached_share() > 0.95, "{open_turns:?}");
+    assert!(among_turns.reached_share() > 0.85, "{among_turns:?}");
+    assert!(open_turns.evading_share() < 0.01, "{open_turns:?}");
+    assert!(among_turns.evading_share() < 0.04, "{among_turns:?}");
 }
 
 /// Whether there are solids to go round within twelve metres of a point: six

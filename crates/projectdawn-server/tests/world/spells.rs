@@ -228,24 +228,24 @@ async fn cast_spell_accepted_after_cast_time() {
     );
 }
 
-/// Seen in play 2026-10-06: a Wild Boar (aggro 10, so a 20 m leash) nuked
-/// from about 22 m stood there and took it. An idle mob turns on an attacker
-/// only inside its leash, and spells reach 25 m. Every aggressive mob's leash
-/// now has a floor past spell reach. Here a short-sighted mob (aggro 1 m, so
-/// a 2 m leash before the floor) is nuked from 20 m and must turn on the
-/// caster. The radius is 1 m rather than the boar's 10 because a dev spawn
-/// lands 3 m from the requester, and a mob that notices the caster on its
-/// first tick would have targeted them before the nuke.
-#[tokio::test]
-async fn a_mob_nuked_from_beyond_its_old_leash_turns_on_the_caster() {
-    let h = start_both().await;
-    // Smite: Cleric, level 1, instant.
+/// A short-sighted mob (it notices nobody past 1 m) and somebody of a class
+/// and level about 20 m from it, whom it has not noticed: well past the 2 m
+/// leash it would have without the floor, and inside spell reach. The client,
+/// the caster's id and the mob's.
+async fn unnoticed_at_twenty_metres(
+    h: &Harness,
+    account: &str,
+    name: &str,
+    class: &str,
+    level: i32,
+) -> (WorldClient, i64, u64) {
     let (a_session, a_char_id, _stale_token) =
-        provision_client(&h.auth_url, "leashnuke", "Leashnuke", "Human", "Cleric").await;
+        provision_client(&h.auth_url, account, name, "Human", class).await;
     let pool = db::open(&h.db_url).await.expect("open pool");
-    db::set_account_gm(&pool, "leashnuke", true)
+    db::set_account_gm(&pool, account, true)
         .await
         .expect("set is_gm");
+    set_char_level(&h.db_url, a_char_id, level).await;
     let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
 
@@ -319,18 +319,45 @@ async fn a_mob_nuked_from_beyond_its_old_leash_turns_on_the_caster() {
             );
         }
     }
+    (a, a_char_id, mob)
+}
 
-    a.send_cast_spell("Smite", Some(mob));
-    let turned = a
-        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
-            matches!(m, ServerWorldMsg::EntityTarget { id, target: Some(t) }
-                if *id == mob && *t == a_char_id as u64)
-        })
-        .await;
-    assert!(
-        turned.is_some(),
-        "a mob hit from inside spell reach must turn on the caster, not stand and take it"
-    );
+/// Seen in play 2026-10-06: a Wild Boar (aggro 10, so a 20 m leash) nuked
+/// from about 22 m stood there and took it. An idle mob turns on an attacker
+/// only inside its leash, and spells reach 25 m. Every aggressive mob's leash
+/// now has a floor past spell reach. Here a short-sighted mob (aggro 1 m, so
+/// a 2 m leash before the floor) is nuked from 20 m and must turn on the
+/// caster. The radius is 1 m rather than the boar's 10 because a dev spawn
+/// lands 3 m from the requester, and a mob that notices the caster on its
+/// first tick would have targeted them before the nuke.
+///
+/// And a spell that does it no damage brings it as a nuke does (what a root
+/// or a snare left on its list was an entry of nothing, and it stood there
+/// through any number of them; the review of 2026-12-23).
+#[tokio::test]
+async fn a_mob_struck_or_held_from_afar_turns_on_the_caster() {
+    for (class, level, spell) in [
+        // Smite: Cleric, level 1, instant.
+        ("Cleric", 1, "Smite"),
+        ("Druid", 4, "Snare"),
+        ("Enchanter", 8, "Immobilize"),
+    ] {
+        let h = start_both().await;
+        let (mut a, a_char_id, mob) =
+            unnoticed_at_twenty_metres(&h, "fromafar", "Fromafar", class, level).await;
+        a.send_cast_spell(spell, Some(mob));
+        let turned = a
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+                matches!(m, ServerWorldMsg::EntityTarget { id, target: Some(t) }
+                    if *id == mob && *t == a_char_id as u64)
+            })
+            .await;
+        assert!(
+            turned.is_some(),
+            "{spell}: a mob struck or held from inside spell reach must turn on the caster, not \
+             stand and take it"
+        );
+    }
 }
 
 /// Spell batch step 0: a corpse casts nothing. The dead-state gate at message

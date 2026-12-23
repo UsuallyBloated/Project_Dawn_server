@@ -626,12 +626,15 @@ pub(super) fn song_pulse(
     if effects.attack_slow > 0.0 {
         let target_stands = match target.and_then(|t| enemies.get_mut(&t)) {
             Some(e) if e.is_alive() => {
-                // A pulse out of reach or out of sight is skipped, the
-                // song goes on (a targeted effect, the spell rule).
+                // A pulse out of reach or out of sight, or at a mob that
+                // evades, is skipped, the song goes on (a targeted effect,
+                // the spell rule). One that lands is resented as a spell is.
                 if e.pos.distance_to(singer_pos) <= spell.reach()
                     && terrain.can_see(singer_pos, e.pos)
+                    && !e.is_evading(now)
                 {
                     e.apply_cc(ActiveCc::new_attack_slow(effects.attack_slow, linger));
+                    e.resent(cid as EntityId, 0.0);
                 }
                 true
             }

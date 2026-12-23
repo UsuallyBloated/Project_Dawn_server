@@ -157,10 +157,12 @@ pub(super) async fn reap_connection(
     }
 
     if let Some(mut conn) = connections.remove(&client_id) {
-        // A body that leaves short of air comes back short of it.
-        if conn.in_world {
-            super::breath::note_departure(air_ledger, &conn);
-        }
+        // A body that leaves short of air comes back short of it, from its
+        // lobby too: its login took what it owed out of the ledger. (Asked of
+        // bodies in the world alone, a diver out of air had a fresh breath for
+        // a login, a quit from the lobby and a login; the review of
+        // 2026-12-23.)
+        super::breath::note_departure(air_ledger, &conn);
         // Whatever the audit queue still holds goes out with the connection.
         // The per-tick flush runs before the reaps, so this is normally
         // empty; it is here so a dev command handled in the same pass as a
@@ -744,7 +746,9 @@ pub(super) async fn handle_transport_events(
 
 /// Mark a connection whose transport is gone without a clean leave as
 /// linkdead: the body stays in the world (vulnerable, still seen by peers)
-/// until the reaper removes and saves it once LINKDEAD_SECS elapse.
+/// until the reaper removes and saves it once LINKDEAD_SECS elapse. (One that
+/// had not entered the world has no body there: the reaper takes it this
+/// tick.)
 fn go_linkdead(
     server: &mut RenetServer,
     connections: &mut HashMap<ClientId, PerConnection>,
@@ -787,7 +791,11 @@ fn go_linkdead(
         conn.latest_direction = Vec3f::ZERO;
         tracing::info!(
             char_id = conn.char_id,
-            linger_secs = LINKDEAD_SECS.as_secs(),
+            linger_secs = if conn.in_world {
+                LINKDEAD_SECS.as_secs()
+            } else {
+                0
+            },
             "client linkdead — body lingers (vulnerable) before reap"
         );
     }

@@ -324,6 +324,9 @@ pub struct Entity {
     /// a root nor a stun stops the clock.
     pub cut_off: bool,
 
+    /// How its own walk to its goal ends, when it last looked (`way_shut`).
+    pub look: Option<Look>,
+
     /// The way this entity is walking along something that held its step
     /// (`step_on`): a unit direction on the ground plane, `None` while its
     /// steps go as aimed. It keeps on that way until its run at its goal is
@@ -509,6 +512,7 @@ impl Entity {
             target_at: None,
             clean_since: None,
             cut_off: false,
+            look: None,
             detour: None,
             roam: None,
         };
@@ -582,6 +586,7 @@ impl Entity {
             target_at: None,
             clean_since: None,
             cut_off: false,
+            look: None,
             detour: None,
             roam: None,
         }
@@ -883,6 +888,7 @@ impl Entity {
         self.drawn_off = false;
         self.clean_since = None;
         self.cut_off = false;
+        self.look = None;
     }
 
     /// Held, or held a moment ago and not free since.
@@ -911,23 +917,8 @@ impl Entity {
         }
     }
 
-    /// One step of `step` metres toward `goal`, standing on the ground: turned
-    /// aside by what stands on it exactly as a player's step is
-    /// (`Obstacles::resolve`, the same body radius, so a mob fits wherever a
-    /// player does), and refused up a face the slope rule forbids (the
-    /// player's own rule, `Terrain::slope_ok`, which also refuses a diagonal
-    /// onto a face).
-    ///
-    /// There is no pathfinder; this is what gets a mob round a wall. A step
-    /// held to less than `DETOUR_BELOW` of its way (a wall square in front)
-    /// is tried turned 45 and 90 degrees to each side, and the mob sets off
-    /// along the wall the way that works (`detour`). It then keeps on that
-    /// way, bending with the wall, until its run at the goal is clear for
-    /// `DETOUR_LOOKAHEAD` metres, and only then turns for the goal again.
-    /// Turning back the moment a step toward the goal slides is what a
-    /// greedy walker does, and it never rounds a wall whose far side holds
-    /// its target: the slide always leads back to the point nearest the
-    /// target. A wall that ends in a corner sends it the other way.
+    /// One step of `step` metres toward `goal`, standing on the ground: where
+    /// its feet take it (`Feet::step`), and what that says of its chase.
     ///
     /// Returns how the step went (`Stride`): taken as aimed, turned aside but
     /// still most of the way (a glance off a trunk), or held. A step the slope
@@ -935,8 +926,8 @@ impl Entity {
     /// stuck clock starts on those, and the evade rule reads them as "not on
     /// a clear run at its target". So is any step at all, however freely
     /// taken, of a mob that has been held and that something still keeps from
-    /// its goal: no straight walk gets it there (`cut_off_from`), or a wall
-    /// stands on the way (`wall_on_the_way`).
+    /// its goal: no straight walk gets it there (`cut_off_from`), or its own
+    /// ends before it does (`way_shut`).
     ///
     /// A land creature never stands in swimming depth (world/water.rs). One
     /// that finds itself there (a charm that ended out in a lake, where the
@@ -967,32 +958,6 @@ impl Entity {
             self.detour = None;
             return Stride::Clear;
         }
-        // A step shorter than this share of a whole one: its goal is (nearly)
-        // straight over it or under it, and it cannot get any closer.
-        const STRAIGHT_UP: f32 = 0.05;
-        // Sine and cosine of the two turns tried.
-        const TURNS: [(f32, f32); 2] = [
-            (
-                std::f32::consts::FRAC_1_SQRT_2,
-                std::f32::consts::FRAC_1_SQRT_2,
-            ),
-            (1.0, 0.0),
-        ];
-        let obstacles = terrain.obstacles();
-        let to = self.pos.step_toward(goal, step);
-        let from = P2::of(self.pos);
-        let aim = P2::of(to);
-        let want = from.dist_to(aim);
-        let enough = want * crate::world::DETOUR_BELOW;
-        // Mobs and pets step up onto what a walker steps onto and walk under
-        // what a walker walks under (docs/design/standing_on_scenery.md);
-        // they never jump, so a top a body reaches only by jumping holds
-        // them below it (the stuck clock, the evade rule).
-        let span = Span::on_foot(self.pos.y);
-        let walk = |to: P2| {
-            let r = obstacles.resolve_at(from, to, BODY_RADIUS, span);
-            (P2::new(r.x, r.z), r.deflected)
-        };
         let held_lately = self.held_lately();
         // Its target stands out of its reach on something over the mob's
         // own head: a bridge it has walked under, a roof it is inside under.
@@ -1011,209 +976,44 @@ impl Entity {
         // at no risk (2026-12-22; a server run on Windows ticked too slowly
         // to show the first).
         self.cut_off = under_it || (held_lately && self.cut_off_from(terrain, goal));
-        // Or held, and there is a wall on the way to it: held yet, whether or
-        // not this step meets it. (Swinging wide at the corner of a pen its
-        // target is shut in, it runs back in at the next side of it; and
-        // somebody running up and down behind a long wall has it slide along
-        // after them.)
-        let mut held_yet = self.cut_off || (held_lately && self.wall_on_the_way(terrain, goal));
+        // Or held, and its own walk ends before it gets there: held yet,
+        // whether or not this step meets what that ends at. (Swinging wide at
+        // the corner of a pen its target is shut in, it runs back in at the
+        // next side of it; and somebody running up and down behind a long wall
+        // has it slide along after them.)
+        let mut held_yet = self.cut_off || (held_lately && self.way_shut(terrain, goal));
 
-        // Walking along a wall: leave it once the way to the goal is open.
-        if self.detour.is_some() {
-            let left = from.dist_to(P2::of(goal));
-            let look = left.min(crate::world::DETOUR_LOOKAHEAD);
-            let ahead = if left > 0.0 {
-                P2::new(
-                    from.x + (goal.x - from.x) / left * look,
-                    from.z + (goal.z - from.z) / left * look,
-                )
-            } else {
-                from
-            };
-            if obstacles.run_clear_at(from, ahead, BODY_RADIUS, span) {
-                self.detour = None;
-            }
-        }
-
-        let mut end = from;
-        let mut stride = Stride::Held;
-        let mut found = false;
-        if let Some((ax, az)) = self.detour {
-            // On along the wall, bending with it.
-            let (got, _) = walk(P2::new(from.x + ax * want, from.z + az * want));
-            let moved = from.dist_to(got);
-            if want > 0.0 && moved >= enough {
-                self.detour = Some(((got.x - from.x) / moved, (got.z - from.z) / moved));
-                end = got;
-                found = true;
-            } else {
-                // The wall ended in a corner: look for a way afresh.
-                self.detour = None;
-            }
-        }
-        if !found {
-            let (direct, deflected) = walk(aim);
-            held_yet |= deflected && self.met_something(terrain, goal);
-            if want < step * STRAIGHT_UP {
-                // Its goal is (nearly) straight over or under it: under a
-                // bridge or an arch its target stands on, it can get no
-                // closer by any step. Held, so the stuck clock and the evade
-                // rule hold it as they hold one below a face; before, such a
-                // step was clear, and a mob stood under a player on a bridge
-                // for good, open to anyone beside it (the mob soak's find,
-                // 2026-12-12).
-                end = direct;
-            } else if !deflected {
-                end = direct;
-                // A held mob's step counts as a clear run only when the whole
-                // way to its goal is open (asked only while its stuck clock
-                // runs): one circling a crate whose top holds its target swings
-                // wide at each corner, finds the next few metres open, runs
-                // back in straight and is held again, a lap after lap of
-                // "clear" seconds that would never let it give up.
-                stride = if held_yet {
-                    Stride::Held
-                } else if !held_lately
-                    || obstacles.run_clear_at(from, P2::of(goal), BODY_RADIUS, span)
-                {
-                    Stride::Clear
-                } else {
-                    Stride::Glance
-                };
-            } else if from.dist_to(direct) >= enough {
-                // A glance.
-                end = direct;
-                if !held_yet {
-                    stride = Stride::Glance;
-                }
-            } else {
-                // Held. To one side or the other, whichever moves; when both
-                // do, the side whose way round is shorter (`scout_way_round`).
-                end = direct;
-                let (dx, dz) = (aim.x - from.x, aim.z - from.z);
-                let mut best: Option<(P2, f32)> = None;
-                for side in [1.0f32, -1.0] {
-                    for (sin, cos) in TURNS {
-                        let s = sin * side;
-                        let turned =
-                            P2::new(from.x + dx * cos - dz * s, from.z + dx * s + dz * cos);
-                        let (got, _) = walk(turned);
-                        if from.dist_to(got) >= enough {
-                            let cost = scout_way_round(obstacles, span, from, got, P2::of(goal));
-                            if best.is_none_or(|(_, b)| cost < b - 1e-3) {
-                                best = Some((got, cost));
-                            }
-                            break;
-                        }
-                    }
-                }
-                if let Some((got, _)) = best {
-                    let moved = from.dist_to(got);
-                    self.detour = Some(((got.x - from.x) / moved, (got.z - from.z) / moved));
-                    end = got;
-                }
-            }
-        }
-        let to = Vec3f {
-            x: end.x,
-            y: to.y,
-            z: end.z,
+        let mut feet = Feet {
+            at: self.pos,
+            detour: self.detour,
+            swims: self.is_pet(),
         };
-        // Water (world/water.rs): a land creature wades and does not swim.
-        // A step into swimming depth is refused as a step up a face is, so
-        // the stuck clock starts and the evade rule holds at a shore exactly
-        // as it holds below a cliff: the water is an escape and never a
-        // place to kill from. A pet is carried instead: it swims with its
-        // owner, riding at the floating height.
-        // On its footing there: the ground, or a top it stepped onto.
-        let footed = terrain.footing(self.pos, to);
-        let on_a_top = terrain.deck_at(footed.x, footed.z, footed.y).is_some();
-        if let Some(float) = terrain
-            .float_height(to.x, to.z)
-            .filter(|float| !(on_a_top && footed.y > *float))
-        {
-            if !self.is_pet() {
-                self.held_by_ground = true;
-                self.turn_about();
-                return Stride::Held;
-            }
-            self.pos = Vec3f {
-                x: to.x,
-                y: float,
-                z: to.z,
-            };
-            return stride;
-        }
-        if !terrain.foot_step_ok(self.pos, to) {
-            self.held_by_ground = true;
-            self.turn_about();
-            return Stride::Held;
-        }
-        if terrain.head_meets_underside(self.pos, footed) {
-            self.turn_about();
-            return Stride::Held;
-        }
-        // Off a top more than a step over the ground below it: the top it
-        // leaves is a wall from down there, and the body's edge can still
-        // overlap it (its middle has left the top, not all of it). It slides
-        // clear by that overlap, with the push a step's pieces use, or the
-        // step is held. Left overlapping, its next step began inside a solid
-        // and was spent getting out by the placement search, which can carry
-        // a body metres (the mob soak's find, 2026-12-12: 1.5 m in a tick,
-        // round the far side of the deck it had stepped off).
-        let mut footed = footed;
-        let down = Span::on_foot(footed.y);
-        if footed.y < self.pos.y && !obstacles.is_free_at(P2::of(footed), BODY_RADIUS, down) {
-            let out = obstacles.pushed_clear_at(P2::of(footed), BODY_RADIUS, down);
-            let slid = terrain.footing(
-                self.pos,
-                Vec3f {
-                    x: out.x,
-                    y: footed.y,
-                    z: out.z,
-                },
-            );
-            // The slide must leave the body further along its way than a
-            // real step goes, or the step is not taken: a slide can push a
-            // body back where it stood, or past it, beside a crate whose
-            // top is a step over the spot with the ground falling away
-            // toward it (a floor from here, a wall a stride on). Taken, the
-            // step was judged clear and went nowhere, or round a loop of a
-            // few ticks back to its start, so no stuck clock ever ran and
-            // the mob stood there for good, neither giving up nor evading
-            // (the mob fuzz's two finds, 2026-12-12). Its way is the wall's
-            // while it walks along one, not the way to its goal: that lies
-            // behind it at the end of a terrace it has followed a wall down,
-            // and it went to and fro up there until it gave up (2026-12-23).
-            let along = match self.detour {
-                Some((ax, az)) => (out.x - from.x) * ax + (out.z - from.z) * az,
-                None if want > 0.0 => {
-                    ((out.x - from.x) * (aim.x - from.x) + (out.z - from.z) * (aim.z - from.z))
-                        / want
-                }
-                None => 0.0,
-            };
-            let by_ground = !terrain.foot_step_ok(self.pos, slid)
-                || terrain
-                    .float_height(slid.x, slid.z)
-                    .is_some_and(|float| slid.y <= float + 0.05);
-            self.held_by_ground |= by_ground;
-            if by_ground
-                || along < enough
-                || out.dist_to(P2::of(footed)) > BODY_RADIUS + FREE_SLACK
-                || !obstacles.is_free_at(out, BODY_RADIUS, Span::on_foot(slid.y))
-                || terrain.head_meets_underside(self.pos, slid)
+        let went = feet.step(terrain, goal, step);
+        held_yet |= went.met && self.met_something(terrain, goal);
+        self.held_by_ground |= went.by_ground;
+        self.detour = feet.detour;
+        let from = std::mem::replace(&mut self.pos, feet.at);
+        match went.stride {
+            _ if held_yet => Stride::Held,
+            // A held mob's step counts as a clear run only when the whole way
+            // to its goal is open (asked only while its stuck clock runs): one
+            // circling a crate whose top holds its target swings wide at each
+            // corner, finds the next few metres open, runs back in straight
+            // and is held again, a lap after lap of "clear" seconds that would
+            // never let it give up.
+            Stride::Clear
+                if held_lately
+                    && !terrain.obstacles().run_clear_at(
+                        P2::of(from),
+                        P2::of(goal),
+                        BODY_RADIUS,
+                        Span::on_foot(from.y),
+                    ) =>
             {
-                self.turn_about();
-                return Stride::Held;
+                Stride::Glance
             }
-            footed = slid;
-            if self.met_something(terrain, goal) {
-                stride = Stride::Held;
-            }
+            stride => stride,
         }
-        self.pos = footed;
-        stride
     }
 
     /// Something has turned it aside that was not held before: whether that
@@ -1229,102 +1029,161 @@ impl Entity {
         self.cut_off
     }
 
-    /// The way it was walking along something ends here, in swimming depth,
-    /// at a face or under something too low for it, as it does in a corner:
-    /// it goes back along it the other way. (It stood at that end until it
-    /// gave up on somebody it could have walked to round the other one; the
-    /// review of 2026-12-23.)
-    fn turn_about(&mut self) {
-        self.detour = self.detour.map(|(x, z)| (-x, -z));
-    }
-
-    /// Whether something too wide to step round stands anywhere on the way to
-    /// `goal`. A wall, a house, a crag; not a tree or a post, which cost a mob
-    /// a step aside, and not what lies past the place it would strike from
-    /// (the crate its goal stands on the edge of).
+    /// How a walk of its own ends that it takes in its head, from here to
+    /// somebody who stays at `goal`: by the very steps it takes (`Feet::step`),
+    /// round whatever those get it round, till they have brought it within its
+    /// reach of them, or its clock has run out on the way (`stuck_too_long`).
     ///
-    /// It is walked, as the mob would walk it (`Terrain::walk_leg`): straight
-    /// on, and where that is stopped with a step aside, `ASIDE` metres at the
-    /// most to either side of the line, and back, wherever along it there is
-    /// room for one. So where this says there is no wall there is a way. (Looked
-    /// at in stretches, each for a free run beside it, a wall met at a shallow
-    /// angle was none, with a run on this side of it in one stretch and on that
-    /// side in the next, and a floor with the ground far under it was one: the
-    /// review of 2026-12-23. The ground has its say beside the line, where it
-    /// is what makes a wall of a rock on a neck of land; on the line itself it
-    /// is asked about elsewhere, `cut_off_from`.)
-    fn wall_on_the_way(&self, terrain: &crate::world::terrain::Terrain, goal: Vec3f) -> bool {
-        use crate::world::terrain::Leg;
-        /// How far to each side it goes: past any trunk, and the body.
-        const ASIDE: f32 = 1.0;
-        /// How far apart the places are where it may step aside, or back.
-        const RUNG: f32 = 1.0;
-        /// The three lanes it may walk: the line, and one to either side.
-        const LINE: usize = 1;
-        let from = P2::of(self.pos);
-        let left = from.dist_to(P2::of(goal));
-        if !(left > 0.0) {
-            return false;
-        }
-        let (dx, dz) = ((goal.x - from.x) / left, (goal.z - from.z) / left);
-        let reach = self.melee_range();
-        let there = |at: Vec3f| at.distance_to(goal) <= reach;
-        let spot = |s: f32, lane: usize| {
-            let aside = (lane as f32 - LINE as f32) * ASIDE;
-            P2::new(from.x + dx * s - dz * aside, from.z + dz * s + dx * aside)
+    /// So what it says of a way is what it would do on it. (The way was looked
+    /// at in three lanes, on the line and beside it, and where one led round a
+    /// rock to the left and the mob slid round it to the right, into a nook or
+    /// to the edge of a cliff, it ran at somebody it never got to as at anybody:
+    /// one in such a place and one on top of a rock, taking turns, could strike
+    /// it for good, and there are such places all over the zone; 2026-12-23.)
+    fn own_walk(&self, terrain: &crate::world::terrain::Terrain, goal: Vec3f) -> Walk {
+        const TICK: f32 = crate::world::TICK_DT.as_millis() as f32 / 1000.0;
+        const CLEAN: u32 = (crate::world::STUCK_CLEAN_SECS / TICK) as u32;
+        /// What a clock has left that starts with its second of grace used.
+        const PATIENCE: u32 =
+            ((crate::world::MOB_STUCK_SECS - crate::world::EVADE_GRACE_SECS) / TICK) as u32;
+        /// The longest walk it takes, forty seconds.
+        const LONGEST: u32 = (40.0 / TICK) as u32;
+        /// It turns about, or looks for another way, where it stands; held
+        /// there for more steps than that takes, it is held for good.
+        const TURNING: u32 = 4;
+        /// How often it looks whether the rest is bare ground, in steps; and
+        /// how far off that everything has to stand, metres, past the body's
+        /// own edge.
+        const BARE_EVERY: u32 = 12;
+        const WELL_OFF: f32 = 0.05;
+        let (reach, step) = (self.melee_range(), self.pace() * TICK);
+        let mut feet = Feet {
+            at: self.pos,
+            detour: self.detour,
+            swims: false,
         };
-        // Straight on: nearly every answer. (Where its step would be held and
-        // look for no way round, it has none, though there may be one: under
-        // the edge of a leaning rock it stands until it gives up.)
-        match terrain.walk_leg(self.pos, P2::of(goal), false, &there) {
-            Leg::There | Leg::Ends(_) => return false,
-            Leg::Stuck => return true,
-            Leg::Stopped => {}
-        }
-        let rungs = (left / RUNG).ceil() as usize;
-        // Its feet in each of them, where it has come so far.
-        let mut feet: [Option<Vec3f>; 3] = [None, Some(self.pos), None];
-        for k in 0..=rungs {
-            let along = |k: usize| left * k as f32 / rungs as f32;
-            // Back to the line, and aside from it.
-            for (a, b) in [(0, LINE), (2, LINE), (LINE, 0), (LINE, 2)] {
-                if let (Some(at), None) = (feet[a], feet[b]) {
-                    match terrain.walk_leg(at, spot(along(k), b), true, &there) {
-                        Leg::There => return false,
-                        Leg::Ends(at) => feet[b] = Some(at),
-                        Leg::Stopped | Leg::Stuck => {}
-                    }
-                }
+        // Its clock, once a step was held: the ticks it has left, and how far
+        // off the goal was when it started.
+        let mut clock: Option<(u32, f32)> = None;
+        let (mut free_for, mut stood_for, mut by_ground) = (0, 0, false);
+        // Something solid has turned it aside or held it on the way: where the
+        // ground stops it after that, the two keep it out together (a wall
+        // that ends at a cliff, a rock on a neck of land, a fence whose end
+        // leads round to a face). However far it ran free between them: it
+        // would not have come to that ground but for the solid.
+        let mut touched = feet.detour.is_some();
+        // Where it was held and looked for a way, and the one it took.
+        let mut turned_at: Vec<(Vec3f, (f32, f32))> = Vec::new();
+        for k in 0..LONGEST {
+            let from = feet.at;
+            if from.distance_to(goal) <= reach {
+                return Walk::There;
             }
-            if k == rungs {
+            // Nothing stands anywhere on the rest of it: only the ground is
+            // left to ask.
+            if k % BARE_EVERY == 0
+                && (feet.detour.is_none() && clock.is_none() && !by_ground)
+                && terrain
+                    .obstacles()
+                    .run_clear(P2::of(from), P2::of(goal), BODY_RADIUS + WELL_OFF)
+            {
+                match feet.bare_walk(terrain, goal, step, reach, LONGEST - k) {
+                    Walk::There => return Walk::There,
+                    ends => by_ground = ends == Walk::ByGround,
+                }
                 break;
             }
-            // And on.
-            for (lane, stands) in feet.iter_mut().enumerate() {
-                let Some(at) = *stands else { continue };
-                *stands = match terrain.walk_leg(at, spot(along(k + 1), lane), lane != LINE, &there)
-                {
-                    Leg::There => return false,
-                    Leg::Ends(at) => Some(at),
-                    Leg::Stopped | Leg::Stuck => None,
+            let went = feet.step(terrain, goal, step);
+            by_ground |= went.by_ground;
+            touched |= went.met || feet.detour.is_some();
+            touched |= went.stride != Stride::Clear && !went.by_ground;
+            // Held where it was held before, and off the same way again: it
+            // goes round and round, or to and fro, till its clock runs out.
+            if let Some(way) = feet.detour.filter(|_| went.chose) {
+                let again = |(at, was): &(Vec3f, (f32, f32))| {
+                    at.distance_to(from) < 0.01 && was.0 * way.0 + was.1 * way.1 > 0.999
                 };
+                if turned_at.iter().any(again) {
+                    break;
+                }
+                turned_at.push((from, way));
             }
-            if feet.iter().all(Option::is_none) {
-                return true;
+            let left = feet.at.distance_to(goal);
+            if clock.is_some_and(|(_, first)| left <= first - crate::world::STUCK_PROGRESS_M) {
+                clock = None;
+            }
+            // A second of running free ends it, where there is anything to end.
+            let free = went.stride == Stride::Clear
+                && (clock.is_some() || by_ground)
+                && terrain.obstacles().run_clear_at(
+                    P2::of(from),
+                    P2::of(goal),
+                    BODY_RADIUS,
+                    Span::on_foot(from.y),
+                );
+            free_for = if free { free_for + 1 } else { 0 };
+            if free_for >= CLEAN {
+                (clock, by_ground) = (None, false);
+            }
+            if went.stride == Stride::Held {
+                clock.get_or_insert((PATIENCE, left));
+            }
+            stood_for = if feet.at.distance_to(from) > 0.0 {
+                0
+            } else {
+                stood_for + 1
+            };
+            if let Some((ticks, _)) = clock.as_mut() {
+                *ticks -= 1;
+                if *ticks == 0 || stood_for > TURNING {
+                    break;
+                }
             }
         }
-        // Beside its goal, which it cannot strike from there, and not where
-        // that stands.
-        feet[LINE].is_none()
+        if by_ground && !touched {
+            Walk::ByGround
+        } else {
+            Walk::BySolids
+        }
     }
 
-    /// Whether the straight way from here to `at` is shut: a walk down it
-    /// would not end within reach of them, the ground heeded
-    /// (`Terrain::walk_reaches`), or a wall stands on it. Asked about whoever
-    /// it is turning off (`turn_to`).
+    /// Whether its own walk ends before it gets to `goal` (`own_walk`): at
+    /// solids, or at solids and then the ground; or at the ground alone, where
+    /// that is asked about (`cut_off_from` says of whom: a mob comes to a
+    /// shore or a cliff's foot as it comes to anybody, and is held there).
+    /// What it saw is good for a while (`Look`).
+    fn way_shut(&mut self, terrain: &crate::world::terrain::Terrain, goal: Vec3f) -> bool {
+        if !self.hunting() {
+            return false;
+        }
+        let mut look = self.look_at(terrain, goal);
+        look.ticks += 1;
+        self.look = Some(look);
+        match look.ends {
+            Walk::There => false,
+            Walk::BySolids => true,
+            Walk::ByGround => self.held_by_ground || self.drawn_off,
+        }
+    }
+
+    /// Whether something keeps it from somebody at `at`: no straight walk ends
+    /// within reach of them, the ground heeded (`Terrain::walk_reaches`), or
+    /// its own does not. Asked about whoever it is turning off (`turn_to`).
     pub(crate) fn kept_from(&self, terrain: &crate::world::terrain::Terrain, at: Vec3f) -> bool {
         !terrain.walk_reaches(self.pos, at, self.melee_range(), true)
-            || self.wall_on_the_way(terrain, at)
+            || self.look_at(terrain, at).ends != Walk::There
+    }
+
+    /// How its own walk to somebody at `goal` ends: as it last saw, where that
+    /// is still good.
+    fn look_at(&self, terrain: &crate::world::terrain::Terrain, goal: Vec3f) -> Look {
+        self.look
+            .filter(|look| look.good_for(goal))
+            .unwrap_or_else(|| Look {
+                to: goal,
+                ends: self.own_walk(terrain, goal),
+                ticks: 0,
+            })
     }
 
     /// Where one step of `step` metres toward `goal` takes this entity from
@@ -1403,8 +1262,9 @@ impl Entity {
     /// people on open ground in a wood could not strike the mob that ran
     /// after them; the same review.)
     fn turn_to(&mut self, goal: Option<EntityId>, dist: f32, kept: bool, now: Instant) {
-        // The way round something is the way to one place.
-        self.detour = None;
+        // The way round something is the way to one place, and so is what it
+        // sees of that.
+        (self.detour, self.look) = (None, None);
         if !kept {
             self.put_clock_aside(now);
             return;
@@ -1592,6 +1452,11 @@ impl Entity {
             Some(e) => self.mob.speed * e.speed_mult,
             None => self.mob.speed,
         }
+    }
+
+    /// Its speed after somebody, metres a second: enraged, and snared.
+    fn pace(&self) -> f32 {
+        self.enraged_speed() * (1.0 - self.snare_factor())
     }
 
     /// Apply a named-mob definition at spawn: stat multipliers, level and
@@ -2082,8 +1947,7 @@ impl Entity {
             self.held_still(target_id, Some(target_pos), targets, now, terrain);
             return;
         }
-        let snare = self.snare_factor();
-        let step = self.enraged_speed() * (1.0 - snare) * dt;
+        let step = self.pace() * dt;
         self.face_toward(target_pos);
         let stride = self.step_on(terrain, target_pos, step);
         let dist = self.pos.distance_to(target_pos);
@@ -2155,8 +2019,7 @@ impl Entity {
             }
             return;
         };
-        self.cut_off =
-            under_it || self.cut_off_from(terrain, at) || self.wall_on_the_way(terrain, at);
+        self.cut_off = under_it || self.cut_off_from(terrain, at) || self.way_shut(terrain, at);
         if !self.cut_off {
             self.put_clock_aside(now);
             return;
@@ -2621,6 +2484,345 @@ impl Entity {
             return;
         }
         self.yaw = dx.atan2(dz);
+    }
+}
+
+/// How a mob's own walk ends (`Entity::own_walk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Walk {
+    /// Within its reach of whoever it is to.
+    There,
+    /// Short of that, and the ground alone stopped it: a face, or swimming
+    /// depth, with nothing solid met on the way there.
+    ByGround,
+    /// Short of that, and solids keep it out: those it could not get round,
+    /// or that it met on its way to where the ground stopped it (a wall that
+    /// ends at a cliff).
+    BySolids,
+}
+
+/// What a mob saw of its own walk to somebody (`Entity::own_walk`): where they
+/// were, how it ends, and the ticks since.
+///
+/// Of somebody who stays where they are it is good for a while: the mob walks
+/// as it saw itself walk. That it does not get there is good for a few ticks
+/// more of somebody who moves; that it does is good for none. (It was, and
+/// whoever came out into the open for a tick and was gone again had as many
+/// more ticks of blows for it, each time; the keep-away soak, 2026-12-23.)
+#[derive(Debug, Clone, Copy)]
+pub struct Look {
+    to: Vec3f,
+    ends: Walk,
+    ticks: u8,
+}
+
+impl Look {
+    fn good_for(&self, goal: Vec3f) -> bool {
+        const MOVED: u8 = 8;
+        const STANDING: u8 = 40;
+        self.ticks < MOVED && self.ends != Walk::There
+            || self.ticks < STANDING && self.to.distance_to(goal) < 1e-3
+    }
+}
+
+/// A walker's feet, and the way they are going along something that held them
+/// (`Entity::detour`): what a mob or pet takes its steps with, and a mob the
+/// walks it takes in its head (`Entity::own_walk`).
+#[derive(Debug, Clone, Copy)]
+struct Feet {
+    at: Vec3f,
+    detour: Option<(f32, f32)>,
+    /// A pet's: it swims where a land creature stops.
+    swims: bool,
+}
+
+/// A step shorter than this share of a whole one: the goal is (nearly)
+/// straight over them or under them, and no step gets them any closer.
+const STRAIGHT_UP: f32 = 0.05;
+
+/// How a step of theirs went.
+#[derive(Debug, Clone, Copy)]
+struct Went {
+    stride: Stride,
+    /// Something on the ground turned them aside, or they slid off the side of
+    /// a top.
+    met: bool,
+    /// The ground itself refused it: a face, or swimming depth.
+    by_ground: bool,
+    /// They were held, and picked the way to go on along what held them.
+    chose: bool,
+}
+
+impl Feet {
+    /// One step of `step` metres toward `goal`: turned aside by what stands on
+    /// the ground exactly as a player's step is (`Obstacles::resolve`, the same
+    /// body radius, so a mob fits wherever a player does), and refused up a
+    /// face the slope rule forbids (the player's own rule, `Terrain::slope_ok`,
+    /// which also refuses a diagonal onto a face).
+    ///
+    /// There is no pathfinder; this is what gets a mob round a wall. A step
+    /// held to less than `DETOUR_BELOW` of its way (a wall square in front)
+    /// is tried turned 45 and 90 degrees to each side, and the mob sets off
+    /// along the wall the way that works (`detour`). It then keeps on that
+    /// way, bending with the wall, until its run at the goal is clear for
+    /// `DETOUR_LOOKAHEAD` metres, and only then turns for the goal again.
+    /// Turning back the moment a step toward the goal slides is what a
+    /// greedy walker does, and it never rounds a wall whose far side holds
+    /// its target: the slide always leads back to the point nearest the
+    /// target. A wall that ends in a corner sends it the other way.
+    fn step(&mut self, terrain: &crate::world::terrain::Terrain, goal: Vec3f, step: f32) -> Went {
+        // Sine and cosine of the two turns tried.
+        const TURNS: [(f32, f32); 2] = [
+            (
+                std::f32::consts::FRAC_1_SQRT_2,
+                std::f32::consts::FRAC_1_SQRT_2,
+            ),
+            (1.0, 0.0),
+        ];
+        let obstacles = terrain.obstacles();
+        let to = self.at.step_toward(goal, step);
+        let from = P2::of(self.at);
+        let aim = P2::of(to);
+        let want = from.dist_to(aim);
+        let enough = want * crate::world::DETOUR_BELOW;
+        // Mobs and pets step up onto what a walker steps onto and walk under
+        // what a walker walks under (docs/design/standing_on_scenery.md);
+        // they never jump, so a top a body reaches only by jumping holds
+        // them below it (the stuck clock, the evade rule).
+        let span = Span::on_foot(self.at.y);
+        let walk = |to: P2| {
+            let r = obstacles.resolve_at(from, to, BODY_RADIUS, span);
+            (P2::new(r.x, r.z), r.deflected)
+        };
+
+        // Walking along a wall: leave it once the way to the goal is open.
+        if self.detour.is_some() {
+            let left = from.dist_to(P2::of(goal));
+            let look = left.min(crate::world::DETOUR_LOOKAHEAD);
+            let ahead = if left > 0.0 {
+                P2::new(
+                    from.x + (goal.x - from.x) / left * look,
+                    from.z + (goal.z - from.z) / left * look,
+                )
+            } else {
+                from
+            };
+            if obstacles.run_clear_at(from, ahead, BODY_RADIUS, span) {
+                self.detour = None;
+            }
+        }
+
+        let mut end = from;
+        let mut stride = Stride::Held;
+        let (mut found, mut met, mut chose) = (false, false, false);
+        if let Some((ax, az)) = self.detour {
+            // On along the wall, bending with it.
+            let (got, _) = walk(P2::new(from.x + ax * want, from.z + az * want));
+            let moved = from.dist_to(got);
+            if want > 0.0 && moved >= enough {
+                self.detour = Some(((got.x - from.x) / moved, (got.z - from.z) / moved));
+                end = got;
+                found = true;
+            } else {
+                // The wall ended in a corner: look for a way afresh.
+                self.detour = None;
+            }
+        }
+        if !found {
+            let (direct, deflected) = walk(aim);
+            met = deflected;
+            end = direct;
+            if want < step * STRAIGHT_UP {
+                // Its goal is (nearly) straight over or under it: under a
+                // bridge or an arch its target stands on, it can get no
+                // closer by any step. Held, so the stuck clock and the evade
+                // rule hold it as they hold one below a face; before, such a
+                // step was clear, and a mob stood under a player on a bridge
+                // for good, open to anyone beside it (the mob soak's find,
+                // 2026-12-12).
+            } else if !deflected {
+                stride = Stride::Clear;
+            } else if from.dist_to(direct) >= enough {
+                stride = Stride::Glance;
+            } else {
+                // Held. To one side or the other, whichever moves; when both
+                // do, the side whose way round is shorter (`scout_way_round`).
+                let (dx, dz) = (aim.x - from.x, aim.z - from.z);
+                let mut best: Option<(P2, f32)> = None;
+                for side in [1.0f32, -1.0] {
+                    for (sin, cos) in TURNS {
+                        let s = sin * side;
+                        let turned =
+                            P2::new(from.x + dx * cos - dz * s, from.z + dx * s + dz * cos);
+                        let (got, _) = walk(turned);
+                        if from.dist_to(got) >= enough {
+                            let cost = scout_way_round(obstacles, span, from, got, P2::of(goal));
+                            if best.is_none_or(|(_, b)| cost < b - 1e-3) {
+                                best = Some((got, cost));
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some((got, _)) = best {
+                    let moved = from.dist_to(got);
+                    self.detour = Some(((got.x - from.x) / moved, (got.z - from.z) / moved));
+                    end = got;
+                    chose = true;
+                }
+            }
+        }
+        let to = Vec3f {
+            x: end.x,
+            y: to.y,
+            z: end.z,
+        };
+        // Water (world/water.rs): a land creature wades and does not swim.
+        // A step into swimming depth is refused as a step up a face is, so
+        // the stuck clock starts and the evade rule holds at a shore exactly
+        // as it holds below a cliff: the water is an escape and never a
+        // place to kill from. A pet is carried instead: it swims with its
+        // owner, riding at the floating height.
+        // On its footing there: the ground, or a top it stepped onto.
+        let footed = terrain.footing(self.at, to);
+        let on_a_top = terrain.deck_at(footed.x, footed.z, footed.y).is_some();
+        if let Some(float) = terrain
+            .float_height(to.x, to.z)
+            .filter(|float| !(on_a_top && footed.y > *float))
+        {
+            if !self.swims {
+                return self.refused(met, true);
+            }
+            self.at = Vec3f {
+                x: to.x,
+                y: float,
+                z: to.z,
+            };
+            return Went {
+                stride,
+                met,
+                by_ground: false,
+                chose,
+            };
+        }
+        if !terrain.foot_step_ok(self.at, to) {
+            return self.refused(met, true);
+        }
+        if terrain.head_meets_underside(self.at, footed) {
+            return self.refused(met, false);
+        }
+        // Off a top more than a step over the ground below it: the top it
+        // leaves is a wall from down there, and the body's edge can still
+        // overlap it (its middle has left the top, not all of it). It slides
+        // clear by that overlap, with the push a step's pieces use, or the
+        // step is held. Left overlapping, its next step began inside a solid
+        // and was spent getting out by the placement search, which can carry
+        // a body metres (the mob soak's find, 2026-12-12: 1.5 m in a tick,
+        // round the far side of the deck it had stepped off).
+        let mut footed = footed;
+        let down = Span::on_foot(footed.y);
+        if footed.y < self.at.y && !obstacles.is_free_at(P2::of(footed), BODY_RADIUS, down) {
+            let out = obstacles.pushed_clear_at(P2::of(footed), BODY_RADIUS, down);
+            let slid = terrain.footing(
+                self.at,
+                Vec3f {
+                    x: out.x,
+                    y: footed.y,
+                    z: out.z,
+                },
+            );
+            // The slide must leave the body further along its way than a
+            // real step goes, or the step is not taken: a slide can push a
+            // body back where it stood, or past it, beside a crate whose
+            // top is a step over the spot with the ground falling away
+            // toward it (a floor from here, a wall a stride on). Taken, the
+            // step was judged clear and went nowhere, or round a loop of a
+            // few ticks back to its start, so no stuck clock ever ran and
+            // the mob stood there for good, neither giving up nor evading
+            // (the mob fuzz's two finds, 2026-12-12). Its way is the wall's
+            // while it walks along one, not the way to its goal: that lies
+            // behind it at the end of a terrace it has followed a wall down,
+            // and it went to and fro up there until it gave up (2026-12-23).
+            let along = match self.detour {
+                Some((ax, az)) => (out.x - from.x) * ax + (out.z - from.z) * az,
+                None if want > 0.0 => {
+                    ((out.x - from.x) * (aim.x - from.x) + (out.z - from.z) * (aim.z - from.z))
+                        / want
+                }
+                None => 0.0,
+            };
+            let by_ground = !terrain.foot_step_ok(self.at, slid)
+                || terrain
+                    .float_height(slid.x, slid.z)
+                    .is_some_and(|float| slid.y <= float + 0.05);
+            if by_ground
+                || along < enough
+                || out.dist_to(P2::of(footed)) > BODY_RADIUS + FREE_SLACK
+                || !obstacles.is_free_at(out, BODY_RADIUS, Span::on_foot(slid.y))
+                || terrain.head_meets_underside(self.at, slid)
+            {
+                return self.refused(met, by_ground);
+            }
+            footed = slid;
+            met = true;
+        }
+        self.at = footed;
+        Went {
+            stride,
+            met,
+            by_ground: false,
+            chose,
+        }
+    }
+
+    /// A step that is not taken. Where they were walking along something, that
+    /// ends here, in swimming depth, at a face or under something too low, as
+    /// it does in a corner: they go back along it the other way. (A mob stood
+    /// at that end until it gave up on somebody it could have walked to round
+    /// the other one; the review of 2026-12-23.)
+    fn refused(&mut self, met: bool, by_ground: bool) -> Went {
+        self.detour = self.detour.map(|(x, z)| (-x, -z));
+        Went {
+            stride: Stride::Held,
+            met,
+            by_ground,
+            chose: self.detour.is_some(),
+        }
+    }
+
+    /// How the rest of a land creature's walk to `goal` ends where nothing
+    /// stands anywhere on it (`Obstacles::run_clear`), in `most` steps at the
+    /// most: those of `step` there, with only the ground left to ask.
+    fn bare_walk(
+        self,
+        terrain: &crate::world::terrain::Terrain,
+        goal: Vec3f,
+        step: f32,
+        reach: f32,
+        most: u32,
+    ) -> Walk {
+        let mut at = self.at;
+        // Asked once for the whole of it: most have no water near them.
+        let wet = terrain.waters().near(
+            (at.x + goal.x) * 0.5,
+            (at.z + goal.z) * 0.5,
+            at.xz_distance_to(goal) * 0.5 + step,
+        );
+        for _ in 0..most {
+            if at.distance_to(goal) <= reach {
+                return Walk::There;
+            }
+            let to = at.step_toward(goal, step);
+            if at.xz_distance_to(to) < step * STRAIGHT_UP {
+                break;
+            }
+            let deep = wet && terrain.float_height(to.x, to.z).is_some();
+            if deep || !terrain.slope_ok(at, to) {
+                return Walk::ByGround;
+            }
+            at = terrain.ground_vec(to);
+        }
+        Walk::BySolids
     }
 }
 
@@ -7035,11 +7237,12 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// What is a wall on the way to somebody and what is not, each beside what
-    /// a mob does there. A trunk is none, unless the ground leaves no room to
-    /// go round it; the ground by itself is none, and is asked about
-    /// elsewhere (`cut_off_from`); and what a mob stands under or before
-    /// without looking for a way round is one, though there may be a way.
+    /// How a mob's own walk to somebody ends, each beside what a mob does that
+    /// is sent there. A trunk is nothing, unless the ground leaves no room to
+    /// go round it, or stops the walk further on; the ground by itself is
+    /// told apart, and is asked about elsewhere (`cut_off_from`); and what a
+    /// mob stands under or before without looking for a way round stops it,
+    /// though there may be a way.
     #[test]
     fn a_wall_is_what_a_mob_finds_no_way_round() {
         use crate::world::obstacles::{Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
@@ -7105,51 +7308,48 @@ mod tests {
             P2::new(0.77, -0.4),
         ];
         stone.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
-        // The two that the mob's own short steps are held by and a piece of
-        // the walk gets past (`Terrain::walk_leg`): a stone down a slope, a
-        // step up from a hand before it and more than one from nearer by; and
-        // a slab over a slope, whose edge its head only just goes under.
+        // And two that only its own short steps are held by: a stone down a
+        // slope, a step up from a hand before it and more than one from nearer
+        // by; and a slab over a slope, whose edge its head only just goes
+        // under.
         let down = |x: f32, _: f32| 10.0 - 0.3 * (x + 8.0);
-        let grounds: [(&str, Ground, Vec<Prism>, bool, bool); 13] = [
-            ("nothing", &level, vec![], false, true),
-            ("a trunk", &level, vec![trunk.clone()], false, true),
-            ("between pools", &pools, vec![trunk.clone()], true, false),
-            ("and kerbs", &pools, with_kerbs(-0.6, 8.4), true, false),
-            ("between mounds", &mounds, vec![trunk.clone()], true, false),
-            ("and kerbs", &mounds, with_kerbs(-1.4, 10.3), true, false),
-            ("water across it", &trench, vec![], false, false),
-            ("a trunk before it", &trench, vec![before], false, false),
-            ("a cliff across it", &cliff, vec![], false, false),
+        use Walk::{ByGround, BySolids, There};
+        let grounds: [(&str, Ground, Vec<Prism>, Walk); 13] = [
+            ("nothing", &level, vec![], There),
+            ("a trunk", &level, vec![trunk.clone()], There),
+            ("between pools", &pools, vec![trunk.clone()], BySolids),
+            ("and kerbs", &pools, with_kerbs(-0.6, 8.4), BySolids),
+            ("between mounds", &mounds, vec![trunk.clone()], BySolids),
+            ("and kerbs", &mounds, with_kerbs(-1.4, 10.3), BySolids),
+            ("water across it", &trench, vec![], ByGround),
+            ("a trunk before it", &trench, vec![before], BySolids),
+            ("a cliff across it", &cliff, vec![], ByGround),
             (
                 "a stone past a ledge",
                 &level,
                 vec![floor(-12.0, -3.0, 0.0, 3.0, 7.0, 10.4), stone],
-                true,
-                false,
+                BySolids,
             ),
             (
                 "a stone down a slope",
                 &down,
                 vec![floor(-0.05, -0.5, 1.0, 0.5, 0.0, 8.16)],
-                true,
-                false,
+                ByGround,
             ),
             (
                 "the edge of a slab",
                 &hillside,
                 vec![floor(-3.0, -0.5, 0.0, 0.5, 14.48, 14.7)],
-                true,
-                false,
+                BySolids,
             ),
             (
                 "a slab over a rise",
                 &hillside,
                 vec![floor(-3.0, -0.5, 3.0, 0.5, 13.7, 14.0)],
-                true,
-                false,
+                BySolids,
             ),
         ];
-        for (what, ground, prisms, wall, gets_there) in grounds {
+        for (what, ground, prisms, ends) in grounds {
             let t = lay(ground, &prisms);
             let on = |x: f32| t.ground_vec(on_plate(x, 0.0));
             let (from, her) = (on(-8.0), on(8.0));
@@ -7157,7 +7357,7 @@ mod tests {
             let mut e = chaser(from, 1, start);
             // (The zone's slowest, whose steps are the shortest there are.)
             e.mob.speed = 1.8;
-            assert_eq!(e.wall_on_the_way(&t, her), wall, "{what}: a wall?");
+            assert_eq!(e.own_walk(&t, her), ends, "{what}");
             let mut now = start;
             while e.state == EnemyState::Chase && now < start + Duration::from_secs(30) {
                 now += Duration::from_millis(50);
@@ -7165,7 +7365,7 @@ mod tests {
             }
             assert_eq!(
                 e.state == EnemyState::Attack,
-                gets_there,
+                ends == There,
                 "{what}: {:?} at {:?}",
                 e.state,
                 e.pos

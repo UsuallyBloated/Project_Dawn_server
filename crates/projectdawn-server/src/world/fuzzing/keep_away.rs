@@ -56,7 +56,7 @@
 //!
 //! What a mob may do is asked of its own step; whether a place is out of
 //! reach is worked out here, and nothing here asks the evade rule's own
-//! questions (`Entity::cut_off_from`, `Entity::wall_on_the_way`), so a hole in
+//! questions (`Entity::cut_off_from`, `Entity::own_walk`), so a hole in
 //! those shows. The map has gaps: along a steep slope there can be a way
 //! between two of its eight, and a mob that can get to somebody may be struck.
 //! So before a fight is called broken, and whenever the mob comes free of its
@@ -575,6 +575,8 @@ enum Sent {
 fn sent_at(terrain: &Terrain, from: Vec3f, to: Vec3f, speed: f32, start: Instant) -> Sent {
     let (who, dt) = (PLAYERS[0], TICK_DT.as_secs_f32());
     let mut mob = Entity::from_spawn(0, from, template(speed, 10.0), start);
+    // (However far off they are: a leash is nothing that stands between them.)
+    mob.mob.leash = Some(f32::INFINITY);
     mob.target = Some(who);
     mob.threat.insert(who, 10.0);
     mob.transition(EnemyState::Chase, start);
@@ -829,7 +831,7 @@ fn fight(
     // Its clock when they were last seen where they are kept, and for how many
     // ticks on end it has had somebody down in the open.
     let mut clock: Option<StuckClock> = None;
-    let mut down_for = 0u32;
+    let (mut down_for, mut off_them) = (0u32, 0u32);
     // And for how many it has run at somebody with nothing to stop it; and
     // whether its last step at one of them where they are kept was a clear one.
     let mut ran_for = 0u32;
@@ -908,19 +910,24 @@ fn fight(
         }
         // (A tick in its reach on the way from one place in the open to
         // another is one more of being there.)
-        let down = tricked(trick, &mob)
-            && matches!(
-                trick,
-                Some((
-                    _,
-                    Trick::Down { .. }
-                        | Trick::Touch {
-                            until_swung: false,
-                            ..
-                        }
-                ))
-            );
-        down_for = if down { down_for + 1 } else { 0 };
+        let in_the_open = matches!(
+            trick,
+            Some((
+                _,
+                Trick::Down { .. }
+                    | Trick::Touch {
+                        until_swung: false,
+                        ..
+                    }
+            ))
+        );
+        (down_for, off_them) = match (in_the_open, tricked(trick, &mob)) {
+            (true, true) => (down_for + 1, 0),
+            // (Given up on there and struck at once is one tick after the
+            // other of them: it goes on as it was in the next.)
+            (true, false) if off_them == 0 => (down_for, 1),
+            _ => (0, 0),
+        };
         let ran_free = down_for >= CLEAN_TICKS;
         if events.hit.is_some() || ran_free {
             // It has struck at somebody, or run at them in the open for a
@@ -989,10 +996,12 @@ fn fight(
                 mob.target == Some(a.id) && straight_down_to(&terrain, mob.pos, a.at, reach)
             })
         };
-        if ran_for > CLEAN_TICKS && hold.as_ref().is_some_and(Hold::ground_unmet) && !solids_alone()
-        {
+        let kited = ran_for > CLEAN_TICKS && mob.stuck.is_none();
+        if kited && hold.as_ref().is_some_and(Hold::ground_unmet) && !solids_alone() {
             // Round whatever it bumped and after somebody faster in the open:
-            // kited, as anywhere, till the next thing holds it.
+            // kited, as anywhere, till the next thing holds it. (Not while its
+            // clock runs: that one goes on, and the metres made since it began
+            // are still to come off it.)
             hold = None;
             clock = None;
         }
@@ -1364,6 +1373,98 @@ mod tests {
         }
     }
 
+    /// And fights in which a mob saw a way to somebody that its own feet did
+    /// not take it: played with every wile, as the soak plays them.
+    #[test]
+    fn the_keep_aways_a_mob_misjudged_its_way_in_keep_the_rule() {
+        let found = [
+            // Two of them, and a rock between: one side of it leads round, and
+            // the mob slides to the other, where a cliff stops it (the soak's
+            // last find in 225,687 fights, 2026-12-23).
+            "1953f6a795f7aaca4ea5197523eb8c0986c864aa3cc001ee1aebba30dd121bb0b5993db07ea74b15\
+             fcee1a792d8e5c594e9a78e9968a0ea222f123203949f71df79b2edcb66ecf5012de2e60f8c2704e\
+             e227691243f23397cd16b4f8b6172c015cd7f6ee6e8bd7ddec840a325d86af03f23ff17382f7fe87\
+             d747be6521f985d514d7a578d9cc53469684c30e61643513e1f99952134bd277fcfeec34d3048c7c\
+             1f3abf30952057f70a78c63200ebd9394e926e1d4dbf4ace7d3edb2fa419e743eef3277b008a1eea\
+             c8b9699fc6380178dd1c92711609d5f2580f1cea7c3f6704d0e17f05cdff28860cc3ea44d9fab058\
+             83573a855acedc552eda284880685c78103131c82ae438bcb268830a72b9a3155b08e30c17270bd3\
+             7f6c5cda977eb763a8ec24e8e5d7c2cf7dc3b8d24d222e54640090da98cffb7029ea19534bf3f965\
+             2564915dd5d99bb8f01a0e4e6a03bcd2f6c08d32df8e8fba4b6bb0dc6b55efc375bb8b08745881e2\
+             e7ad80f5175c447cc0d2fd28d9f85a0b0dcd33cface5fc2ac5e17c7d695f7554151d751d10abbb6d\
+             85082d8d43fddd7c25b44e19feb46c14d91be337edb7438cdd331c528f8b1b2cdae72ae5971f6154\
+             e41340575797c86a9941c97df3af8a09ba18e6c3dce4cbde5b4ff7e6142e32eaa75da14670f79853\
+             468b378a3cd213857067d8f9fd9212124da871a6225943654546d9d363f44897458f8bd487647078",
+            // Stunned or rooted at a wall whose end is at the edge of the
+            // ground: what stops it there is the ground, and what keeps it out
+            // is the wall.
+            "36d45269a38b14046ec1bdbe6699f542ede208b743a276c7a2e054132b04b3f4d774b6d19ef3dd6f\
+             ae76e87069868bd2e00538cde9a937a9303d054764e622b9af0ab25e30d7c07d2d4e766fc4c4adaa\
+             fde55b7692150713bbbe2f25294d412bdc930286ba53f6ab58da64ef9512a7c3e8407dd3cb316871\
+             51c7a6ba0d4c1fbd6be64dbcb7a507abe50eddaf847d8c654d55602297a9e41a6e985f7dd6ca17f7\
+             c930148dd55c486174cd2ed14177222dbbf2950c5afe935d30eeaddbf8107765d307b10176c7f43e\
+             2d69c84710cfd90709689d7fc659dc234690392cc5995669da2448f2c160e52f06edc79d0f13ab1d\
+             ad0f3ff412eb09928e7e87c0dfe58b8bc949645c6c47778021ab06f16d9283d2b261971a2e8f7f59\
+             0f7b8b615dc2cd8eea36639f03c3a72582e21c1265df6b9554754ae7025158518e4a4f32ea6a9dd4\
+             1366b4f61ea5fc83fa214d87582c7a5300a933109a2a54d55ca236555bd834aae64949a235d4c920\
+             62232fda6ee41ee09e8a64cbec756630051a154d23cb1b5b8264dbf9098b33815ed834890ca1cd6f\
+             7055a72adb8c842638e7d8038a81beba070d999529011e8b1f1baa5c9c5795b14d791491e9263beb\
+             4c9320c7edf959daa441fe89d1b8b3a66cdbe87c7833c11c81aa95b514c4748b21b2ca63e365d948\
+             323824f15e2f3478bb7dbcdf73869ccf611a60caef30d1ade08b04a5dd51e10ad94da6fcfc5a4a65\
+             6fa57a625a9f20c86dd97076c9b440d2088c563ef19a24e53e5b8a0c51b1067d16d8554219950408\
+             487a495157d5f85e5d8c5a2610f48e7beb1b34732bcae410ad8d0a53e42d1b015c0f34a0983abf0e\
+             4fee7d",
+            // Sliding along a wall with a cliff further on, whose top they
+            // are on: open until it came to the cliff, three seconds.
+            "6e593b474903f88581395bb6d3b6f06f7115839f34ef946014708451dd8915db41f22ca110b59063\
+             7407d2a892cfe0db81a3bc035ed72a957f55ea7d32aa380f5c9374b0c24ff5164c00b23d26c58ff5\
+             1d264d245a2708965a609791730e069fbc236c72df5d811d8fed2dd61cecac1211281bd15543fc4b\
+             0d761da56f277bc9288e889dd898d6ad5b4b1f0732c0d4c062dbd6268d59ec709cbcdc0dd484cb08\
+             b165445b155280f6677b02dee3715e8f983187231a58a75c4eea095dc3882588ebc06a644b920b01\
+             1ea6aecbcaa42eaac7d384e5cefc7d0e95a028a59353d083281f2b51267dd140f43fbca5ad588dee\
+             2212e78eda04640a186b53ed014e0418c2d1fdca4d00408eabecd5276fa7ab078a4e5050bd31f961\
+             90356dd3c3b101297737a7544ac221c1b291473eb7a88643cc204d505e898a61f0f668c51a7e2c98\
+             ee76263490aa0513a2d49eb972b691a5cd6a4eea3259b6c19f6da5369d3813c1fb04ff21c07687eb\
+             b54bed2ff08397d82edab1c0f3ea087bcace17b963cf1daea2d356795498c5a3a62c28e5df867dfb\
+             49591eb478d6dec44560e8895b1e2bda6a9727e5a5c0aa1bfb1d30cc26b23c71461a012d752bd7a9\
+             3b342dd238b96d680a35ec6d9c5e3e7c918b64f0dc03aa41cc2856ceb24f69ea7188934220099876\
+             f1635bd6f71398eb277be19592cc2f5e168c1600f5695707ba5d4a780a9e69b68737db7b27f5feb5\
+             7eb9f10d3c3905f30b97cbc16b911ada940b014df0577d1371aa9a333806a2e115df2f1d9ea0a129\
+             26a2d2c29f94ef791e9b6234929095b484564e78924dda0f74a434be2475198864a67b6424cafcba\
+             7cd0d4179da4bcca6628cecdb98330575187cfbfcb361356bbb4f7a592c87a20c198c53001305f62\
+             592e3d7e144fa3408e665d99f899af4c9fb6631334e6",
+            // To and fro along a wall with a face behind it: open on every
+            // way back.
+            "4540330afd9a13c1438fb520a661ac2728c2ff3550b697031a1d9e8644d9d3c47e558b0e761d3838\
+             ed9f7d65bbf5f03b63c9e3f8b488c8aead10c24b7e85ce7e579a9ea2f03fae8d44df5900a9cce403\
+             22db6d3a56311cf64d5968717d3af26ea424eb12461d8a80923d28e34ecc5e3da5613579b4f6a5d0\
+             f6626e8fe3fbf6b89e20f333c9fa3797c5ab15abcd76625487e6c34bef3edb97256182ea8ed8d985\
+             8c667e0412a391df2f344e83956c98d9a600954ca0a9f8a17c478dac16ba50a9d8108ab3f60da747\
+             0c0f67a3f9cff80747d9474bc560e68f5de09d7a801c5c5091b18536a3b4add68c87644ae32f3916\
+             70e8648365d7b43eb752bcd45e8c2a96be46510ec432fbcefc5da9808bfd8ea5c0c36c6b4e1de35b\
+             5fb5f0a31541a9ddb0b500c81e3d77b33bde7d",
+            // Two of them, one out in the open for a tick and gone again:
+            // what it saw in that tick it went by for seven more.
+            "6822231ffbdb38e0e2a86407c4c3076146374730714c60f2e2bc4b38131a9e11433e553d5d7807c9\
+             b910befefcaa6c883cd96b1d2e55003f3e4d565ab942fae68686db7e148a7095b49bd881c60200c9\
+             0ce9b1b3e94f16c7bd9781396d6a7411389fc56744ddf0bdef370411c282573fc0baf9ad3e5bd61f\
+             1175bfa88dac1412d631126c8ba16aa3510d6ded73c83a4fc87983a68b5ddb90552a1e338bab3b6f\
+             6eaafa09c0b994cc17272a4daba67b6b8c1a43a03e3ba7548e6c6dd0e54bf000a5b4d0e1fbe3bf8b\
+             23c9a67ce07065af95a3a8c5",
+            // The same with bare ground past the wall's end, and a face
+            // further on.
+            "7c9fd45165fe86bad07d74328cc37fce76e7964dce8f6a110bf2265ccd6d5f486aa7837eb44d13b5\
+             6022a8e96f1447d9e7f7c9a2556e51004c0a561418976831d08b27eeb810bb7b7e5cd750579693ee\
+             fdcf0521fff1fb4e1d34f2f3ca6de4e4de7aa9e25d40eceb54ad1f48eb3d7593d71a5b9ccf2af69a\
+             053ada39544045eeb470dcb75ad5b331be0c0c1dea85b8573afb69002c71739fc7949ee86c65a02f\
+             a9e8650af48d4bb1d9056ea749e1e078e9adeead7c1cca2f0c879e5f46fd",
+        ];
+        for asked in found {
+            let r = super::mob_keep_away(&unhex(asked));
+            assert_eq!(r.fights, 1, "{r:?}");
+            assert!(r.held > 0 && r.most_open <= super::GRACE_TICKS, "{r:?}");
+        }
+    }
+
     fn unhex(asked: &str) -> Vec<u8> {
         asked
             .as_bytes()
@@ -1377,14 +1478,14 @@ mod tests {
     }
 
     /// What a mob says of the way to somebody (`Entity::kept_from`) beside what
-    /// mobs do that are sent down it: where it says nothing keeps it from them,
-    /// next to every one gets there. (Over 40,000 grounds, four ways in ten
-    /// thousand ended at something low: a stone on a slope whose top is a step
-    /// up from where the mob touches it and a hair more from a hand further on,
-    /// or a slab there is only just room under. It stands there held by its own
-    /// steps, and evades as any held mob does. Some thirty were stopped by the
-    /// ground, beside the line or just short of a strike.) `PD_SOAK_WAYS=<n>`
-    /// looks at more grounds.
+    /// mobs do that are sent down it: where it says nothing keeps it from them
+    /// they get there, all of them. (Over 40,000 grounds, two of 164,816 did
+    /// not: a face began on the very line they walked, along the diagonal of a
+    /// cell, and their steps came down on the other side of it from the ones it
+    /// had taken in its head, by the last digit. They stand there held by those
+    /// steps, and evade as any held mob does. The lanes it looked down before
+    /// were wrong 933 times in twice as many grounds.) `PD_SOAK_WAYS=<n>` looks
+    /// at more grounds.
     #[test]
     fn a_way_found_is_a_way_taken() {
         use super::*;
@@ -1409,11 +1510,11 @@ mod tests {
                 continue;
             };
             for (from, to) in ways {
-                let mut mob = Entity::from_spawn(0, from, template(2.5, 10.0), start);
-                mob.target = Some(PLAYERS[0]);
-                mob.transition(EnemyState::Chase, start);
-                let kept = mob.kept_from(&terrain, to);
                 for speed in [1.5f32, 4.5] {
+                    let mut mob = Entity::from_spawn(0, from, template(speed, 10.0), start);
+                    mob.target = Some(PLAYERS[0]);
+                    mob.transition(EnemyState::Chase, start);
+                    let kept = mob.kept_from(&terrain, to);
                     let how = sent_at(&terrain, from, to, speed, start) as usize;
                     fared[usize::from(kept)][how] += 1;
                 }
@@ -1426,8 +1527,8 @@ mod tests {
             all > 1_000 && fared[1].iter().sum::<u32>() > 1_000,
             "{fared:?}"
         );
-        assert!(by_solids * 1_000 <= 3 * all, "{fared:?}");
-        assert!(by_ground * 1_000 <= 8 * all, "{fared:?}");
+        assert!(by_solids == 0, "{fared:?}");
+        assert!(by_ground * 10_000 <= all, "{fared:?}");
         // (And most of those it is said to be kept from it does not get to: the
         // rest it finds its way round to, along a wall.)
         assert!(fared[1][0] * 4 < fared[1].iter().sum::<u32>(), "{fared:?}");

@@ -100,6 +100,20 @@ pub async fn start_with_obstacles(
     .await
 }
 
+/// A server on the zone's own ground with everything that stands on it, as the game
+/// runs. Fizzles off, as `start_both`.
+pub async fn start_in_the_zone() -> Harness {
+    use projectdawn_server::world::{obstacles, terrain};
+    start_with(
+        false,
+        None,
+        Some(Arc::new(terrain::compiled().clone())),
+        None,
+        Some(Arc::new((**obstacles::compiled()).clone())),
+    )
+    .await
+}
+
 /// A server with wandering wildlife ON, running `roam_table` (a
 /// `zone_roam.toml` of the test's own: small regions and short respawns, so a
 /// walk and a respawn are quick and where the test expects them) on `terrain`.

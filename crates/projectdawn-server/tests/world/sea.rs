@@ -303,3 +303,28 @@ async fn a_swimmer_sits_afloat_in_the_open_sea_and_never_tires() {
     c.send_disconnect();
     c.pump_for(Duration::from_millis(200)).await;
 }
+
+/// The ship lies at Coldrun's quay in four metres of water: her deck is over the
+/// height a swimmer floats at there, and a character that logged out on it comes back
+/// on it. Before, that login ended the world for everyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_character_left_aboard_the_ship_comes_back_aboard() {
+    let h = start_in_the_zone().await;
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, "sailor", "Sailor", "Human", "Warrior").await;
+    let pool = projectdawn_server::db::open(&h.db_url)
+        .await
+        .expect("open pool");
+    sqlx::query("UPDATE characters SET pos_x = -817.7, pos_y = 2.7, pos_z = 834.1 WHERE id = ?1")
+        .bind(char_id)
+        .execute(&pool)
+        .await
+        .expect("seed the position");
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut a = WorldClient::start(token, &session, char_id).await;
+    let stood = own_position_now(&mut a, char_id).await;
+    assert!(
+        (stood.x + 817.7).hypot(stood.z - 834.1) < 0.02 && (stood.y - 2.7).abs() < 0.02,
+        "not where it left the world: {stood:?}"
+    );
+}

@@ -344,8 +344,9 @@ fn every_camp_spawn_is_on_or_beside_free_ground() {
 }
 
 /// A body walks out of Coldrun through each of its four gates and back in,
-/// with the real step on the real ground and the real obstacles, and a body
-/// walked at the wall beside each gate is held outside it.
+/// with the real step on the real ground and the real obstacles (under the
+/// wall's walk, which runs on over each arch), and a body walked at the wall
+/// beside each gate is held outside it.
 #[test]
 fn coldruns_four_gates_are_open_and_the_wall_beside_them_is_not() {
     let o = compiled();
@@ -363,7 +364,7 @@ fn coldruns_four_gates_are_open_and_the_wall_beside_them_is_not() {
                 break;
             }
             let step = t.player_step(at, dx / left * 0.25, dz / left * 0.25);
-            let r = o.resolve(xz(at), xz(step.pos), BODY_RADIUS);
+            let r = o.resolve_at(xz(at), xz(step.pos), BODY_RADIUS, Span::on_foot(at.y));
             let next = t.ground_vec(Vec3f {
                 x: r.x,
                 y: 0.0,

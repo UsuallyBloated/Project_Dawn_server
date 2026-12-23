@@ -349,6 +349,15 @@ async fn a_body_that_leaves_under_water_comes_back_as_it_left() {
     c.pump_for(Duration::from_millis(300)).await;
     drop(c);
 
+    // By way of the lobby once, and out of it again. (The login takes what
+    // the diver owes out of the ledger, and a quit from there forgot it: a
+    // fresh breath for the price of a login; the review of 2026-12-23.)
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut lobby = WorldClient::start_in_the_lobby(token, &session, char_id).await;
+    lobby.send_disconnect();
+    lobby.pump_for(Duration::from_millis(300)).await;
+    drop(lobby);
+
     let token = request_world_token(&h.auth_url, &session, char_id).await;
     let mut back = WorldClient::start(token, &session, char_id).await;
     let air = back

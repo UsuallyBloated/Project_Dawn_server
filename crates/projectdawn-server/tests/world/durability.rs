@@ -501,6 +501,42 @@ async fn an_unclean_drop_refuses_relogin_until_the_body_is_reaped() {
     drop(b);
 }
 
+/// A client that vanishes from its lobby leaves nobody in the world: once the
+/// server has missed it (the 10 s heartbeat timeout) its account is free. It
+/// was refused for thirty seconds more, for a body nobody had left there:
+/// "You already have a character in this world" (2026-12-23).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_vanishes_from_its_lobby_holds_nothing() {
+    let h = start_both().await;
+    let (session, char_id, token) =
+        provision_client(&h.auth_url, "lobbydrop", "Lobba", "Human", "Warrior").await;
+    let mut a = WorldClient::start_in_the_lobby(token, &session, char_id).await;
+    a.pump_alive_for(Duration::from_millis(300)).await;
+    // The window's X on the character screen: no Disconnect.
+    drop(a);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the old connection still holds the character twenty seconds on"
+        );
+        let token = request_world_token(&h.auth_url, &session, char_id).await;
+        match try_connect(token, &session, char_id, Duration::from_secs(2)).await {
+            ConnectOutcome::Connected(mut b) => {
+                b.send_disconnect();
+                b.pump_for(Duration::from_millis(300)).await;
+                return;
+            }
+            ConnectOutcome::Kicked { code, .. } => {
+                panic!("refused for a body nobody left in the world: {code:?}")
+            }
+            ConnectOutcome::HandshakeTimedOut => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
 /// The bars players already had lived on their own machines: a character the
 /// server never held a bar for may hand its bar over once, every spell checked
 /// as a memorize would check it (Fireball is no Cleric's; gem 3 is not open at

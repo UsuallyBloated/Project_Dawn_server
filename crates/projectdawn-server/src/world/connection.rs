@@ -1253,9 +1253,14 @@ impl PerConnection {
     /// least `window`, i.e. the reaper should remove it now. A live connection
     /// (`linkdead_since == None`) is never expired. The tick loop's reaper
     /// sweep uses this with [`super::LINKDEAD_SECS`].
+    ///
+    /// Somebody who had not entered the world has no body in it to linger, and
+    /// goes at once. (A window closed on the character screen held the account
+    /// for half a minute more, for "a character in this world" nobody had left
+    /// there; the review of 2026-12-23.)
     pub fn linkdead_expired(&self, now: Instant, window: std::time::Duration) -> bool {
         self.linkdead_since
-            .is_some_and(|t| now.duration_since(t) >= window)
+            .is_some_and(|t| !self.in_world || now.duration_since(t) >= window)
     }
 
     /// Record that incoming damage just landed on this player. Two things ride
@@ -1648,6 +1653,9 @@ mod tests {
         let mut conn = PerConnection::from_spawn(test_spawn(), base);
         conn.linkdead_since = Some(base);
         let window = Duration::from_secs(30);
+        // Gone from the lobby: there is no body in the world to wait for.
+        assert!(conn.linkdead_expired(base, window));
+        conn.in_world = true;
         // Still inside the window: not yet reapable.
         assert!(!conn.linkdead_expired(base + Duration::from_secs(29), window));
         // At and past the window: reapable.

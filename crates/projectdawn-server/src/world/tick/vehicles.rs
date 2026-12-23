@@ -1225,15 +1225,16 @@ pub(in crate::world) fn step_vehicles(
             // vehicle comes to rest on it, however its helm emptied (its
             // driver stepped down, got up to walk the deck, took another
             // seat, died, was ported off or left the world): `rest_pose`.
-            // Looked at once, when the helm empties, and told this tick, not
-            // at the next keepalive.
-            let rest = std::mem::take(&mut vehicle.flown)
-                .then(|| rules::rest_pose(parts.terrain, vehicle.kind, vehicle.pose))
-                .flatten();
-            if let Some(rest) = rest {
-                vehicle.pose = rest;
-                vehicle.sequence = vehicle.sequence.wrapping_add(1);
+            // Looked at once, when the helm empties. Where it was let go is
+            // told this tick, not at the next keepalive: its driver's client
+            // drew it by its own prediction until now, and every other drew
+            // it under way.
+            if std::mem::take(&mut vehicle.flown) {
                 vehicle.last_sent_at = None;
+                if let Some(rest) = rules::rest_pose(parts.terrain, vehicle.kind, vehicle.pose) {
+                    vehicle.pose = rest;
+                    vehicle.sequence = vehicle.sequence.wrapping_add(1);
+                }
             }
             continue;
         };
@@ -2009,6 +2010,117 @@ mod tests {
         assert!(
             shown_with(&msgs, vid, &[(driver, HELM)]),
             "the walker is told the driver's place and not their own: {msgs:?}"
+        );
+    }
+
+    /// A vehicle whose helm is let go is told where it is in that same tick,
+    /// and from then on only at its keepalive. Told at the next keepalive,
+    /// up to half a second on, every client drew it where it had been and
+    /// then jumped it most of the way to where it was.
+    #[test]
+    fn a_vehicle_whose_helm_is_let_go_is_told_at_once() {
+        let started = Instant::now();
+        let dt = crate::world::TICK_DT.as_secs_f32();
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let (mut ship, _deck) = airship();
+        let (driver, watcher): (ClientId, ClientId) = (1, 2);
+        let in_world = [driver, watcher];
+        // Too high to come to rest: she hangs where she is let go.
+        ship.owner = driver;
+        ship.pose.pos.y = 30.0;
+        let vid = ship.id;
+        let mut aoi_grid = AoiGrid::default();
+        let mut connections = HashMap::new();
+        for cid in in_world {
+            let mut spawn = crate::world::connection::tests::test_spawn();
+            spawn.char_id = cid as i64;
+            let mut conn = PerConnection::from_spawn(spawn, started);
+            conn.ready = true;
+            conn.in_world = true;
+            conn.aoi_cell = ship.cell;
+            aoi_grid.insert(cid as EntityId, conn.aoi_cell);
+            connections.insert(cid, conn);
+        }
+        {
+            let conn = connections.get_mut(&driver).expect("the driver");
+            conn.inventory
+                .add_item(ship.deed, 1)
+                .expect("room for the deed");
+            conn.aboard = Some(Aboard {
+                vehicle: vid,
+                place: Place::Seat(HELM),
+                vehicle_pos: ship.pose.pos,
+                set_down: ship.set_down,
+            });
+            conn.aboard_told = Some((vid, HELM));
+            ship.seats[HELM as usize] = Some(driver);
+        }
+        let mut ear = server.new_local_client(watcher);
+        let mut enemies = HashMap::new();
+        let mut vehicles = HashMap::from([(vid, ship)]);
+        let terrain = Terrain::flat(100, 10.0, 0.0);
+        // What the watcher hears of her in each tick: the driver's ack.
+        let mut tick = |n: u32,
+                        server: &mut RenetServer,
+                        connections: &mut HashMap<ClientId, PerConnection>,
+                        vehicles: &mut HashMap<EntityId, Vehicle>|
+         -> Vec<u32> {
+            let now = started + crate::world::TICK_DT * n;
+            let mut parts = VehicleParts {
+                server,
+                connections,
+                enemies: &mut enemies,
+                vehicles,
+                aoi: &aoi_grid,
+                terrain: &terrain,
+            };
+            step_vehicles(&mut parts, now, dt, &in_world);
+            relay_vehicles(&mut parts, now, &in_world);
+            parts
+                .server
+                .process_local_client(watcher, &mut ear)
+                .expect("a client that is connected");
+            let mut acks = Vec::new();
+            while let Some(bytes) = ear.receive_message(crate::world::CHANNEL_POSITION) {
+                let (msg, _) = bincode::serde::decode_from_slice::<ServerWorldMsg, _>(
+                    &bytes,
+                    bincode::config::standard(),
+                )
+                .expect("a message the client can read");
+                if let ServerWorldMsg::VehiclePosition { id, driver_ack, .. } = msg {
+                    assert_eq!(id, vid);
+                    acks.push(driver_ack);
+                }
+            }
+            acks
+        };
+        // Driven, she is told every tick.
+        for n in 0..3 {
+            let heard = tick(n, &mut server, &mut connections, &mut vehicles);
+            assert_eq!(heard.len(), 1, "tick {n}, at the helm: {heard:?}");
+        }
+        // The driver gets up from the wheel: in that tick she is told once
+        // more, with nobody's Move in the telling.
+        {
+            let conn = connections.get_mut(&driver).expect("the driver");
+            if let Some(a) = conn.aboard.as_mut() {
+                a.place = Place::Seat(1);
+            }
+            let ship = vehicles.get_mut(&vid).expect("the ship");
+            ship.seats[HELM as usize] = None;
+            ship.seats[1] = Some(driver);
+        }
+        let heard = tick(3, &mut server, &mut connections, &mut vehicles);
+        assert_eq!(
+            heard,
+            vec![0],
+            "the tick her helm was let go, she is told where she is"
+        );
+        // And then at her keepalive, not before.
+        let heard = tick(4, &mut server, &mut connections, &mut vehicles);
+        assert!(
+            heard.is_empty(),
+            "parked, nothing the tick after: {heard:?}"
         );
     }
 

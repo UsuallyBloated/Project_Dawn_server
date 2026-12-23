@@ -164,6 +164,10 @@ pub const ARRIVAL_LEVEL: f32 = 8.0;
 /// to carry the client's own speed against a 7.5 m/s ceiling, so a modified
 /// client ran 1.5x and an honest one under Spirit of Wolf got the buff twice.
 pub const RUN_SPEED: f32 = 5.0;
+/// The slowest a snare leaves a body: a tenth of its pace, so a snared player
+/// can still inch along. A lockstep pair with the client's
+/// `BuffManager.SNARE_SPEED_FLOOR`, which predicts the same pace.
+pub const SNARE_SPEED_FLOOR: f32 = 0.1;
 /// GM flight (docs/design/handoff_gm_flight.md): the speed `/fly` with no
 /// number gives, m/s. Each of these five is a lockstep pair with `player.gd`
 /// (`tools/check_constant_lockstep.gd`).

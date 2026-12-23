@@ -58,14 +58,14 @@ const SWIM_RISE_SLACK: f32 = 0.02;
 const SWAM_M: f32 = 0.002;
 
 /// A body's run speed this tick, metres a second: the server's own speed buff
-/// (Spirit of Wolf, Selos' Melody), snare (floored at 10% so the player can
-/// still inch along) and encumbrance over `RUN_SPEED`. A swimmer's speed is a
-/// share of it (world/water.rs). A body on a vehicle's deck walks at it too
-/// (tick/vehicles.rs).
+/// (Spirit of Wolf, Selos' Melody), snare (floored at `SNARE_SPEED_FLOOR` so
+/// the player can still inch along) and encumbrance over `RUN_SPEED`. A
+/// swimmer's speed is a share of it (world/water.rs). A body on a vehicle's
+/// deck walks at it too (tick/vehicles.rs).
 pub(super) fn run_speed(conn: &PerConnection) -> f32 {
     let speed_buff = buffs::speed_mult(&conn.active_buffs);
     let snare = buffs::snare_amount(&conn.active_buffs);
-    let snare_mult = (1.0 - snare).max(0.1);
+    let snare_mult = (1.0 - snare).max(crate::world::SNARE_SPEED_FLOOR);
     let (load_mult, _) = crate::world::encumbrance::for_conn(conn);
     RUN_SPEED * speed_buff * snare_mult * load_mult
 }

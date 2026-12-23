@@ -14,7 +14,7 @@
 //! other can forget the trees and the walls.
 
 use super::connection::Vec3f;
-use super::obstacles::{Obstacles, BODY_HEIGHT, BODY_RADIUS, P2, STEP_UP};
+use super::obstacles::{Obstacles, Span, BODY_HEIGHT, BODY_RADIUS, P2, STEP_UP};
 use super::water::Waters;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -528,13 +528,19 @@ impl Terrain {
     }
 
     /// Whether a land creature on foot at `from`, walking straight at `goal`,
-    /// comes within `reach` of it: in pieces no longer than `REACH_PIECE`,
-    /// each a step `foot_step_ok` takes onto its footing there (a stair is
-    /// climbed, a bridge walked over), none of them into swimming depth.
-    /// Solids in the way are not asked about: a walker goes round those. What
-    /// asks is a mob that has been held, of the target it is after
+    /// comes to anywhere within `reach` of it that it can stand: in pieces no
+    /// longer than `REACH_PIECE`, each onto its footing there (a stair is
+    /// climbed, a bridge walked over). Solids in the way are not asked about,
+    /// a walker goes round those; but where it ends it needs room, and there
+    /// is none inside the crate its goal stands on.
+    ///
+    /// With `heed_ground` a piece that `foot_step_ok` refuses, or that goes
+    /// into swimming depth, ends the walk. Without, it goes on over both, and
+    /// only the place it ends at has to be dry.
+    ///
+    /// What asks is a mob that has been held, of the target it is after
     /// (`Entity::cut_off_from`). Not finite: never.
-    pub fn walk_reaches(&self, from: Vec3f, goal: Vec3f, reach: f32) -> bool {
+    pub fn walk_reaches(&self, from: Vec3f, goal: Vec3f, reach: f32, heed_ground: bool) -> bool {
         let len = from.xz_distance_to(goal);
         if !(len.is_finite() && from.y.is_finite() && goal.y.is_finite()) {
             return false;
@@ -546,12 +552,20 @@ impl Terrain {
             (from.z + goal.z) * 0.5,
             len * 0.5 + REACH_PIECE,
         );
-        let mut at = from;
-        for k in 1..=pieces {
-            if at.distance_to(goal) <= reach {
+        let (mut at, mut dry) = (from, true);
+        for k in 0..=pieces {
+            if dry
+                && at.distance_to(goal) <= reach
+                && self
+                    .obstacles
+                    .is_free_at(P2::of(at), BODY_RADIUS, Span::on_foot(at.y))
+            {
                 return true;
             }
-            let s = k as f32 / pieces as f32;
+            if k == pieces {
+                break;
+            }
+            let s = (k + 1) as f32 / pieces as f32;
             let to = Vec3f {
                 x: from.x + (goal.x - from.x) * s,
                 y: at.y,
@@ -563,12 +577,12 @@ impl Terrain {
                     let on_a_top = self.deck_at(footed.x, footed.z, footed.y).is_some();
                     !(on_a_top && footed.y > float)
                 });
-            if deep || !self.foot_step_ok(at, to) {
+            if heed_ground && (deep || !self.foot_step_ok(at, to)) {
                 return false;
             }
-            at = footed;
+            (at, dry) = (footed, !deep);
         }
-        at.distance_to(goal) <= reach
+        false
     }
 
     /// The slope of the ground under a point, as (dh/dx, dh/dz): the plane of
@@ -1450,6 +1464,51 @@ mod tests {
         assert!(t.can_see(at(-15.0, 0.0), crest));
         assert!(t.can_see(at(15.0, 0.0), crest));
         assert!(!t.can_see(at(-15.0, 0.0), at(15.0, 0.0)));
+    }
+
+    /// What a straight walk comes to is somewhere to strike from: dry, with
+    /// room to stand, within reach of the goal. A river ends one that heeds
+    /// the ground, and is no more in the way than a road is where there is a
+    /// bridge; and nowhere in swimming depth will do, whether it heeds the
+    /// ground or not.
+    #[test]
+    fn a_walk_goes_over_a_bridge_and_ends_in_no_deep_water() {
+        use crate::world::obstacles::{Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        // A river thirteen metres wide between two banks, its bed 2.5 m down.
+        let heights = (0..=40)
+            .flat_map(|_| (0..=40).map(|ix| if (ix - 20i32).abs() <= 6 { -2.5 } else { 0.0 }))
+            .collect();
+        let river = Terrain::from_heights(40, 1.0, [0.0; 3], -10.0, heights)
+            .unwrap()
+            .with_waters(Arc::new(
+                crate::world::water::Waters::new(vec![crate::world::water::Water {
+                    name: "the river".into(),
+                    center: [0.0, 0.0],
+                    level: -0.5,
+                    radius: 30.0,
+                }])
+                .unwrap(),
+            ));
+        let mut deck = Prism::rect(-8.0, -1.5, 8.0, 1.5, -0.2, 0.2);
+        deck.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+        let bridged = river
+            .clone()
+            .with_obstacles(Arc::new(Obstacles::from_prisms(&[deck]).unwrap()));
+        let (from, across) = (at(-12.0, 0.0), at(12.0, 0.0));
+        let reach = 1.8;
+        assert!(!river.walk_reaches(from, across, reach, true), "through it");
+        assert!(river.walk_reaches(from, across, reach, false));
+        assert!(bridged.walk_reaches(from, across, reach, true), "over it");
+        // A swimmer out in the middle, and one in by the bank.
+        let afloat = |x: f32| Vec3f {
+            x,
+            y: river.float_height(x, 0.0).expect("deep enough to swim"),
+            z: 0.0,
+        };
+        for heed_ground in [true, false] {
+            assert!(!river.walk_reaches(from, afloat(0.0), reach, heed_ground));
+            assert!(river.walk_reaches(from, afloat(-5.8), reach, heed_ground));
+        }
     }
 
     #[test]

@@ -14,27 +14,48 @@
 //! from its home, and one or two players are put where no place it can get to
 //! is within its reach. From there they stand, walk, run, swim and hop as the
 //! bytes say, never leaving such places, and strike the mob in every tick a
-//! blow would land. From the first tick the mob is held, or is under the deck
-//! somebody stands on:
+//! blow would land. They use what else a player has, too (`Wiles::All`): they
+//! taunt it off each other; step within its reach for a tick and out again,
+//! or in and out from one tick to the next, or stay until it has swung at
+//! them; come down into the open for a moment and go back; and stun, mez, root
+//! and snare it whenever that would land.
 //!
-//! * a blow lands in no more than one second's ticks, however they move and
-//!   however many they are (rule C5: `EVADE_GRACE_SECS`, once a fight), and
-//!   the mob gives up and walks home in the stuck clock's time for each;
-//! * unless one of them has stood on the ground (a terrace, a far bank, a
-//!   spot shut in by solids). A mob that has come round the end of a wall runs
-//!   at them in the open as it would at anyone, and only finds the last gap
-//!   too narrow when it gets there: it may be struck for as long as it takes
-//!   to come as much nearer to each of them as it has, and for a second more,
-//!   and a metre nearer starts the giving up again. Nobody lives on that: it
-//!   is a few seconds a fight, and never the same metre twice.
+//! A hold runs from the first tick the mob is held, or is under the deck
+//! somebody stands on, until it swings at one of them, has had one of them in
+//! the open to run at for a second (`STUCK_CLEAN_SECS`), or goes home. In one
+//! hold (rule C5):
+//!
+//! * a blow lands in no more than one second's ticks (`EVADE_GRACE_SECS`),
+//!   however they move, however many they are and whatever they do to it, and
+//!   it gives up and walks home in the stuck clock's time for each time it
+//!   was turned from one to another. Coming down into the open is no way to
+//!   strike one that evades either, until they have been there for half a
+//!   second (`EVADE_REFUSAL_RECENT_SECS`);
+//! * where only the ground is in the way (a gorge's rim, a far bank) that is
+//!   counted from the tick the ground first stopped it: until then it was
+//!   running at them, and had only bumped something;
+//! * unless one of them has stood shut in by solids, on the ground or no
+//!   higher over it than the mob could strike were they not there. A mob that
+//!   has come round the end of a wall runs at them in the open as it would at
+//!   anyone, and only finds the last gap too narrow when it gets there: it may
+//!   be struck for two seconds, and for twice as long as it takes to come as
+//!   much nearer to each of them as it has, and all through a root; once it
+//!   has run straight at somebody for a whole second it is held no more; and a
+//!   metre nearer starts the giving up again. Nobody lives on that: it is a
+//!   few seconds a fight, and never the same metre twice. (All through a root
+//!   goes for anybody the mob would get to but for the solids between: it may
+//!   be struck while it cannot move, as it may in the open.)
 //!
 //! What a mob may do is asked of its own step; whether a place is out of
 //! reach is worked out here, and nothing here asks the evade rule's own
 //! question (`Entity::cut_off_from`), so a hole in that one shows. Before a
 //! fight is called broken, and when a mob comes free of its clock with nobody
-//! on the ground to run at, the map is drawn again with finer steps
-//! (`Places::FINE`): along a steep slope there can be a way between two of the
-//! coarse one's eight, and a mob that can get to somebody may be struck.
+//! shut in to run at, the map is drawn again with finer steps
+//! (`Places::FINE`), and a fresh mob is sent at each of them from where this
+//! one is (`gets_to`): along a steep slope there can be a way between two of
+//! the coarse map's eight, and a mob that can get to somebody may be struck.
+//! Such fights are counted by what was wrong with them, and the test holds
+//! them to a few in a hundred: a fault cannot hide by being passed over.
 //!
 //! A runner no mob is ever held by (round and round the rim of a pit it is in
 //! the middle of) is not counted: a mob that is running free after somebody
@@ -44,8 +65,8 @@
 
 use super::mobs::{draw_on_plate, draw_player, in_swimming_depth, template, with_perches};
 use super::*;
-use crate::world::entity::{EnemyState, Entity};
-use crate::world::{EVADE_GRACE_SECS, MOB_STUCK_SECS};
+use crate::world::entity::{ActiveCc, CcKind, EnemyState, Entity, StuckClock};
+use crate::world::{EVADE_GRACE_SECS, EVADE_REFUSAL_RECENT_SECS, MOB_STUCK_SECS, STUCK_CLEAN_SECS};
 
 /// How long a fight runs at most: two minutes.
 const MAX_TICKS: u32 = 2_400;
@@ -59,9 +80,29 @@ const MAX_PLACES: usize = 60_000;
 /// the flood kept: the mob may stand anywhere in a square, not only where the
 /// flood stood in it.
 const FLOOD_MARGIN: f32 = 0.75;
+/// The same of the finer second look: no more than that a place could be
+/// struck from. (Looked at as widely as the first, it passed a broken fight
+/// over whenever a finer place was a little nearer, with the mob still most
+/// of a metre out of reach of anybody.)
+const FINE_MARGIN: f32 = 0.35;
 /// The ticks of the second a place out of reach is worth, and two for its
 /// edges.
 const GRACE_TICKS: u32 = (EVADE_GRACE_SECS * 20.0) as u32 + 2;
+/// The ticks an evading mob goes on evading for after the last one that held
+/// it.
+const RECENT_TICKS: u32 = (EVADE_REFUSAL_RECENT_SECS * 20.0) as u32;
+/// The ticks of running free after which a mob is held no more.
+const CLEAN_TICKS: u32 = (STUCK_CLEAN_SECS * 20.0) as u32;
+
+/// What else than moving about and striking the players do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wiles {
+    /// A taunt now and then. The fights that broke the rule before there was
+    /// more are played again as they were found.
+    Taunts,
+    /// Everything the header says.
+    All,
+}
 
 /// What the fights did, so the test can require that they reached the rule.
 #[derive(Debug, Default, Clone, Copy)]
@@ -71,38 +112,55 @@ pub struct KeepAwayReport {
     pub fights: u64,
     /// Those with two of them.
     pub in_twos: u64,
-    /// Fights in which the mob was held or came under the deck.
+    /// Holds: the mob was held or came under the deck.
     pub held: u64,
-    /// Ticks from then on in which a blow landed, all told, and the most of
-    /// them in one fight.
+    /// Ticks of them in which a blow landed, all told, and the most of them
+    /// in one hold.
     pub open: u64,
     pub most_open: u32,
     /// Fights the mob gave up.
     pub gave_up: u64,
     /// Times one of two drew the mob off the other.
     pub drawn: u64,
+    /// Times somebody touched its reach and was gone, went in and out of it
+    /// tick by tick, stayed until it swung, and came down into the open for a
+    /// moment.
+    pub touches: u64,
+    pub dances: u64,
+    pub swings: u64,
+    pub dips: u64,
+    /// Stuns and mezzes, roots, and snares that landed on a mob in a hold.
+    pub frozen: u64,
+    pub rooted: u64,
+    pub snared: u64,
     /// Ticks from the first hold on in which a player moved.
     pub on_the_move: u64,
-    /// Ticks from the first hold on with a player afloat, on a top, and on
-    /// the ground (a terrace, a far bank); and with the mob under a deck one
-    /// of them stood on.
+    /// Ticks of a hold with a player afloat, on a top, on the ground beyond
+    /// a face or water, and shut in by solids; and with the mob under a deck
+    /// one of them stood on.
     pub afloat: u64,
     pub on_top: u64,
-    pub on_ground: u64,
+    pub beyond: u64,
+    pub shut_in: u64,
     pub under_deck: u64,
-    /// Fights ended because the mob walked off the plate, and because it got
-    /// within reach of them by a way the flood had missed (a gap too narrow
-    /// for its squares).
+    /// Holds in which the ground stopped the mob with nobody shut in.
+    pub by_ground: u64,
+    /// Fights that ended because the mob walked off the plate; because it got
+    /// within reach of somebody; because the ground was too much to map; and
+    /// because a closer look found it a way to one of them.
     pub off_plate: u64,
-    pub misjudged: u64,
+    pub reached: u64,
+    pub unmapped: u64,
+    pub looked: u64,
 }
 
 /// Where the mob can get to: one place in each square of the flood.
 struct Places {
+    /// All of them, in the order they were found.
+    all: Vec<Vec3f>,
     /// By squares wider than a reach and its margin.
     near: HashMap<(i32, i32), Vec<Vec3f>>,
     seen: std::collections::HashSet<(i32, i32, i32)>,
-    kept: usize,
     /// Takes the flood's steps.
     walker: Entity,
     look: Look,
@@ -149,9 +207,9 @@ impl Places {
     /// much to map.
     fn flood(terrain: &Terrain, home: Vec3f, start: Instant, look: Look) -> Option<Self> {
         let mut places = Self {
+            all: Vec::new(),
             near: HashMap::new(),
             seen: std::collections::HashSet::new(),
-            kept: 0,
             walker: Entity::from_spawn(0, home, template(2.5, 10.0), start),
             look,
         };
@@ -175,8 +233,8 @@ impl Places {
         let mut queue = vec![from];
         while let Some(at) = queue.pop() {
             self.near.entry(Self::square(at)).or_default().push(at);
-            self.kept += 1;
-            if self.kept > MAX_PLACES {
+            self.all.push(at);
+            if self.all.len() > MAX_PLACES {
                 return false;
             }
             for k in 0..ways {
@@ -246,8 +304,15 @@ struct Away {
 
 impl Away {
     /// The next thing they do: stand (a cast), walk, swim, run or run hasted
-    /// one of sixteen ways, for a quarter of a second to four.
-    fn next_leg(&mut self, u: &mut arbitrary::Unstructured) -> arbitrary::Result<()> {
+    /// one of sixteen ways, for a quarter of a second to four. Out of bytes
+    /// they stand where they are to the end. (The byte source never says it is
+    /// empty: it answers with the least of what was asked, and everybody
+    /// hopped on the spot.)
+    fn next_leg(&mut self, u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<()> {
+        if u.is_empty() && wiles == Wiles::All {
+            (self.pace, self.hopping, self.left) = (0.0, false, u32::MAX);
+            return Ok(());
+        }
         self.heading = std::f32::consts::TAU * f32::from(u.int_in_range(0..=15u8)?) / 16.0;
         self.pace = *u.choose(&[0.0f32, 2.0, 3.5, 5.0, 5.0, 6.5])?;
         self.hopping = u.ratio(1u8, 6u8)?;
@@ -307,6 +372,40 @@ fn stands_at(terrain: &Terrain, from: Vec3f, x: f32, z: f32) -> Option<Vec3f> {
     ((y - from.y).abs() <= STEP && room).then_some(to)
 }
 
+/// Whether `mob` went a whole step straight at the one it is after in the tick
+/// that began with it at `from`.
+fn ran_at_them(mob: &Entity, from: Vec3f, targets: &[(u64, Vec3f)]) -> bool {
+    let Some((_, at)) = targets.iter().find(|t| mob.target == Some(t.0)) else {
+        return false;
+    };
+    let snare = |cc: &ActiveCc| matches!(cc.kind, CcKind::Snare { .. });
+    let snared = mob.active_cc.iter().any(snare);
+    let step = mob.mob.speed * TICK_DT.as_secs_f32() * if snared { SNARED } else { 1.0 };
+    let (dx, dz) = (mob.pos.x - from.x, mob.pos.z - from.z);
+    let (tx, tz) = (at.x - from.x, at.z - from.z);
+    let far = (tx * tx + tz * tz).sqrt();
+    far > 0.0 && (dx * tx + dz * tz) / far >= 0.95 * step
+}
+
+/// Whether a mob at `from`, fresh and unhindered, gets within its reach of
+/// somebody who stands at `to`.
+fn gets_to(terrain: &Terrain, from: Vec3f, to: Vec3f, speed: f32, start: Instant) -> bool {
+    let (who, dt) = (PLAYERS[0], TICK_DT.as_secs_f32());
+    let mut mob = Entity::from_spawn(0, from, template(speed, 10.0), start);
+    mob.target = Some(who);
+    mob.threat.insert(who, 10.0);
+    mob.transition(EnemyState::Chase, start);
+    for tick in 1..MAX_TICKS {
+        let now = start + TICK_DT * tick;
+        let _ = mob.tick_ai(&[(who, to)], &[], &[], dt, now, terrain);
+        match mob.state {
+            EnemyState::Chase => {}
+            state => return state == EnemyState::Attack,
+        }
+    }
+    false
+}
+
 /// Whether `under` has its feet under a deck `over` stands on: worked out
 /// from the pieces of the ground's scenery themselves.
 fn under_the_deck_of(pieces: &[Prism], under: Vec3f, over: Vec3f) -> bool {
@@ -319,13 +418,121 @@ fn under_the_deck_of(pieces: &[Prism], under: Vec3f, over: Vec3f) -> bool {
     })
 }
 
+/// What one of the two is up to besides (`Wiles::All`), in this tick.
+#[derive(Debug, Clone, Copy)]
+enum Trick {
+    /// Within the mob's reach: for this one tick, or until it has swung.
+    Touch { until_swung: bool, ticks: u32 },
+    /// Within its reach in every other tick, for so many ticks yet.
+    Dance { left: u32 },
+    /// In the open, at a place the mob can get to, for so many ticks yet and
+    /// so many already; and whether it evaded when they came down.
+    Down {
+        at: Vec3f,
+        left: u32,
+        been: u32,
+        evading: bool,
+    },
+}
+
+impl Trick {
+    /// Whether whoever is up to it is somewhere else than their own place in
+    /// this tick.
+    fn elsewhere(self) -> bool {
+        match self {
+            Trick::Dance { left } => left % 2 == 1,
+            Trick::Touch { .. } | Trick::Down { .. } => true,
+        }
+    }
+}
+
+/// Whether whoever `mob` is after is up to something in this tick.
+fn tricked(trick: Option<(u64, Trick)>, mob: &Entity) -> bool {
+    trick.is_some_and(|(id, _)| mob.target == Some(id))
+}
+
+/// One hold (above), and what it has come to.
+#[derive(Debug, Default)]
+struct Hold {
+    since: u32,
+    open: u32,
+    /// Somebody has stood on the ground in it, shut in by solids alone, or
+    /// with a face or water between.
+    shut_in: bool,
+    beyond: bool,
+    /// Since the ground itself first stopped the mob in it: that tick, and
+    /// the ticks a blow landed in from then on.
+    by_ground: Option<(u32, u32)>,
+    /// How far off on the map each of those it has been after was at first
+    /// and at the least.
+    came: HashMap<u64, (f32, f32)>,
+    /// How often it was turned from one to the other.
+    drawn: u32,
+    /// Ticks in which it stood rooted, stunned or mezzed, how often that was
+    /// done to it, and whether it was snared.
+    still: u32,
+    stills: u32,
+    snared: bool,
+    /// How often it had somebody in the open to run at for a moment, which
+    /// starts the giving up again as a metre nearer does.
+    dips: u32,
+    /// How often its clock began again on somebody beyond the ground: a
+    /// straight line to them there is, but for a solid on it that the ground
+    /// lets nobody round.
+    again: u32,
+}
+
+impl Hold {
+    /// Whether what it was held by is solids, as far as it has shown: it can
+    /// have come round them and be running free.
+    fn by_solids(&self) -> bool {
+        self.shut_in || self.beyond && self.by_ground.is_none()
+    }
+
+    /// How much nearer it has come to them, all told.
+    fn nearer(&self) -> f32 {
+        self.came.values().map(|(first, least)| first - least).sum()
+    }
+
+    /// How many ticks a blow may land in, by now, of those `open` counts.
+    fn worth(&self, speed: f32) -> u32 {
+        if !self.shut_in && !self.beyond {
+            return GRACE_TICKS;
+        }
+        // Coming so much nearer, twice over: it does not run straight, and
+        // they do not stand still.
+        let speed = speed * if self.snared { SNARED } else { 1.0 };
+        let coming = 2.0 * self.nearer() / (speed * TICK_DT.as_secs_f32());
+        2 * GRACE_TICKS + coming as u32 + self.still
+    }
+
+    /// How long it may be before the mob gives up, in seconds.
+    fn limit(&self, players: usize) -> f32 {
+        let mut turns = (players as u32 + self.drawn + self.dips) as f32;
+        if self.shut_in {
+            turns += self.nearer().ceil() + 2.0 * self.stills as f32;
+        } else if self.beyond {
+            turns += self.nearer().ceil().min(self.again as f32);
+        }
+        let still = if self.shut_in {
+            self.still as f32 * TICK_DT.as_secs_f32()
+        } else {
+            0.0
+        };
+        MOB_STUCK_SECS * turns + EVADE_GRACE_SECS + still
+    }
+}
+
+/// What a snare leaves a mob of its speed.
+const SNARED: f32 = 0.5;
+
 /// One fight from the fuzzer's bytes (above). Panics on a broken rule.
 pub fn mob_keep_away(data: &[u8]) -> KeepAwayReport {
     let mut input = arbitrary::Unstructured::new(data);
-    fight(&mut input).unwrap_or_default()
+    fight(&mut input, Wiles::All).unwrap_or_default()
 }
 
-fn fight(u: &mut arbitrary::Unstructured) -> arbitrary::Result<KeepAwayReport> {
+fn fight(u: &mut arbitrary::Unstructured, wiles: Wiles) -> arbitrary::Result<KeepAwayReport> {
     let nothing = Ok(KeepAwayReport::default());
     let terrain = draw_ground(u)?;
     if terrain.grid_size() as f32 * terrain.cell_size() > MAX_EXTENT {
@@ -357,8 +564,10 @@ fn fight(u: &mut arbitrary::Unstructured) -> arbitrary::Result<KeepAwayReport> {
     let Some(mut places) = Places::flood(&terrain, home, start, Places::COARSE) else {
         return nothing;
     };
-    let keep = mob.melee_range() + FLOOD_MARGIN;
-    let safe = |places: &Places, p: Vec3f| terrain.on_plate(p.x, p.z) && !places.within(p, keep);
+    let reach = mob.melee_range();
+    let safe = |places: &Places, p: Vec3f| {
+        terrain.on_plate(p.x, p.z) && !places.within(p, reach + FLOOD_MARGIN)
+    };
 
     // One or two players, each where the mob cannot reach them.
     let mut away: Vec<Away> = Vec::new();
@@ -400,142 +609,426 @@ fn fight(u: &mut arbitrary::Unstructured) -> arbitrary::Result<KeepAwayReport> {
         let all = terrain.obstacles();
         (0..all.len()).filter_map(|i| all.prism(i)).collect()
     };
-    // The tick the mob was first held or came under the deck.
-    let mut since: Option<u32> = None;
-    let mut open = 0u32;
-    // Whether one of them has stood on the ground since; and of each one it
-    // has been after since, how far off they were at first and at the least.
-    let mut on_foot = false;
-    let mut came: HashMap<u64, (f32, f32)> = HashMap::new();
-    // Whether its clock ran after the tick before.
-    let mut clock = false;
+    // Where the mob could get to if nothing stood on the ground: whoever is
+    // within reach of that is shut in by solids, and the ground itself keeps
+    // it from anybody else who stands on it. Worked out when it is first held.
+    let bare_ground = terrain.clone().with_obstacles(Arc::new(Obstacles::empty()));
+    let mut bare: Option<Option<Places>> = None;
+    let mut hold: Option<Hold> = None;
+    // Its clock when they were last seen where they are kept, and for how many
+    // ticks on end it has had somebody down in the open.
+    let mut clock: Option<StuckClock> = None;
+    let mut down_for = 0u32;
+    // And for how many it has run at somebody with nothing to stop it.
+    let mut ran_for = 0u32;
+    // What one of them is up to, and the ticks to the next taunt, trick and
+    // hold spell.
+    let mut trick: Option<(u64, Trick)> = None;
+    let (mut taunt_in, mut trick_in, mut cc_in) = (12u32, 16u32, 10u32);
+    // Which of them this fight has: a mob that has somebody in the open every
+    // other second does not give up, and what the rest do could not be seen.
+    let (touches, dips, spells) = match wiles {
+        Wiles::Taunts => (false, false, false),
+        Wiles::All => (u.arbitrary()?, u.ratio(1u8, 4u8)?, u.arbitrary()?),
+    };
     for tick in 1..=MAX_TICKS {
         let now = start + TICK_DT * tick;
         let mut targets = Vec::with_capacity(2);
         for a in &mut away {
-            if a.left == 0 && a.next_leg(u).is_err() {
-                // Out of bytes: they stand where they are to the end.
+            if a.left == 0 && a.next_leg(u, wiles).is_err() {
                 (a.pace, a.hopping, a.left) = (0.0, false, u32::MAX);
             }
             targets.push((a.id, a.step(&terrain, |p| safe(&places, p))));
         }
-        let _ = mob.tick_ai(&targets, &[], &[], TICK_DT.as_secs_f32(), now, &terrain);
+        // One of them is somewhere else in this tick.
+        if let Some((id, what)) = trick {
+            if let Some(there) = targets.iter_mut().find(|t| t.0 == id) {
+                there.1 = match what {
+                    Trick::Down { at, .. } => at,
+                    Trick::Dance { .. } if !what.elsewhere() => there.1,
+                    Trick::Touch { .. } | Trick::Dance { .. } => {
+                        // A hair inside its reach, on the way to where they are.
+                        let far = mob.pos.xz_distance_to(there.1).max(1e-3);
+                        let k = (reach - 0.05) / far;
+                        Vec3f {
+                            x: mob.pos.x + (there.1.x - mob.pos.x) * k,
+                            y: mob.pos.y,
+                            z: mob.pos.z + (there.1.z - mob.pos.z) * k,
+                        }
+                    }
+                };
+            }
+        }
+        let was_at = mob.pos;
+        let events = mob.tick_ai(&targets, &[], &[], TICK_DT.as_secs_f32(), now, &terrain);
         report.ticks += 1;
+        ran_for = if ran_at_them(&mob, was_at, &targets) {
+            ran_for + 1
+        } else {
+            0
+        };
         if !terrain.on_plate(mob.pos.x, mob.pos.z) {
             report.off_plate = 1;
             return Ok(report);
         }
         // Somewhere the flood had not been: it goes on from there, and the
         // fight with it if they are out of reach of that too.
-        let known = places.within(mob.pos, FLOOD_MARGIN) || places.grow(&terrain, mob.pos);
-        if mob.state == EnemyState::Attack || !known || away.iter().any(|a| !safe(&places, a.at)) {
-            report.misjudged = 1;
+        if !places.within(mob.pos, FLOOD_MARGIN) && !places.grow(&terrain, mob.pos) {
+            report.unmapped = 1;
             return Ok(report);
+        }
+        // (It stands ready to swing for the tick after somebody touched its
+        // reach, and for as long as it is stunned then.)
+        let touching = matches!(trick, Some((_, Trick::Touch { .. } | Trick::Dance { .. })));
+        let got_there = mob.state == EnemyState::Attack
+            && !touching
+            && targets
+                .iter()
+                .any(|t| mob.pos.distance_to(t.1) <= reach * 1.2);
+        if got_there || away.iter().any(|a| !safe(&places, a.at)) {
+            report.reached = 1;
+            return Ok(report);
+        }
+        let down = tricked(trick, &mob) && matches!(trick, Some((_, Trick::Down { .. })));
+        down_for = if down { down_for + 1 } else { 0 };
+        let ran_free = down_for > CLEAN_TICKS;
+        if events.hit.is_some() || ran_free {
+            // It has struck at somebody, or run at them in the open for a
+            // second: whatever holds it next has a second of its own, and is
+            // another hold.
+            report.swings += u64::from(!ran_free);
+            hold = None;
+            trick = None;
+            clock = None;
+            (down_for, ran_for) = (0, 0);
+            continue;
         }
         let under = away
             .iter()
             .any(|a| mob.target == Some(a.id) && under_the_deck_of(&pieces, mob.pos, a.at));
-        if since.is_none() && (mob.stuck.is_some() || under) {
-            since = Some(tick);
-            report.held = 1;
+        if hold.is_none() && (mob.stuck.is_some() || under) {
+            report.held += 1;
+            hold = Some(Hold {
+                since: tick,
+                ..Hold::default()
+            });
         }
-        if mob.state != EnemyState::Chase {
-            report.gave_up = u64::from(since.is_some());
+        if !matches!(mob.state, EnemyState::Chase | EnemyState::Attack) {
+            report.gave_up = u64::from(hold.is_some());
             break;
         }
-        let Some(since) = since else { continue };
+        if ran_for > CLEAN_TICKS && hold.as_ref().is_some_and(Hold::by_solids) {
+            // Round the end of a wall and after somebody faster in the open:
+            // kited, as anywhere, till the next thing holds it.
+            hold = None;
+            clock = None;
+        }
+        let Some(h) = hold.as_mut() else { continue };
         for (id, at) in targets.iter().filter(|t| mob.target == Some(t.0)) {
-            let off = mob.pos.distance_to(*at);
-            let (_, least) = came.entry(*id).or_insert((off, off));
-            *least = least.min(off);
+            // (Where they are kept, not where a trick has them for a tick.)
+            if trick.is_none_or(|(who, what)| who != *id || !what.elsewhere()) {
+                let off = mob.pos.xz_distance_to(*at);
+                let (_, least) = h.came.entry(*id).or_insert((off, off));
+                *least = least.min(off);
+            }
         }
         report.on_the_move += u64::from(away.iter().any(|a| a.pace > 0.0));
         report.under_deck += u64::from(under);
         for a in &away {
             if in_swimming_depth(&terrain, a.at) {
                 report.afloat += 1;
-            } else if on_a_top(&terrain, a.at.x, a.at.z, a.at.y) {
+                continue;
+            }
+            let on_top = on_a_top(&terrain, a.at.x, a.at.z, a.at.y);
+            let bare = bare
+                .get_or_insert_with(|| Places::flood(&bare_ground, home, start, Places::COARSE));
+            // Shut in goes for a top as well, where the ground under it is so
+            // near that it is only the thing itself that keeps the mob off:
+            // a ledge of a rock in a bank, which may be got up on from behind.
+            // (Too much to map: shut in, which asks less.)
+            if bare
+                .as_ref()
+                .is_none_or(|b| b.within(a.at, reach + FLOOD_MARGIN))
+            {
+                report.shut_in += 1;
+                h.shut_in = true;
+            } else if on_top {
                 report.on_top += 1;
             } else {
-                report.on_ground += 1;
-                on_foot = true;
+                report.beyond += 1;
+                h.beyond = true;
             }
         }
+        if mob.held_by_ground && h.by_ground.is_none() {
+            h.by_ground = Some((tick, 0));
+            report.by_ground += u64::from(!h.shut_in);
+        }
+        let frozen = mob.is_mezzed() || mob.is_stunned();
+        h.still += u32::from(frozen || mob.is_rooted());
         // Whether it can get to one of them after all, by a closer look.
         let looked_again = |mob: &Entity| {
-            Places::flood(&terrain, mob.pos, start, Places::FINE)
-                .is_some_and(|fine| away.iter().any(|a| !safe(&fine, a.at)))
+            targets
+                .iter()
+                .any(|t| gets_to(&terrain, mob.pos, t.1, speed, start))
+                || Places::flood(&terrain, mob.pos, start, Places::FINE)
+                    .is_some_and(|fine| away.iter().any(|a| fine.within(a.at, reach + FINE_MARGIN)))
         };
-        // A mob that comes free of its clock with nobody on the ground to run
-        // at may have found a way the coarse map lacks (down a steep bank to
-        // somebody swimming past the foot of it).
-        let came_free = clock && mob.stuck.is_none();
-        clock = mob.stuck.is_some();
-        if came_free && !on_foot && looked_again(&mob) {
-            report.misjudged = 1;
+        // Whether nothing but solids is between it and whoever it is after,
+        // from where it is now: a narrow way the map of the bare ground lacks,
+        // with a rock on it. That is shut in by solids too.
+        let only_solids_between = |mob: &Entity| {
+            targets
+                .iter()
+                .filter(|t| mob.target == Some(t.0))
+                .any(|t| gets_to(&bare_ground, mob.pos, t.1, speed, start))
+        };
+        // A mob that comes free of its clock with nobody shut in to run at,
+        // or has it begin again on the same one of them, may have found a way
+        // the coarse map lacks (down a steep bank to somebody swimming or
+        // walking past the foot of it).
+        let own_place = trick.is_none_or(|(_, what)| !what.elsewhere());
+        let came_free = own_place
+            && clock.is_some_and(|was| {
+                mob.stuck
+                    .is_none_or(|is| is.goal == was.goal && is.since > was.since)
+            });
+        if own_place || mob.stuck.is_some() {
+            clock = mob.stuck;
+        }
+        h.again += u32::from(came_free);
+        // (One held again at once has found nothing. Where a clock that begins
+        // again counts for something it is looked into all the same.)
+        let look = came_free && !h.shut_in && (mob.stuck.is_none() || h.beyond);
+        if look && looked_again(&mob) {
+            report.looked = 1;
             return Ok(report);
         }
-        let what = || {
+        h.shut_in |= look && only_solids_between(&mob);
+        let what = |h: &Hold, mob: &Entity, trick: Option<(u64, Trick)>| {
             format!(
-                "tick {tick}, held since {since}: the mob ({speed} m/s) at {:?} after {:?}, \
-                 stuck {:?}, home {home:?}, the players at {targets:?}\non {terrain:?}",
-                mob.pos, mob.target, mob.stuck
+                "tick {tick}, {h:?}, {trick:?}: the mob ({speed} m/s) at {:?} ({:?}) after {:?}, \
+                 stuck {:?}, under {:?}, home {home:?}, the players at {targets:?}\non {terrain:?}",
+                mob.pos, mob.state, mob.target, mob.stuck, mob.active_cc
             )
         };
-        if !mob.is_evading(now) {
-            open += 1;
-            // Coming so much nearer, twice over: it does not run straight,
-            // and they do not stand still.
-            let nearer: f32 = came.values().map(|(first, least)| first - least).sum();
-            let coming = 2.0 * nearer / (speed * TICK_DT.as_secs_f32());
-            let worth = if on_foot {
-                2 * GRACE_TICKS + coming as u32
-            } else {
-                GRACE_TICKS
+        // Down in the open, standing in its reach until it swings, or beside
+        // it while it is stunned, they may strike it as anybody may. (Not one
+        // that evaded when they came down, until they have been there a while;
+        // of a mob running round the end of a wall at somebody shut in, no
+        // more is asked than that it is no worse off than anywhere.)
+        let fair = tricked(trick, &mob)
+            && match trick {
+                Some((_, Trick::Down { been, evading, .. })) => {
+                    h.shut_in || !evading || been >= RECENT_TICKS
+                }
+                Some((_, Trick::Touch { until_swung, .. })) => until_swung || frozen,
+                Some((_, what @ Trick::Dance { .. })) => frozen && what.elsewhere(),
+                None => false,
             };
-            if open > worth && looked_again(&mob) {
-                report.misjudged = 1;
-                return Ok(report);
+        // Nor is more asked of one that can take no step, with nothing but
+        // solids between: whether it would find a way round them nobody can
+        // say till it is on its feet again.
+        let fair =
+            fair || (frozen || mob.is_rooted()) && mob.stuck.is_none() && only_solids_between(&mob);
+        if !mob.is_evading(now) {
+            if !fair {
+                h.open += 1;
+                report.open += 1;
+                report.most_open = report.most_open.max(h.open);
+                if let Some((_, open)) = h.by_ground.as_mut() {
+                    *open += 1;
+                }
+                let broken = |h: &Hold| {
+                    let strict = h
+                        .by_ground
+                        .filter(|_| !h.shut_in)
+                        .is_some_and(|(_, open)| open > GRACE_TICKS);
+                    h.open > h.worth(speed) || strict
+                };
+                h.shut_in |= broken(h) && only_solids_between(&mob);
+                if broken(h) && looked_again(&mob) {
+                    report.looked = 1;
+                    return Ok(report);
+                }
+                assert!(
+                    !broken(h),
+                    "open to people it cannot reach for {} ticks, {}",
+                    h.open,
+                    what(h, &mob, trick)
+                );
             }
-            assert!(
-                open <= worth,
-                "open to people it cannot reach for {open} ticks, {}",
-                what()
-            );
             // Everyone strikes while it is open, which puts whoever was
-            // given up on back on its list.
+            // given up on back on its list, and ends a mez.
             for a in &away {
                 *mob.threat.entry(a.id).or_insert(0.0) += 10.0;
                 *mob.aggro.entry(a.id).or_insert(0.0) += 10.0;
             }
+            mob.clear_mez();
+            if spells {
+                cc_in = cc_in.saturating_sub(1);
+                if cc_in == 0 && !u.is_empty() {
+                    cc_in = u.int_in_range(2..=30u32)?;
+                    if mob.active_cc.is_empty() {
+                        let cc = match u.int_in_range(0..=3u8)? {
+                            0 => ActiveCc::new_stun(3.0),
+                            1 => ActiveCc::new_mez(12.0),
+                            2 => ActiveCc::new_root(15.0),
+                            _ => ActiveCc::new_snare(1.0 - SNARED, 20.0),
+                        };
+                        mob.apply_cc(cc);
+                        let (still, root) = (mob.is_mezzed() || mob.is_stunned(), mob.is_rooted());
+                        report.frozen += u64::from(still);
+                        report.rooted += u64::from(root);
+                        report.snared += u64::from(!still && !root);
+                        h.stills += u32::from(still || root);
+                        h.snared |= !still && !root;
+                    }
+                }
+            }
         }
         // Now and then the one it is not after draws it (a taunt, a heal).
-        if away.len() > 1 && !u.is_empty() && u.ratio(1u8, 24u8)? {
+        let taunted = match wiles {
+            Wiles::Taunts => away.len() > 1 && !u.is_empty() && u.ratio(1u8, 24u8)?,
+            Wiles::All => {
+                taunt_in = taunt_in.saturating_sub(1);
+                let now_then = away.len() > 1 && taunt_in == 0 && !u.is_empty();
+                if now_then {
+                    taunt_in = u.int_in_range(2..=80u32)?;
+                }
+                now_then
+            }
+        };
+        if taunted {
             let most = mob.threat.values().copied().fold(0.0f32, f32::max);
             if let Some(other) = away.iter().find(|a| mob.target != Some(a.id)) {
                 if let Some(hate) = mob.threat.get_mut(&other.id) {
                     *hate = most * 1.5 + 1.0;
                     report.drawn += 1;
+                    h.drawn += 1;
                 }
             }
         }
+        // What the one it is after does next, besides.
+        trick = match trick {
+            Some((
+                id,
+                Trick::Down {
+                    at,
+                    left,
+                    been,
+                    evading,
+                },
+            )) if left > 1 => Some((
+                id,
+                Trick::Down {
+                    at,
+                    left: left - 1,
+                    been: been + 1,
+                    evading,
+                },
+            )),
+            Some((id, Trick::Dance { left })) if left > 1 => {
+                // (As a touch below.)
+                h.dips += u32::from(frozen && Trick::Dance { left }.elsewhere());
+                Some((id, Trick::Dance { left: left - 1 }))
+            }
+            Some((id, Trick::Touch { until_swung, ticks }))
+                if until_swung && tricked(trick, &mob) =>
+            {
+                // It swings in its own time, unless something keeps it from it.
+                let limit = (mob.attack_interval() / TICK_DT.as_secs_f32()) as u32 + 2;
+                let ticks = ticks + u32::from(!frozen);
+                assert!(
+                    ticks <= limit,
+                    "it never swings at somebody in its reach, {}",
+                    what(h, &mob, trick)
+                );
+                Some((id, Trick::Touch { until_swung, ticks }))
+            }
+            _ => None,
+        };
+        if (touches || dips) && trick.is_none() {
+            trick_in = trick_in.saturating_sub(1);
+            if trick_in == 0 && !u.is_empty() {
+                trick_in = u.int_in_range(1..=60u32)?;
+                let Some(id) = mob.target else { continue };
+                let what = u.int_in_range(0..=7u8)?;
+                let ticks = u.int_in_range(1..=30u32)?;
+                let at = places.all[u.choose_index(places.all.len())?];
+                // (Not so near that it gets to them there.)
+                let far = 2.0 * reach + speed * ticks as f32 * TICK_DT.as_secs_f32();
+                trick = match what {
+                    0 if touches => {
+                        report.dances += 1;
+                        // (Up to four seconds of it.)
+                        Some((
+                            id,
+                            Trick::Dance {
+                                left: ticks * 5 / 2 + 5,
+                            },
+                        ))
+                    }
+                    1..=3 if touches => {
+                        report.touches += 1;
+                        // To a frozen mob it is somebody it could get to.
+                        h.dips += u32::from(frozen);
+                        Some((
+                            id,
+                            Trick::Touch {
+                                until_swung: false,
+                                ticks: 0,
+                            },
+                        ))
+                    }
+                    4 if touches => Some((
+                        id,
+                        Trick::Touch {
+                            until_swung: true,
+                            ticks: 0,
+                        },
+                    )),
+                    5.. if dips && at.distance_to(mob.pos) > far => {
+                        report.dips += 1;
+                        h.dips += 1;
+                        Some((
+                            id,
+                            Trick::Down {
+                                at,
+                                left: ticks,
+                                been: 0,
+                                evading: mob.is_evading(now),
+                            },
+                        ))
+                    }
+                    _ => None,
+                };
+            }
+        }
         // (Each turn from one to the other starts the giving up again.)
-        let goes = away.len() as f32 + report.drawn as f32;
-        let limit = MOB_STUCK_SECS * goes + EVADE_GRACE_SECS;
-        let late = !on_foot && (tick - since) as f32 * TICK_DT.as_secs_f32() > limit;
+        let since = match h.by_ground {
+            Some((at, _)) if h.beyond && !h.shut_in => Some(at),
+            None if h.beyond && !h.shut_in => None,
+            _ => Some(h.since),
+        };
+        let late = since
+            .is_some_and(|at| (tick - at) as f32 * TICK_DT.as_secs_f32() > h.limit(away.len()));
         if late && looked_again(&mob) {
-            report.misjudged = 1;
+            report.looked = 1;
             return Ok(report);
         }
-        assert!(!late, "it has not given up in {limit} s, {}", what());
+        assert!(
+            !late,
+            "it has not given up in {} s, {}",
+            h.limit(away.len()),
+            what(h, &mob, trick)
+        );
     }
-    report.open = u64::from(open);
-    report.most_open = open;
     Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Wiles;
     use rand::{RngCore, SeedableRng};
 
     fn hex(bytes: &[u8]) -> String {
@@ -561,9 +1054,12 @@ mod tests {
              dcb3535f713c427d60f7b7d5c34c20b98f3f0b3e70",
         ];
         for asked in FOUND {
-            let r = super::mob_keep_away(&unhex(asked));
-            assert_eq!((r.fights, r.held, r.gave_up), (1, 1, 1), "{r:?}");
-            assert!(r.most_open <= super::GRACE_TICKS, "{r:?}");
+            let bytes = unhex(asked);
+            let mut input = arbitrary::Unstructured::new(&bytes);
+            let r = super::fight(&mut input, Wiles::Taunts).unwrap();
+            assert_eq!((r.fights, r.gave_up), (1, 1), "{r:?}");
+            // (All told, however many holds it was.)
+            assert!(r.open <= u64::from(super::GRACE_TICKS), "{r:?}");
         }
     }
 
@@ -584,8 +1080,10 @@ mod tests {
     /// of theirs lands in one second's ticks and no more, and the mob goes
     /// home. More on request, the first the same ones:
     /// `PD_SOAK_KEEP_AWAYS=20000 cargo test --release random_keep_aways`. A
-    /// failure prints the fight's bytes; `PD_SOAK_KEEP_AWAY_HEX=<bytes>` plays
-    /// that one alone.
+    /// failure prints the fight's bytes, and a run the bytes of the fight with
+    /// the longest open mob; `PD_SOAK_KEEP_AWAY_HEX=<bytes>` plays that one
+    /// alone. `PD_SOAK_PART=3/16` plays every sixteenth fight from the fourth
+    /// on, for a long run on many cores.
     #[test]
     fn random_keep_aways_are_worth_one_second() {
         const EVERY_DAY: usize = 300;
@@ -600,10 +1098,18 @@ mod tests {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map_or(EVERY_DAY, |asked| asked.max(EVERY_DAY));
+        let part = std::env::var("PD_SOAK_PART").ok().and_then(|asked| {
+            let (k, of) = asked.split_once('/')?;
+            Some((k.parse::<usize>().ok()?, of.parse::<usize>().ok()?))
+        });
+        let mut longest: Vec<u8> = Vec::new();
         for i in 0..fights {
             buf.clear();
-            buf.resize(96 + (rng.next_u32() as usize) % 300, 0);
+            buf.resize(160 + (rng.next_u32() as usize) % 700, 0);
             rng.fill_bytes(&mut buf);
+            if part.is_some_and(|(k, of)| i % of.max(1) != k) {
+                continue;
+            }
             let r = match std::panic::catch_unwind(|| super::mob_keep_away(&buf)) {
                 Ok(r) => r,
                 Err(why) => {
@@ -616,34 +1122,66 @@ mod tests {
             total.in_twos += r.in_twos;
             total.held += r.held;
             total.open += r.open;
-            total.most_open = total.most_open.max(r.most_open);
+            if r.most_open > total.most_open {
+                total.most_open = r.most_open;
+                longest.clone_from(&buf);
+            }
             total.gave_up += r.gave_up;
             total.drawn += r.drawn;
+            total.touches += r.touches;
+            total.dances += r.dances;
+            total.swings += r.swings;
+            total.dips += r.dips;
+            total.frozen += r.frozen;
+            total.rooted += r.rooted;
+            total.snared += r.snared;
             total.on_the_move += r.on_the_move;
             total.afloat += r.afloat;
             total.on_top += r.on_top;
-            total.on_ground += r.on_ground;
+            total.beyond += r.beyond;
+            total.shut_in += r.shut_in;
             total.under_deck += r.under_deck;
+            total.by_ground += r.by_ground;
             total.off_plate += r.off_plate;
-            total.misjudged += r.misjudged;
+            total.reached += r.reached;
+            total.unmapped += r.unmapped;
+            total.looked += r.looked;
+        }
+        println!("{total:?}");
+        println!("the longest open: PD_SOAK_KEEP_AWAY_HEX={}", hex(&longest));
+        if part.is_some() {
+            return;
         }
         // The soak means nothing if nobody was ever out of reach, or stood
         // still there, or if the mobs were never held: people on tops, on the
         // mob's own roof, in the water and across it, on the move, and mobs
         // that gave them up.
         let enough = total.fights > 80
-            && total.in_twos > 12
-            && total.held > 75
-            && total.gave_up > 60
-            && total.on_the_move > 9_000
-            && total.on_top > 9_000
-            && total.under_deck > 3_500
-            && total.on_ground > 4_000
-            && total.afloat > 800
-            && total.misjudged * 10 < total.fights;
+            && total.in_twos > 15
+            && total.held > 100
+            && total.gave_up > 45
+            && total.on_the_move > 15_000
+            && total.on_top > 20_000
+            && total.under_deck > 8_000
+            && total.beyond > 5_000
+            && total.shut_in > 2_500
+            && total.afloat > 3_000
+            && total.by_ground > 30;
+        // Nor if they only ever stood there and struck.
+        let wily = total.drawn > 250
+            && total.touches > 80
+            && total.dances > 25
+            && total.swings > 20
+            && total.dips > 8
+            && total.frozen > 20
+            && total.rooted > 8
+            && total.snared > 4;
+        // Nor if many of the fights were passed over.
+        let looked_at = (total.reached + total.unmapped + total.looked) * 10 < total.fights
+            && total.off_plate * 3 < total.fights;
         assert!(
-            enough,
-            "the fights did not go where the rule bites: {total:?}"
+            enough && wily && looked_at,
+            "the fights did not go where the rule bites ({enough}, {wily}, {looked_at}): {total:?}"
         );
     }
 }

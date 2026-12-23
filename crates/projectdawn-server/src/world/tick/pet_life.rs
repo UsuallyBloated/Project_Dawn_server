@@ -148,6 +148,7 @@ pub(super) fn charm_mob(
     // The fresh pet keeps the mob's hp, max_hp and yaw, so the charm preserves
     // its current state, and carries its slot and home so it can be given
     // back.
+    let grace_used = victim.grace_used(now);
     let mut pet = Entity::from_pet_summon(owner_id, victim.pos, victim.mob, now);
     pet.max_hp = victim.max_hp;
     pet.hp = victim.hp;
@@ -158,6 +159,7 @@ pub(super) fn charm_mob(
     // (`Entity::charm_ledger`): a charm is no way to take a kill from whoever
     // did the work.
     pet.charm_ledger = victim.aggro;
+    pet.charm_grace = grace_used;
     // A charmed wanderer stays a wanderer for the hand-back (a pet never
     // walks its legs: `tick_roam`).
     pet.roam = victim.roam;
@@ -557,5 +559,91 @@ mod tests {
             enemies[&pet_b].is_alive() && enemies[&pet_b].owner == Some(caster),
             "a refused charm leaves the pet the caster has"
         );
+    }
+
+    /// A charm is no new second for a mob held below its target: what it had
+    /// used of it when it was charmed is used when it is handed back. (Handed
+    /// back it was a mob nothing had ever held, with the hurts it had: a
+    /// second of everybody's blows from the top of a roof for every charm.)
+    #[test]
+    fn a_charm_is_no_new_second_of_grace() {
+        use crate::world::obstacles::{Obstacles, Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        let mut roof = Prism::rect(-2.0, -2.0, 2.0, 2.0, 0.0, 3.0);
+        roof.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+        let t = crate::world::terrain::Terrain::flat(8, 10.0, 0.0).with_obstacles(
+            std::sync::Arc::new(Obstacles::from_prisms(&[roof]).unwrap()),
+        );
+        let caster: EntityId = 7;
+        let targets = vec![(
+            caster,
+            Vec3f {
+                x: 0.0,
+                y: 3.0,
+                z: 0.0,
+            },
+        )];
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let mut aoi = AoiGrid::new();
+        let mut enemies: HashMap<EntityId, Entity> = HashMap::new();
+        let mut now = Instant::now();
+        let mut mob = Entity::from_spawn(3, at(12.0), template("Mob"), now);
+        mob.pos = at(6.0);
+        mob.threat.insert(caster, 10.0);
+        mob.target = Some(caster);
+        mob.transition(EnemyState::Chase, now);
+        let mut id = mob.id;
+        aoi.insert(id, aoi::cell_for(mob.pos.x, mob.pos.z));
+        enemies.insert(id, mob);
+
+        // Struck in every tick a blow lands from the first that held it, and
+        // charmed again whenever it has been held for four fifths of a second.
+        let (mut open, mut charms, mut held_for) = (0, 0, 0);
+        for _ in 0..600 {
+            now += Duration::from_millis(50);
+            let mob = enemies.get_mut(&id).unwrap();
+            let _ = mob.tick_ai(&targets, &[], &[], 0.05, now, &t);
+            if mob.state != EnemyState::Chase {
+                break;
+            }
+            if mob.stuck.is_none() {
+                continue;
+            }
+            if mob.is_evading(now) {
+                continue;
+            }
+            open += 1;
+            held_for += 1;
+            if held_for < 16 {
+                continue;
+            }
+            held_for = 0;
+            charms += 1;
+            let pet = charm_mob(
+                &mut server,
+                &[],
+                &mut enemies,
+                &mut aoi,
+                caster,
+                id,
+                30.0,
+                now,
+            )
+            .expect("the charm lands");
+            // Told to stay where it is, and handed back when the charm ends.
+            now += Duration::from_secs(30);
+            let pet = enemies.remove(&pet).unwrap();
+            id = return_charmed_mob(
+                &mut server,
+                &mut aoi,
+                &mut enemies,
+                &[],
+                pet,
+                Some(caster),
+                now,
+            );
+        }
+        assert!(charms >= 1, "it was charmed {charms} times");
+        assert!(open <= 24, "open for {open} ticks over {charms} charms");
+        assert_eq!(enemies[&id].state, EnemyState::Leash, "it goes home");
     }
 }

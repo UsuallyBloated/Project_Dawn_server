@@ -136,6 +136,10 @@ const BOATMAN: usize = 3;
 const SECOND_DEED: &str = "res://data/loot/items/gyrocopter_key.tres";
 /// Rounding, metres.
 const EPS: f32 = 1e-3;
+/// The furthest a body in the air on a deck comes down in a tick, m: under
+/// 0.6 after the longest fall there is aboard (a jump, 1.2 m, off the highest
+/// thing stood on, `fall::SAFE_DROP` over the floor).
+const DECK_FALL_TICK: f32 = 0.7;
 /// How much higher than a tick's reach a step may lift a hull (the vehicle
 /// rule's own slack for ground read on a slope), metres.
 const RISE: f32 = 0.05;
@@ -2550,10 +2554,24 @@ impl Voyage {
                              {asked:.3}, from {from:?} to {body:?}, {}",
                             self.what()
                         );
+                        // Up, a step. Down: a fall's worst tick; or, for a
+                        // body on its feet before and after, the floor
+                        // followed down as far as the ground's own rule
+                        // follows it and no further (the snap, and what a
+                        // floor's steepest slope falls over the step taken:
+                        // 0.86 m at a run, so a body run off a low top is
+                        // set down beside it, and one walked off it falls).
+                        let on_its_feet = !from.vertical.airborne && !body.vertical.airborne;
+                        let down = if on_its_feet {
+                            flat * crate::world::fall::floor_tan()
+                                + crate::world::fall::FLOOR_SNAP_LENGTH
+                        } else {
+                            DECK_FALL_TICK
+                        };
                         assert!(
-                            (-0.7..=STEP_UP + EPS).contains(&rise),
-                            "player {cid} went {rise:.3} m up on a deck in a tick, from \
-                             {from:?} to {body:?}, {}",
+                            (-down - EPS..=STEP_UP + EPS).contains(&rise),
+                            "player {cid} went {rise:.3} m up on a deck in a tick ({flat:.3} m \
+                             across), from {from:?} to {body:?}, {}",
                             self.what()
                         );
                         if body.vertical.airborne && !from.vertical.airborne && rise > 0.0 {
@@ -3808,6 +3826,56 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    fn unhex(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .filter_map(|pair| {
+                std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+            })
+            .collect()
+    }
+
+    /// Voyages a long run of the soak stopped on, kept and played in every
+    /// run. (A change to what a voyage draws from its bytes makes them other
+    /// voyages; they must keep the rules whatever they are.)
+    ///
+    /// The first, voyage 12,654 of sixty thousand on 2026-12-22, stopped on
+    /// the soak's own rule and not on the game: a body that had landed on the
+    /// edge of a top 0.85 m over the airship's deck ran clear of it and was
+    /// set down on the deck in that tick, on its feet, as the ground's rule
+    /// sets a body down a drop within its reach (`fall::max_drop`). The soak
+    /// had allowed 0.7 m, a fall's worst tick.
+    #[test]
+    fn the_voyages_the_soak_found_keep_the_rules() {
+        const FOUND: [&[&str]; 1] = [&[
+            "a47b6c45c323643402416e783b29154bd6c8672852bf4dafe2a3318d3641818f93ad219d7c4c05b7fce4945da02eb81a",
+            "6aced882170679d0312f08d6ea1c9b760737a075fe140597163fad6dab36ccd158f97e3347a4dd164c0fc8ac7e5a35f1",
+            "c63447108a3b64497b61b68153665fccf7b1b6cb4a2cf932840e7f93f94a7b7359384a1baf5a2643600c81baf5b118f0",
+            "5a948cec424b4df3bcdc549dfc65d79b6b24f7c62e7fd005dbb8fab30d222d72e4d768cd5188aab8c8b0094f991c31cf",
+            "5e28251389dc57e9241dba5aed423169fe0808fd12042171242a9c829cbdddf706a27730859d72615ecd095bced34bc2",
+            "0d472dffe5ce169cc4c007d9cf28c97eb9312aa3c056f99b4d1b648bff3c1f124024b6a155613a87cc012f7bce1b0420",
+            "9376d4cc505f3b3dd0317fecf2b6f31ef751cbc547a411f0b5756c6ab7a5eb47419e38b8b3bb516764405e257a3dfafe",
+            "84a181cb960c705c6cfb560e3ca72b0f4c69f11b4a10a9ad482ae35ff8747e6a067a8b55b49755949b945e4391b27a53",
+            "19bea63cbfaabb0d4ad51b2bf50d7eebd254db726a13fa63d2cadc7638b1519b7a7c6ce5eb28493363001fcb2c3f3908",
+            "8d24d894f944bb573c694e15863c70bff4ddfd363b75c8ddc58e6ec14f73e879397c8dcfbe0f44745d8e96c419eed8c3",
+            "44bffc34f55723bcd5b875b2ddc953b092a8b576c0889112f4574e6cfdb8c51d1d0aed3df79152c8744bc9bfb2a926ef",
+            "e40de21c6a0026d3b8db0878ec7623cda7979106a55d8c3956ab5db0015bc324e3dfb623fe42cac590f7e4916681e45b",
+            "e83df056f528efe90d3dc03f42a44079c87ec5e8a06a7523903f4dd68401cc5cf18cef19608ae4192139140dd39591d5",
+            "6c379edb929a72719016ff8838af760bfbc32b8db595750d86e460e128b11000458472f1ee7ea290f46b6a7e02cc892c",
+            "874b79a7229c5b188f20ee555635cd31a334ce5cc5b0ce9590a41441de774112b6489244479ed31b31ccd7efd7934902",
+            "2d023e87292c87457554c1ff2b3f0c4785376ce2da16f028684ad5e6aac37da20dcf64ea1156b00ca06b8d0290bb7ffb",
+            "a838618f55785f05dca6c8c7db71f4fb42d8a683bd71163ef70960a521e6f37713f32a082fef97451c37387c29c9e25a",
+            "c26c2f8e73bbb41ab36517fb55a1f56a065895e6b93c0380be4e4766b80cde401324d10f3dcf7385e3d4806af72a503c",
+            "258aa4684856359363b38343a563e7c6e20a5a8883ecfc21481f9ac2fa1757d7ecea87b0cff2f6863baa05751374f05b",
+            "7afc40eb5470def0825db2d96d0a3b6bab413c67de7d",
+        ]];
+        for rows in FOUND {
+            super::vehicle_voyage(&unhex(&rows.concat()));
+        }
+    }
+
     /// The soak's own six kinds pass the table's load rules (a kind that
     /// did not would never be flown, and the soak would say nothing).
     #[test]
@@ -3836,16 +3904,7 @@ mod tests {
     #[test]
     fn random_voyages_never_break_the_rules_of_a_vehicle() {
         if let Ok(asked) = std::env::var("PD_SOAK_VOYAGE_HEX") {
-            let bytes: Vec<u8> = asked
-                .as_bytes()
-                .chunks(2)
-                .filter_map(|pair| {
-                    std::str::from_utf8(pair)
-                        .ok()
-                        .and_then(|h| u8::from_str_radix(h, 16).ok())
-                })
-                .collect();
-            super::vehicle_voyage(&bytes);
+            super::vehicle_voyage(&unhex(&asked));
             return;
         }
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x0050_445f_5645_4849);

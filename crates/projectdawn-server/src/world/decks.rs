@@ -840,6 +840,102 @@ posts = [[0.0, -4.4, 0.2, 1.0, 6.0]]
 
     /// A jump from beside a bench, a toe already over it, goes straight up and
     /// comes down where it was; and one that drifts over it lands on it.
+    /// Coming off a top, a deck follows the ground's rule (`fall::max_drop`):
+    /// a body on its feet is set down a drop within the snap and what a
+    /// floor's steepest slope falls over its step, and falls a longer one. So
+    /// a body run off a top 0.8 m high is on the deck the tick it is clear of
+    /// it, and one walked off the same top falls beside it; either way it is
+    /// never lower than the top while any of it is over it, bar the step a
+    /// body on its feet may always be under a top (`STEP_UP`).
+    #[test]
+    fn a_body_run_off_a_low_top_is_set_down_and_one_walked_off_it_falls() {
+        const LOW_CRATE: &str = r#"
+floor = 1.0
+capacity = 8
+outline = [[2.2, 5.5], [-2.2, 5.5], [-2.2, -3.0], [-0.8, -5.5], [0.8, -5.5], [2.2, -3.0]]
+gangways = [[1.6, 1.0, 3.9, 1.0], [-1.6, 2.0, -3.9, 2.0]]
+boxes = [[0.9, -2.4, 2.0, -1.3, 1.0, 1.8]]
+"#;
+        let raw: RawDeck = toml::from_str(LOW_CRATE).expect("the table reads");
+        let deck = Deck::build(&raw).expect("the deck builds");
+        let (top, floor, edge) = (1.8, 1.0, -1.3);
+        assert!(top - floor > STEP_UP && top - floor < fall::max_drop(STEP));
+        // What both ways off must keep: nothing sideways it did not take, and
+        // over the crate, no lower than a step under its top.
+        let over = |body: &OnDeck| body.pos.z - BODY_RADIUS < edge - 2.0 * FREE_SLACK;
+        let held = |body: &OnDeck, what: &str| {
+            sound(&deck, body, what);
+            assert!(
+                !over(body) || body.pos.y >= top - STEP_UP - 1e-4,
+                "{what}: down in the crate at {:?}",
+                body.pos
+            );
+        };
+
+        // At a run: on its feet all the way, and on the deck the tick it is
+        // clear.
+        let mut body = stood(&deck, 1.4, -1.85);
+        assert!((body.pos.y - top).abs() < 1e-4);
+        let mut set_down = None;
+        for tick in 0..8 {
+            let before = body.pos;
+            deck.step(&mut body, (0.0, STEP), false, DT);
+            held(&body, "run off");
+            assert!(
+                !body.vertical.airborne,
+                "run off: in the air at {:?}",
+                body.pos
+            );
+            assert!((body.pos.z - before.z - STEP).abs() < 1e-4 && body.pos.x == before.x);
+            if !over(&body) && set_down.is_none() {
+                assert!(
+                    (body.pos.y - floor).abs() < 1e-4,
+                    "clear of the crate and not on the deck: {:?}",
+                    body.pos
+                );
+                set_down = Some(tick);
+            }
+        }
+        assert!(
+            set_down.is_some(),
+            "never came off the crate: {:?}",
+            body.pos
+        );
+
+        // At a walk (a fifth of a run's step): up on the top while any of it
+        // is over the crate, then a fall of more than a tick.
+        let slow = STEP / 5.0;
+        assert!(top - floor > fall::max_drop(slow));
+        let mut body = stood(&deck, 1.4, -1.85);
+        let (mut fell, mut landed) = (0, false);
+        for _ in 0..60 {
+            let before = body.pos;
+            deck.step(&mut body, (0.0, slow), false, DT);
+            held(&body, "walk off");
+            assert!(
+                body.pos.y <= before.y + 1e-4,
+                "walk off: went up at {:?}",
+                body.pos
+            );
+            if over(&body) {
+                assert!(
+                    (body.pos.y - top).abs() < 2e-3 && !body.vertical.airborne,
+                    "walk off: not up on the top while over it, {:?} {:?}",
+                    body.pos,
+                    body.vertical
+                );
+            } else if body.vertical.airborne {
+                fell += 1;
+            } else if (body.pos.y - floor).abs() < 1e-4 {
+                landed = true;
+            }
+        }
+        assert!(
+            fell >= 3 && landed,
+            "fell for {fell} ticks, landed {landed}"
+        );
+    }
+
     #[test]
     fn a_jump_beside_a_step_is_not_shoved_aside() {
         let deck = deck();

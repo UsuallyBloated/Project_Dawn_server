@@ -5,14 +5,15 @@
 //! anyone who leaves one is put (the client repo's docs/design/vehicles.md,
 //! sections 3.4 to 3.8 and its exploit table).
 //!
-//! A voyage is built from bytes: a small basin round the town (fields, hills,
-//! crags with cliffs, pits under a lake, a river down a channel into a pool,
-//! a lake north of the town, the lakes with a second still water a step
-//! lower in part of them, columns,
-//! crates, thin walls, decks and bridges, posts and thin walls standing in
-//! the water), four players beside the
-//! town's middle, each with a deed (one a two-seater's, one a rowboat's) and
-//! one a GM, and a mob that hunts whoever the bytes say. Then the
+//! A voyage is built from bytes: a small basin round the town (this file's word
+//! for the level dry ground in the middle, where the players begin and the zone's
+//! edge is measured from; nothing is built there): fields, hills, crags with
+//! cliffs, pits under a lake, a river down a channel into a pool, a lake north of
+//! the town, the lakes with a second still water a step lower in part of them,
+//! columns, crates, thin walls, decks and bridges, posts and thin walls standing
+//! in the water; four players beside the town's middle, each with a deed (one a
+//! two-seater's, one a rowboat's) and one a GM, and a mob that hunts whoever the
+//! bytes say. Then the
 //! players do what players and the world do, in any order: steer, use their
 //! deed, ask for a seat (a real vehicle or a made-up one, any seat number),
 //! ask to get off, send what a seat refuses, get hurt, die and come back,

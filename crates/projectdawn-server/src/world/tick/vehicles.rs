@@ -1425,6 +1425,7 @@ mod cost;
 mod tests {
     use super::*;
     use crate::world::connection::Flight;
+    use protocol::world::ServerWorldMsg;
 
     fn conn_at(now: Instant) -> PerConnection {
         PerConnection::from_spawn(crate::world::connection::tests::test_spawn(), now)
@@ -1705,5 +1706,252 @@ mod tests {
         );
         v.seats[0] = Some(owner);
         assert_eq!(pick_seat(&v, third, ANY_SEAT), Err("It is full."));
+    }
+
+    /// An airship at the middle of the world with nobody aboard, and her deck.
+    fn airship() -> (Vehicle, &'static Deck) {
+        let kind = rules::kind("airship").expect("the airship ships");
+        let ship = Vehicle {
+            id: protocol::world::VEHICLE_ID_BASE,
+            kind,
+            owner: 1,
+            deed: "res://data/loot/items/airship_bell.tres",
+            pose: Pose {
+                pos: Vec3f::ZERO,
+                yaw: 0.0,
+            },
+            seats: vec![None; kind.seats.len()],
+            walkers: Vec::new(),
+            set_down: Vec3f::ZERO,
+            sequence: 0,
+            driver_ack: 0,
+            speed_now: 0.0,
+            empty_since: None,
+            cell: aoi::cell_for(0.0, 0.0),
+            last_sent_at: None,
+        };
+        (ship, kind.deck.as_ref().expect("with a deck"))
+    }
+
+    /// Put a body on `ship`'s deck at the head of her nth gangway.
+    fn step_aboard(conn: &mut PerConnection, ship: &Vehicle, deck: &Deck, gangway: usize) {
+        conn.aboard = Some(Aboard {
+            vehicle: ship.id,
+            place: Place::Deck(deck.at_gangway(&deck.gangways[gangway], 0.0)),
+            vehicle_pos: ship.pose.pos,
+            set_down: ship.set_down,
+        });
+    }
+
+    fn deck_body(conn: &PerConnection) -> OnDeck {
+        *conn
+            .aboard
+            .as_ref()
+            .and_then(Aboard::on_deck)
+            .expect("on the deck")
+    }
+
+    /// Whoever comes aboard, and whoever gets up out of a seat, goes on facing the way they
+    /// faced in the world, whatever way the ship points.
+    #[test]
+    fn a_body_keeps_its_facing_aboard_and_out_of_a_seat() {
+        let (mut ship, _) = airship();
+        ship.pose.yaw = 1.2;
+        for yaw in [-3.0, 0.4, 2.9] {
+            for (what, place) in [
+                ("aboard", come_aboard(&ship, 9, ANY_SEAT, Vec3f::ZERO, yaw)),
+                (
+                    "out of a seat",
+                    change_place(&ship, 9, &Place::Seat(1), ON_DECK, yaw),
+                ),
+            ] {
+                let Ok(Place::Deck(body)) = place else {
+                    panic!("{what}: not on the deck");
+                };
+                let faces = rules::wrap_angle(ship.pose.yaw + body.yaw);
+                assert!(
+                    rules::wrap_angle(faces - yaw).abs() < 1e-5,
+                    "{what}: faces {faces} where it faced {yaw}"
+                );
+            }
+        }
+    }
+
+    /// On a deck as on the ground (`movement::move_body`): a body that is rooted, stunned,
+    /// mesmerized or dead takes no jump, and the one it asked for is dropped, not kept for
+    /// when it is free; a step, not standing still, ends a hide and a feigned death and
+    /// stands the body up; and what slows or speeds a body slows and speeds its walk.
+    #[test]
+    fn a_body_on_a_deck_is_held_slowed_and_seen_as_on_the_ground() {
+        let now = Instant::now();
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let (ship, deck) = airship();
+        let buff = |effect| buffs::ActiveBuff {
+            name: "Test".to_string(),
+            effect,
+            remaining: 60.0,
+            tick_acc: 0.0,
+            applied_at: now,
+        };
+        let mut tick = |conn: &mut PerConnection| {
+            walk_the_deck(&mut server, conn, &ship, deck, now, 0.05, &[]);
+            deck_body(conn)
+        };
+        let standing = || {
+            let mut conn = conn_at(now);
+            conn.last_move_received = Some(now);
+            step_aboard(&mut conn, &ship, deck, 0);
+            conn
+        };
+
+        let mut free = standing();
+        free.jump_wanted = true;
+        assert!(tick(&mut free).pos.y > deck.floor && free.jump_taken);
+        for (what, effect, hp) in [
+            ("rooted", Some(buffs::BuffEffect::Root), 100.0),
+            ("stunned", Some(buffs::BuffEffect::Stun), 100.0),
+            ("mesmerized", Some(buffs::BuffEffect::Mez), 100.0),
+            ("dead", None, 0.0),
+        ] {
+            let mut conn = standing();
+            conn.hp = hp;
+            conn.active_buffs.extend(effect.map(buff));
+            conn.jump_wanted = true;
+            assert!(
+                tick(&mut conn).pos.y == deck.floor && !conn.jump_taken,
+                "a {what} body jumped"
+            );
+            conn.hp = 100.0;
+            conn.active_buffs.clear();
+            assert!(
+                tick(&mut conn).pos.y == deck.floor && !conn.jump_taken,
+                "a jump asked for while {what} was kept for later"
+            );
+        }
+
+        for effect in [buffs::BuffEffect::Stealth, buffs::BuffEffect::Feigned] {
+            let mut conn = standing();
+            conn.is_sitting = true;
+            conn.active_buffs.push(buff(effect));
+            let stood = tick(&mut conn).pos;
+            assert!(
+                conn.active_buffs.len() == 1 && conn.is_sitting,
+                "still is still, whatever the ship does"
+            );
+            conn.latest_direction = Vec3f {
+                x: 0.0,
+                y: 0.0,
+                z: -1.0,
+            };
+            assert!(tick(&mut conn).pos.distance_to(stood) > 0.1, "a step");
+            assert!(
+                conn.active_buffs.is_empty() && !conn.is_sitting,
+                "{effect:?} outlasted a walk on the deck"
+            );
+        }
+
+        let mut paces = Vec::new();
+        for effect in [
+            None,
+            Some(buffs::BuffEffect::Snare { amount: 0.5 }),
+            Some(buffs::BuffEffect::Speed { mult: 1.2 }),
+        ] {
+            let mut conn = standing();
+            conn.active_buffs.extend(effect.map(buff));
+            conn.latest_direction = Vec3f {
+                x: 0.0,
+                y: 0.0,
+                z: -1.0,
+            };
+            let from = deck_body(&conn).pos;
+            paces.push(tick(&mut conn).pos.distance_to(from));
+        }
+        assert!(
+            (paces[1] - paces[0] * 0.5).abs() < 1e-4 && (paces[2] - paces[0] * 1.2).abs() < 1e-4,
+            "a run, a snared one and a hasty one: {paces:?}"
+        );
+    }
+
+    /// Someone standing still on a deck hears where they are every tick, as on the ground
+    /// (their client holds its own walk against it), and everyone else hears it once a
+    /// keepalive; someone who walks is heard by all, every tick.
+    #[test]
+    fn a_walker_hears_every_tick_and_the_rest_when_there_is_something_to_hear() {
+        const TICKS: u32 = 40;
+        let started = Instant::now();
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let (mut ship, deck) = airship();
+        let (stands, walks): (ClientId, ClientId) = (1, 2);
+        let in_world = [stands, walks];
+        let mut aoi = AoiGrid::default();
+        let mut connections = HashMap::new();
+        let mut ears = Vec::new();
+        for (n, cid) in in_world.into_iter().enumerate() {
+            let mut spawn = crate::world::connection::tests::test_spawn();
+            spawn.char_id = cid as i64;
+            let mut conn = PerConnection::from_spawn(spawn, started);
+            conn.ready = true;
+            conn.in_world = true;
+            conn.aoi_cell = ship.cell;
+            step_aboard(&mut conn, &ship, deck, n);
+            aoi.insert(cid as EntityId, conn.aoi_cell);
+            ship.walkers.push(cid);
+            connections.insert(cid, conn);
+            ears.push((cid, server.new_local_client(cid)));
+        }
+        let mut enemies = HashMap::new();
+        let mut vehicles = HashMap::from([(ship.id, ship)]);
+        let terrain = Terrain::flat(8, 10.0, 0.0);
+        // How often each of them heard about each.
+        let mut heard: HashMap<(ClientId, u64), u32> = HashMap::new();
+        for tick in 0..TICKS {
+            // (The step is a millimetre more than what is worth telling.)
+            if let Some(Aboard {
+                place: Place::Deck(body),
+                ..
+            }) = connections.get_mut(&walks).and_then(|c| c.aboard.as_mut())
+            {
+                body.pos.z -= DECK_MOVED + 0.001;
+            }
+            relay_vehicles(
+                &mut VehicleParts {
+                    server: &mut server,
+                    connections: &mut connections,
+                    enemies: &mut enemies,
+                    vehicles: &mut vehicles,
+                    aoi: &aoi,
+                    terrain: &terrain,
+                },
+                started + crate::world::TICK_DT * tick,
+                &in_world,
+            );
+            for (cid, ear) in &mut ears {
+                server
+                    .process_local_client(*cid, ear)
+                    .expect("a client that is connected");
+                while let Some(bytes) = ear.receive_message(crate::world::CHANNEL_POSITION) {
+                    let (msg, _) = bincode::serde::decode_from_slice::<ServerWorldMsg, _>(
+                        &bytes,
+                        bincode::config::standard(),
+                    )
+                    .expect("a message the client can read");
+                    if let ServerWorldMsg::PassengerPosition { id, .. } = msg {
+                        *heard.entry((*cid, id)).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let times =
+            |ear: ClientId, about: ClientId| heard.get(&(ear, about)).copied().unwrap_or_default();
+        assert_eq!(times(stands, stands), TICKS, "one's own place, every tick");
+        assert_eq!(times(walks, walks), TICKS);
+        // (The first tick's word is the telling that they came aboard.)
+        assert_eq!(times(stands, walks), TICKS - 1, "a walker, by everyone");
+        let every = rules::VEHICLE_KEEPALIVE.as_millis() / crate::world::TICK_DT.as_millis();
+        assert_eq!(
+            u128::from(times(walks, stands)),
+            u128::from(TICKS - 1) / every,
+            "someone standing still, once a keepalive"
+        );
     }
 }

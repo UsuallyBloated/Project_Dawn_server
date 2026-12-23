@@ -355,6 +355,14 @@ pub enum Outcome {
         to_cursor: bool,
     },
 
+    /// PD_W0035 — a player works a door (world/doors.rs). The tick's door step
+    /// has the ground, the doors and everyone's place, and decides.
+    UseDoorIntent {
+        user: ClientId,
+        door: u16,
+        open: bool,
+    },
+
     /// Track 5 sub-task 4 — player → server pickup intent for one slot
     /// of a loot bag. The tick loop validates bag existence + slot
     /// index + pickup range, removes the stack, sends `LootGranted`
@@ -713,6 +721,10 @@ pub fn handle_message(
             ClientWorldMsg::PetCommand { command, .. }
                 if *command == protocol::world::pet_command::ATTACK =>
             {
+                send_refusal(server, client_id, FLYING_REFUSAL);
+                return Outcome::Continue;
+            }
+            ClientWorldMsg::UseDoor { .. } => {
                 send_refusal(server, client_id, FLYING_REFUSAL);
                 return Outcome::Continue;
             }
@@ -1419,6 +1431,7 @@ pub fn handle_message(
                     faction: camp_faction.clone(),
                     alignment: camp_alignment.clone(),
                     faction_hit: None,
+                    opens_doors: None,
                 },
                 None => super::zones::MobTemplate {
                     name,
@@ -1435,6 +1448,7 @@ pub fn handle_message(
                     faction: camp_faction,
                     alignment: camp_alignment,
                     faction_hit: None,
+                    opens_doors: None,
                 },
             };
             let pos = super::connection::Vec3f {
@@ -2488,6 +2502,25 @@ pub fn handle_message(
                 vault_slot,
                 inner_slot,
                 to_cursor,
+            }
+        }
+
+        ClientWorldMsg::UseDoor { door, open } => {
+            if !conn.in_world || !conn.may_use_door(now) {
+                return Outcome::Continue;
+            }
+            if super::buffs::is_stunned(&conn.active_buffs) {
+                send_refusal(server, client_id, "You are stunned.");
+                return Outcome::Continue;
+            }
+            if super::buffs::is_mezzed(&conn.active_buffs) {
+                send_refusal(server, client_id, "You are mesmerized.");
+                return Outcome::Continue;
+            }
+            Outcome::UseDoorIntent {
+                user: client_id,
+                door,
+                open,
             }
         }
 
@@ -3842,6 +3875,29 @@ pub fn send_breath_update(
         fatigue: false,
     };
     if let Some(bytes) = encode(&msg) {
+        server.send_message(client_id, CHANNEL_SYSTEM, bytes);
+    }
+}
+
+/// A door opened or shut (world/doors.rs), to everyone in the world: a
+/// client's own body is stopped by a door it believes shut.
+pub fn fan_out_door_state(
+    server: &mut RenetServer,
+    recipients: &[ClientId],
+    door: u16,
+    open: bool,
+) {
+    let Some(bytes) = encode(&ServerWorldMsg::DoorState { door, open }) else {
+        return;
+    };
+    for &recipient_id in recipients {
+        server.send_message(recipient_id, CHANNEL_SYSTEM, bytes.clone());
+    }
+}
+
+/// Every door standing open, to one player entering the world.
+pub fn send_door_states(server: &mut RenetServer, client_id: ClientId, open: Vec<u16>) {
+    if let Some(bytes) = encode(&ServerWorldMsg::DoorStates { open }) {
         server.send_message(client_id, CHANNEL_SYSTEM, bytes);
     }
 }

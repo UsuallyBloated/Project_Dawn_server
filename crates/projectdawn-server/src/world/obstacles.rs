@@ -7,7 +7,7 @@
 //!
 //! The data is a list of prisms. A prism is one solid of the scenery seen
 //! from above: a convex outline in world x and z, counter-clockwise, with the
-//! height of its lowest and highest point, and two flags:
+//! height of its lowest and highest point, and its flags:
 //!
 //! * `FLAG_WALK`: it stands in a body's way (`Span`,
 //!   docs/design/standing_on_scenery.md): from its underside up, at any
@@ -20,6 +20,12 @@
 //! * `FLAG_SIGHT`: it blocks a line of sight where the line passes through the
 //!   outline (drawn in by its sight scale, since a cone or a ball is narrower
 //!   on average than its widest) between its base and its top.
+//! * `FLAG_DOOR`: it is a door's shut leaf (docs/design/interiors_and_doors.md).
+//!   While the door stands open the prism is not there at all: nothing walks
+//!   into it, stands on it or has its sight stopped by it. The open leaf, drawn
+//!   swung back against the wall, is no solid either. Which doors are open is
+//!   the one thing here that changes while a world runs (`DoorSwitches`); a
+//!   door's id is its place among the door prisms.
 //!
 //! The walking rule (`resolve`): a step is taken in pieces no longer than
 //! `SUBSTEP`; after each, a body whose centre is inside a walk outline grown
@@ -35,6 +41,7 @@
 use super::connection::Vec3f;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 const OBSTACLES_BIN: &[u8] = include_bytes!("../../data/obstacles.bin");
@@ -44,12 +51,15 @@ const OBSTACLES_BIN: &[u8] = include_bytes!("../../data/obstacles.bin");
 /// count, then x and z of each corner), then the SHA-256 of everything before
 /// it, so a hand edit or a short file is refused.
 pub const MAGIC: u32 = 0x424F_4450; // "PDOB"
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const HEADER_BYTES: usize = 12;
 const HASH_BYTES: usize = 32;
 pub const FLAG_WALK: u8 = 1;
 pub const FLAG_SIGHT: u8 = 2;
 pub const FLAG_STAND: u8 = 4;
+/// A door's shut leaf. Only with all three others: shut, it is a solid like
+/// any other.
+pub const FLAG_DOOR: u8 = 8;
 
 /// A body's radius for the walking rule: the client's capsule
 /// (`scenes/player.tscn`). Mobs and pets use the same one, never a larger, so
@@ -114,6 +124,10 @@ pub const CLEAR_SPOKES: [(f32, f32); 16] = [
 /// so the zone must hold none: `obstacles_content.rs` fails on one.
 pub const ESCAPE_REACH: f32 = 4.0;
 pub const ESCAPE_NEED: f32 = 3.0;
+/// Where no straight walk gets away, a winding one is looked for on a grid of
+/// this step round the place (`winds_away`): a room is left by its doorway,
+/// which no straight walk from most of the room finds.
+pub const ESCAPE_CELL: f32 = 0.25;
 /// A body pushed out to exactly its radius counts as free: this much overlap
 /// is allowed when asking whether a point is free.
 pub const FREE_SLACK: f32 = 0.001;
@@ -134,26 +148,48 @@ const SIGHT_CELL_LIMIT: i64 = 1024;
 /// down onto). `COLUMN` is the old rule, every solid a column of any height:
 /// what a question that has no body in it asks (the content checks), and
 /// what a feet height that is not a number gets.
+///
+/// `past_doors` asks a question as if every door stood open: whether a body
+/// could leave a room it is put in, and which way a mob that opens doors would
+/// go. No step is ever taken with it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Span {
     pub feet: f32,
     pub up: f32,
+    pub past_doors: bool,
 }
 
 impl Span {
     pub const COLUMN: Span = Span {
         feet: f32::NEG_INFINITY,
         up: 0.0,
+        past_doors: false,
     };
 
     /// A body on foot standing at `feet`.
     pub fn on_foot(feet: f32) -> Self {
-        Span { feet, up: STEP_UP }
+        Span {
+            feet,
+            up: STEP_UP,
+            past_doors: false,
+        }
     }
 
     /// A body in the air with its feet at `feet`.
     pub fn in_air(feet: f32) -> Self {
-        Span { feet, up: 0.0 }
+        Span {
+            feet,
+            up: 0.0,
+            past_doors: false,
+        }
+    }
+
+    /// The same body, asking as if every door stood open.
+    pub fn past_doors(self) -> Self {
+        Span {
+            past_doors: true,
+            ..self
+        }
     }
 }
 
@@ -224,6 +260,14 @@ impl Prism {
         }
     }
 
+    /// A door's shut leaf standing on axis-aligned ground.
+    pub fn door(x0: f32, z0: f32, x1: f32, z1: f32, base: f32, top: f32) -> Self {
+        Prism {
+            flags: FLAG_WALK | FLAG_SIGHT | FLAG_STAND | FLAG_DOOR,
+            ..Self::rect(x0, z0, x1, z1, base, top)
+        }
+    }
+
     /// A column of `sides` sides round a centre: both flags, full sight.
     pub fn round(cx: f32, cz: f32, radius: f32, sides: usize, base: f32, top: f32) -> Self {
         let corners = (0..sides)
@@ -251,6 +295,36 @@ pub struct Resolved {
     pub deflected: bool,
 }
 
+/// Which doors stand open, one switch a door, all shut to begin with. The one
+/// part of the obstacles that changes while a world runs, so each world has
+/// its own (`tick::run` copies the obstacles it is given); only the tick's
+/// door step writes them, on the same task that reads them, so no ordering is
+/// needed between them.
+#[derive(Debug, Default)]
+struct DoorSwitches(Vec<AtomicBool>);
+
+impl Clone for DoorSwitches {
+    fn clone(&self) -> Self {
+        DoorSwitches(
+            self.0
+                .iter()
+                .map(|open| AtomicBool::new(open.load(Ordering::Relaxed)))
+                .collect(),
+        )
+    }
+}
+
+/// A door as its shut leaf stands (`Obstacles::door`).
+#[derive(Debug, Clone, Copy)]
+pub struct Door {
+    /// The middle of the shut leaf, at the height of its foot.
+    pub middle: Vec3f,
+    /// The height of the shut leaf's top.
+    pub top: f32,
+    /// The way through it: a level unit step square to the shut leaf.
+    pub through: P2,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Obstacles {
     flags: Vec<u8>,
@@ -268,6 +342,10 @@ pub struct Obstacles {
     sight_cells: HashMap<(i32, i32), Vec<u32>>,
     sight_all: Vec<u32>,
     walk_count: usize,
+    /// The prism of each door, by door id: rising, so a prism's door is
+    /// found by a search of it.
+    doors: Vec<u32>,
+    open: DoorSwitches,
     hash_hex: String,
 }
 
@@ -333,8 +411,9 @@ impl Obstacles {
             b.copy_from_slice(&bytes[at..at + 4]);
             u32::from_le_bytes(b)
         };
-        // Version 1 had no standable solids; its prisms mean the same now.
-        if word(0) != MAGIC || !(word(4) == 1 || word(4) == VERSION) {
+        // Version 1 had no standable solids and version 2 no doors; their
+        // prisms mean the same now.
+        if word(0) != MAGIC || !(1..=VERSION).contains(&word(4)) {
             return Err("wrong magic or version".into());
         }
         let body_end = bytes.len() - HASH_BYTES;
@@ -363,7 +442,7 @@ impl Obstacles {
                 return Err("the file ends inside a prism".into());
             }
             let flags = floats[i];
-            if !(flags.fract() == 0.0 && (1.0..=7.0).contains(&flags)) {
+            if !(flags.fract() == 0.0 && (1.0..=15.0).contains(&flags)) {
                 return Err(format!("prism {} has flags {flags}", out.len()));
             }
             let prism = Prism {
@@ -395,11 +474,16 @@ impl Obstacles {
     /// scale in (0, 1], at least three corners that turn left all the way
     /// round (convex, counter-clockwise; a millimetre's rounding is forgiven).
     pub fn add(&mut self, p: &Prism) -> Result<(), String> {
+        const ALL: u8 = FLAG_WALK | FLAG_SIGHT | FLAG_STAND | FLAG_DOOR;
         if p.flags == 0
-            || p.flags & !(FLAG_WALK | FLAG_SIGHT | FLAG_STAND) != 0
+            || p.flags & !ALL != 0
             || (p.flags & FLAG_STAND != 0 && p.flags & FLAG_WALK == 0)
+            || (p.flags & FLAG_DOOR != 0 && p.flags != ALL)
         {
             return Err(format!("flags {}", p.flags));
+        }
+        if p.flags & FLAG_DOOR != 0 && self.doors.len() > usize::from(u16::MAX) {
+            return Err("more doors than a door id can count".into());
         }
         if !(p.base.is_finite() && p.top.is_finite() && p.top >= p.base) {
             return Err(format!("base {} and top {}", p.base, p.top));
@@ -472,6 +556,10 @@ impl Obstacles {
         if p.flags & FLAG_SIGHT != 0 {
             self.sight_all.push(index);
         }
+        if p.flags & FLAG_DOOR != 0 {
+            self.doors.push(index);
+            self.open.0.push(AtomicBool::new(false));
+        }
         Ok(())
     }
 
@@ -497,10 +585,11 @@ impl Obstacles {
     /// One line for the boot log.
     pub fn describe(&self) -> String {
         format!(
-            "{} prisms ({} walk, {} sight), hash {}",
+            "{} prisms ({} walk, {} sight, {} doors), hash {}",
             self.len(),
             self.walk_count,
             self.sight_all.len(),
+            self.doors.len(),
             if self.hash_hex.is_empty() {
                 "none"
             } else {
@@ -520,6 +609,107 @@ impl Obstacles {
             sight_scale: self.scale[i],
             corners: self.pts[first..first + n].to_vec(),
         })
+    }
+
+    pub fn door_count(&self) -> usize {
+        self.doors.len()
+    }
+
+    /// Door `id` as its shut leaf stands, or `None` for an id no door has.
+    pub fn door(&self, id: u16) -> Option<Door> {
+        let i = *self.doors.get(usize::from(id))?;
+        let corners = self.corners(i);
+        // The leaf is far wider than it is thick: square to its longest edge
+        // is the way through it.
+        let mut middle = P2::new(0.0, 0.0);
+        let mut longest = P2::new(1.0, 0.0);
+        let mut a = corners[corners.len() - 1];
+        for &b in corners {
+            middle = P2::new(middle.x + b.x, middle.z + b.z);
+            let e = b.sub(a);
+            if e.dot(e) > longest.dot(longest) {
+                longest = e;
+            }
+            a = b;
+        }
+        let n = corners.len() as f32;
+        let length = longest.dot(longest).sqrt();
+        let i = i as usize;
+        Some(Door {
+            middle: Vec3f {
+                x: middle.x / n,
+                y: self.base[i],
+                z: middle.z / n,
+            },
+            top: self.top[i],
+            through: P2::new(longest.z / length, -longest.x / length),
+        })
+    }
+
+    /// Whether door `id` stands open (never, for an id no door has).
+    pub fn is_open(&self, id: u16) -> bool {
+        self.open
+            .0
+            .get(usize::from(id))
+            .is_some_and(|open| open.load(Ordering::Relaxed))
+    }
+
+    /// Open or shut door `id`; true when that changed it. The rules for when
+    /// a door may move are the door step's (`tick/doors.rs`), never here.
+    pub fn set_open(&self, id: u16, open: bool) -> bool {
+        self.open
+            .0
+            .get(usize::from(id))
+            .is_some_and(|switch| switch.swap(open, Ordering::Relaxed) != open)
+    }
+
+    /// The doors standing open, by id.
+    pub fn open_doors(&self) -> Vec<u16> {
+        (0..self.doors.len() as u16)
+            .filter(|&id| self.is_open(id))
+            .collect()
+    }
+
+    /// Whether prism `i` is the leaf of a door that stands open, and so is not
+    /// there.
+    fn is_open_leaf(&self, i: u32) -> bool {
+        self.flags[i as usize] & FLAG_DOOR != 0
+            && self
+                .doors
+                .binary_search(&i)
+                .is_ok_and(|id| self.is_open(id as u16))
+    }
+
+    /// Whether door `id`'s leaf, shut, would touch a body of `radius` anywhere
+    /// on its way from `a` to `b` with its feet at `feet`.
+    pub fn leaf_meets(&self, id: u16, a: P2, b: P2, feet: f32, radius: f32) -> bool {
+        let Some(&i) = self.doors.get(usize::from(id)) else {
+            return false;
+        };
+        let k = i as usize;
+        self.base[k] < feet + BODY_HEIGHT
+            && self.top[k] > feet
+            && self.segment_gap(i, a, b) < radius - FREE_SLACK
+    }
+
+    /// The first shut door whose leaf stops a body filling `span` that goes
+    /// straight from `a` to `b`, if one does.
+    pub fn shut_door_between(&self, a: P2, b: P2, radius: f32, span: Span) -> Option<u16> {
+        if self.doors.is_empty() || !(a.is_finite() && b.is_finite()) {
+            return None;
+        }
+        Self::gather(
+            &self.walk_cells,
+            a.x.min(b.x) - radius,
+            a.z.min(b.z) - radius,
+            a.x.max(b.x) + radius,
+            a.z.max(b.z) + radius,
+        )
+        .into_iter()
+        .filter(|&i| self.flags[i as usize] & FLAG_DOOR != 0 && self.meets(i, span))
+        .find(|&i| self.segment_gap(i, a, b) < radius - FREE_SLACK)
+        .and_then(|i| self.doors.binary_search(&i).ok())
+        .map(|id| id as u16)
     }
 
     fn corners(&self, i: u32) -> &[P2] {
@@ -582,8 +772,13 @@ impl Obstacles {
     /// stands on, or steps onto, is no wall. A solid that is no floor is a
     /// column from its underside up, however high the body is: nothing is
     /// walked over that cannot be stood on. Every prism meets a `COLUMN`
-    /// span (or one whose numbers are not numbers).
+    /// span (or one whose numbers are not numbers). The leaf of a door that
+    /// stands open meets nothing, and no leaf meets a span that asks past the
+    /// doors.
     fn meets(&self, i: u32, span: Span) -> bool {
+        if self.flags[i as usize] & FLAG_DOOR != 0 && (span.past_doors || self.is_open_leaf(i)) {
+            return false;
+        }
         if !(span.feet.is_finite() && span.up.is_finite()) {
             return true;
         }
@@ -605,7 +800,11 @@ impl Obstacles {
         let mut best: Option<f32> = None;
         for i in self.walk_near(p, 0.0) {
             let k = i as usize;
-            if self.flags[k] & FLAG_STAND == 0 || self.top[k] > max_y || !self.holds(i, p) {
+            if self.flags[k] & FLAG_STAND == 0
+                || self.top[k] > max_y
+                || !self.holds(i, p)
+                || self.is_open_leaf(i)
+            {
                 continue;
             }
             if best.is_none_or(|b| self.top[k] > b) {
@@ -627,7 +826,7 @@ impl Obstacles {
         let mut best: Option<f32> = None;
         for i in self.walk_near(p, radius) {
             let k = i as usize;
-            if self.base[k] < above || !self.blocks(i, p, radius) {
+            if self.base[k] < above || !self.blocks(i, p, radius) || self.is_open_leaf(i) {
                 continue;
             }
             if best.is_none_or(|b| self.base[k] < b) {
@@ -802,9 +1001,12 @@ impl Obstacles {
             };
         }
         if !self.is_free_at(from, radius, span) {
-            // Standing inside something (a scenery change since the body was
-            // put here): the step is spent getting out.
-            let out = self.clear_of_at(from, radius, span);
+            // Overlapping something: the step is spent getting out. By a
+            // graze, the way it came in; buried (a scenery change since the
+            // body was put here), to the nearest place a body can be put.
+            let out = self
+                .off_a_graze(from, radius, span)
+                .unwrap_or_else(|| self.clear_of_at(from, radius, span));
             return Resolved {
                 x: out.x,
                 z: out.z,
@@ -853,15 +1055,35 @@ impl Obstacles {
         }
     }
 
+    /// `p` pushed clear of solids it only grazes: its middle is outside every
+    /// one of them, and the push is no further than the body's radius, so it
+    /// ends on the side it is on (the far side of the thinnest wall is further
+    /// than that). `None` for a body with its middle inside something, or one
+    /// the push does not free.
+    fn off_a_graze(&self, p: P2, radius: f32, span: Span) -> Option<P2> {
+        if self
+            .walk_near_span(p, radius, span)
+            .into_iter()
+            .any(|i| self.holds(i, p))
+        {
+            return None;
+        }
+        let q = self.settle(p, radius, PASSES, span);
+        (q.dist2(p) <= radius * radius && self.is_free_at(q, radius, span)).then_some(q)
+    }
+
     /// Whether a body standing free at `p` can walk away from it: a walk of
     /// `ESCAPE_REACH` in one of the ring directions ends `ESCAPE_NEED` or more
-    /// from `p`. False in a gap closed all round by solids.
+    /// from `p`, or a winding one gets as far (`winds_away`). False in a gap
+    /// closed all round by solids. Every door counts as open: a body in a room
+    /// can open its door, and is not moved out of the room because it is shut.
     pub fn can_leave(&self, p: P2, radius: f32) -> bool {
         self.can_leave_at(p, radius, Span::COLUMN)
     }
 
     /// `can_leave` for a body filling `span`.
     pub fn can_leave_at(&self, p: P2, radius: f32, span: Span) -> bool {
+        let span = span.past_doors();
         if self
             .walk_near_span(p, radius + ESCAPE_REACH, span)
             .is_empty()
@@ -872,7 +1094,60 @@ impl Obstacles {
             let to = P2::new(p.x + sx * ESCAPE_REACH, p.z + sz * ESCAPE_REACH);
             let r = self.resolve_at(p, to, radius, span);
             P2::new(r.x, r.z).dist2(p) >= ESCAPE_NEED * ESCAPE_NEED
-        })
+        }) || self.winds_away(p, radius, span)
+    }
+
+    /// Whether some walk, however winding, takes a body from `p` to a place
+    /// `ESCAPE_NEED` or more from it: from step to step of a grid of
+    /// `ESCAPE_CELL` round `p`, eight ways, each a straight run that touches
+    /// nothing. A corridor a body fits through with 0.25 m to spare is always
+    /// found, however it lies across the grid.
+    fn winds_away(&self, p: P2, radius: f32, span: Span) -> bool {
+        const REACH: i32 = (ESCAPE_NEED / ESCAPE_CELL) as i32 + 1;
+        const SIDE: usize = 2 * REACH as usize + 1;
+        // Outward first in each direction, so an open way is found soon.
+        const WAYS: [(i32, i32); 8] = [
+            (1, 0),
+            (0, 1),
+            (-1, 0),
+            (0, -1),
+            (1, 1),
+            (-1, 1),
+            (-1, -1),
+            (1, -1),
+        ];
+        let near = self.walk_near_span(p, radius + REACH as f32 * ESCAPE_CELL, span);
+        let at = |c: (i32, i32)| {
+            P2::new(
+                p.x + c.0 as f32 * ESCAPE_CELL,
+                p.z + c.1 as f32 * ESCAPE_CELL,
+            )
+        };
+        let slot = |c: (i32, i32)| (c.0 + REACH) as usize * SIDE + (c.1 + REACH) as usize;
+        let clear = |a: P2, b: P2| {
+            near.iter()
+                .all(|&i| self.segment_gap(i, a, b) >= radius - FREE_SLACK)
+        };
+        let mut seen = vec![false; SIDE * SIDE];
+        seen[slot((0, 0))] = true;
+        let mut stack = vec![(0, 0)];
+        while let Some(c) = stack.pop() {
+            for (dx, dz) in WAYS {
+                let n = (c.0 + dx, c.1 + dz);
+                if n.0.abs() > REACH || n.1.abs() > REACH || seen[slot(n)] {
+                    continue;
+                }
+                if !clear(at(c), at(n)) {
+                    continue;
+                }
+                if at(n).dist2(p) >= ESCAPE_NEED * ESCAPE_NEED {
+                    return true;
+                }
+                seen[slot(n)] = true;
+                stack.push(n);
+            }
+        }
+        false
     }
 
     /// Whether a body may be put at `p`: free of every solid, and able to
@@ -1072,11 +1347,14 @@ impl Obstacles {
         let cells = (i64::from(cell(x1)) - i64::from(cell(x0)) + 1)
             * (i64::from(cell(z1)) - i64::from(cell(z0)) + 1);
         if cells > SIGHT_CELL_LIMIT {
-            return self.sight_all.iter().any(|&i| self.line_meets(i, a, b));
+            return self
+                .sight_all
+                .iter()
+                .any(|&i| !self.is_open_leaf(i) && self.line_meets(i, a, b));
         }
         Self::gather(&self.sight_cells, x0, z0, x1, z1)
             .into_iter()
-            .any(|i| self.line_meets(i, a, b))
+            .any(|i| !self.is_open_leaf(i) && self.line_meets(i, a, b))
     }
 
     fn line_meets(&self, i: u32, a: Vec3f, b: Vec3f) -> bool {
@@ -1135,6 +1413,17 @@ pub fn compiled() -> &'static std::sync::Arc<Obstacles> {
             }),
         )
     })
+}
+
+/// The compiled obstacles with every door standing open: what the proofs of
+/// where a body can get to read, since anyone may open any door.
+#[cfg(test)]
+pub fn compiled_doors_open() -> std::sync::Arc<Obstacles> {
+    let open = (**compiled()).clone();
+    for id in 0..open.door_count() as u16 {
+        open.set_open(id, true);
+    }
+    std::sync::Arc::new(open)
 }
 
 #[cfg(test)]
@@ -1236,6 +1525,274 @@ mod tests {
         for bad in [f32::NAN, f32::INFINITY] {
             assert_eq!(o.stand_top(p(bad, 1.0), 1.0), None);
             assert_eq!(o.ceiling(p(22.0, 0.0), BODY_RADIUS, bad), None);
+        }
+    }
+
+    /// A yard closed by a wall along z = 0 with a doorway 1.1 m wide in it, a
+    /// door in the doorway and stone over it.
+    fn door_yard() -> Obstacles {
+        Obstacles::from_prisms(&[
+            Prism::rect(-6.0, 0.0, -0.55, 0.3, 0.0, 3.0),
+            Prism::rect(0.55, 0.0, 6.0, 0.3, 0.0, 3.0),
+            deck(-0.55, 0.0, 0.55, 0.3, 2.3, 3.0),
+            Prism::door(-0.55, 0.0, 0.55, 0.3, 0.0, 2.3),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn a_shut_door_is_a_wall_and_an_open_one_is_not_there() {
+        let o = door_yard();
+        let foot = Span::on_foot(0.0);
+        let at = |x: f32, y: f32, z: f32| Vec3f { x, y, z };
+        let through = |o: &Obstacles| {
+            let mut at = p(0.0, -2.0);
+            for _ in 0..20 {
+                let r = o.resolve_at(at, p(at.x, at.z + 0.25), BODY_RADIUS, foot);
+                at = p(r.x, r.z);
+            }
+            at
+        };
+        // Shut: a body rests against it, no line of sight passes it, and its
+        // top is a floor like any solid's.
+        assert!(
+            (through(&o).z + BODY_RADIUS).abs() < 1e-3,
+            "held at its face"
+        );
+        assert!(o.sight_blocked(at(0.0, 1.2, -2.0), at(0.0, 1.2, 2.0)));
+        assert!(!o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, foot));
+        assert_eq!(
+            o.shut_door_between(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, foot),
+            Some(0)
+        );
+        assert_eq!(o.stand_top(p(0.0, 0.15), 2.5), Some(2.3));
+
+        assert!(o.set_open(0, true));
+        assert!(through(&o).z > 2.0, "open, it is walked through");
+        assert!(!o.sight_blocked(at(0.0, 1.2, -2.0), at(0.0, 1.2, 2.0)));
+        assert!(o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, foot));
+        assert_eq!(
+            o.shut_door_between(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, foot),
+            None
+        );
+        assert_eq!(o.stand_top(p(0.0, 0.15), 2.29), None, "nothing to stand on");
+        // The stone over it is where it was: a wall to a body at its height,
+        // a ceiling to one that jumps in the doorway.
+        assert!(!o.is_free_at(p(0.0, 0.15), BODY_RADIUS, Span::in_air(0.6)));
+        assert_eq!(o.ceiling(p(0.0, 0.15), BODY_RADIUS, 2.0), Some(2.3));
+
+        assert!(o.set_open(0, false));
+        assert!((through(&o).z + BODY_RADIUS).abs() < 1e-3, "shut again");
+    }
+
+    #[test]
+    fn asking_past_the_doors_opens_none_of_them() {
+        let o = door_yard();
+        let foot = Span::on_foot(0.0);
+        assert!(o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, foot.past_doors()));
+        assert!(!o.run_clear_at(p(3.0, -2.0), p(3.0, 2.0), BODY_RADIUS, foot.past_doors()));
+        assert!(!o.is_open(0));
+        assert!(!o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, foot));
+    }
+
+    #[test]
+    fn a_door_is_known_by_its_place_among_the_doors() {
+        let o = Obstacles::from_prisms(&[
+            Prism::rect(20.0, 0.0, 21.0, 1.0, 0.0, 3.0),
+            Prism::door(0.0, 0.0, 1.2, 0.3, 4.0, 6.3),
+            Prism::rect(30.0, 0.0, 31.0, 1.0, 0.0, 3.0),
+            Prism::door(10.0, 0.0, 10.3, 2.0, 0.0, 2.3),
+        ])
+        .unwrap();
+        assert_eq!(o.door_count(), 2);
+        let first = o.door(0).unwrap();
+        assert_eq!(first.middle.into_tuple(), (0.6, 4.0, 0.15));
+        assert_eq!(first.top, 6.3);
+        assert!(first.through.x.abs() < 1e-6 && first.through.z.abs() == 1.0);
+        let second = o.door(1).unwrap();
+        assert!(second.through.z.abs() < 1e-6 && second.through.x.abs() == 1.0);
+        assert!(o.door(2).is_none());
+        // Opening tells whether it changed anything, and an id no door has
+        // changes nothing.
+        assert!(o.set_open(1, true) && !o.set_open(1, true));
+        assert!(!o.set_open(2, true) && !o.is_open(2));
+        assert_eq!(o.open_doors(), vec![1]);
+        // The copy a world makes for itself has doors of its own.
+        let copy = o.clone();
+        assert!(copy.is_open(1));
+        copy.set_open(0, true);
+        copy.set_open(1, false);
+        assert_eq!((o.open_doors(), copy.open_doors()), (vec![1], vec![0]));
+    }
+
+    /// Where a leaf would touch a body: in the doorway, at its height, or on
+    /// the way through it.
+    #[test]
+    fn a_leaf_meets_a_body_in_its_doorway() {
+        let o = door_yard();
+        o.set_open(0, true);
+        let meets = |a: P2, b: P2, feet: f32| o.leaf_meets(0, a, b, feet, BODY_RADIUS);
+        let inside = p(0.0, 0.15);
+        assert!(meets(inside, inside, 0.0));
+        let beside = p(0.0, -0.39);
+        assert!(meets(beside, beside, 0.0), "its shoulder is in the way");
+        let clear = p(0.0, -0.41);
+        assert!(!meets(clear, clear, 0.0));
+        assert!(meets(clear, p(0.0, 0.5), 0.0), "walking in");
+        assert!(!meets(clear, p(0.0, -1.5), 0.0), "walking off");
+        // On the floor above, and in a cellar under it.
+        assert!(!meets(inside, inside, 2.6));
+        assert!(!meets(inside, inside, -2.1));
+        assert!(!o.leaf_meets(1, inside, inside, 0.0, BODY_RADIUS));
+    }
+
+    #[test]
+    fn a_door_that_is_not_a_whole_solid_is_refused_and_a_whole_one_is_read_back() {
+        for flags in [
+            FLAG_DOOR,
+            FLAG_DOOR | FLAG_WALK,
+            FLAG_DOOR | FLAG_WALK | FLAG_SIGHT,
+            16,
+        ] {
+            let mut odd = Prism::rect(0.0, 0.0, 1.0, 1.0, 0.0, 1.0);
+            odd.flags = flags;
+            assert!(Obstacles::from_prisms(&[odd.clone()]).is_err(), "{flags}");
+            assert!(Obstacles::parse(&Obstacles::encode(&[odd])).is_err());
+        }
+        let prisms = [
+            Prism::rect(5.0, 0.0, 6.0, 1.0, 0.0, 3.0),
+            Prism::door(0.0, 0.0, 1.2, 0.3, 0.0, 2.3),
+        ];
+        let read = Obstacles::parse(&Obstacles::encode(&prisms)).unwrap();
+        assert_eq!(read.door_count(), 1);
+        assert_eq!(read.prism(1).unwrap(), prisms[1]);
+        assert!(!read.is_open(0), "every door is shut to begin with");
+    }
+
+    /// A house of two rooms one behind the other, each 2.6 m by 2.4 m inside:
+    /// a door in its front, and a doorway against the east wall between them.
+    fn small_house(door: bool) -> Obstacles {
+        let mut prisms = vec![
+            Prism::rect(-1.6, 0.0, -1.3, 5.6, 0.0, 3.0),
+            Prism::rect(1.3, 0.0, 1.6, 5.6, 0.0, 3.0),
+            Prism::rect(-1.6, 5.3, 1.6, 5.6, 0.0, 3.0),
+            Prism::rect(-1.6, 0.0, -0.55, 0.3, 0.0, 3.0),
+            Prism::rect(0.55, 0.0, 1.6, 0.3, 0.0, 3.0),
+            Prism::rect(-1.3, 2.7, 0.2, 2.9, 0.0, 3.0),
+        ];
+        if door {
+            prisms.push(Prism::door(-0.55, 0.0, 0.55, 0.3, 0.0, 2.3));
+        } else {
+            // Walled up, front and middle.
+            prisms.push(Prism::rect(-0.55, 0.0, 0.55, 0.3, 0.0, 3.0));
+            prisms.push(Prism::rect(0.2, 2.7, 1.3, 2.9, 0.0, 3.0));
+        }
+        Obstacles::from_prisms(&prisms).unwrap()
+    }
+
+    /// A body put in a room stays in it: the room's shut door counts as a way
+    /// out, and so does a way out that no straight walk finds. Walled up, the
+    /// same room holds nobody.
+    #[test]
+    fn a_body_put_in_a_shut_room_stays_there() {
+        let ground = super::super::terrain::Terrain::flat(20, 20.0, 0.0);
+        let house = small_house(true);
+        let walled = small_house(false);
+        let mut wound = 0;
+        for (x, z) in [
+            (0.0, 1.5),
+            (-0.8, 0.75),
+            (-0.85, 3.4),
+            (-0.4, 4.1),
+            (-0.8, 4.8),
+        ] {
+            let asked = Vec3f { x, y: 0.0, z };
+            assert_eq!(
+                house.place(&ground, asked).into_tuple(),
+                asked.into_tuple(),
+                "moved out of its room"
+            );
+            let straight = CLEAR_SPOKES.iter().any(|(sx, sz)| {
+                let to = p(x + sx * ESCAPE_REACH, z + sz * ESCAPE_REACH);
+                let foot = Span::on_foot(0.0).past_doors();
+                let r = house.resolve_at(p(x, z), to, BODY_RADIUS, foot);
+                p(r.x, r.z).dist_to(p(x, z)) >= ESCAPE_NEED
+            });
+            wound += usize::from(!straight);
+            let put = walled.place(&ground, asked);
+            assert!(
+                put.x.abs() > 1.6 || !(0.0..=5.6).contains(&put.z),
+                "left in a walled-up room at {put:?}"
+            );
+        }
+        assert!(wound >= 1, "no spot here needed the winding search");
+    }
+
+    /// A gap too narrow for a body by a few centimetres is no way out, however
+    /// the winding search's grid lies across it.
+    #[test]
+    fn the_winding_way_out_never_slips_through_a_gap_too_narrow() {
+        for (gap, out) in [(0.78f32, false), (0.72, false), (1.1, true)] {
+            for turn in 0..12 {
+                // The house's front wall is two round posts `gap` apart, the
+                // whole house turned a little further each time.
+                let (sin, cos) = (turn as f32 * 0.131).sin_cos();
+                let at = |x: f32, z: f32| p(x * cos - z * sin, x * sin + z * cos);
+                let slab = |x0: f32, z0: f32, x1: f32, z1: f32| Prism {
+                    corners: vec![at(x0, z0), at(x1, z0), at(x1, z1), at(x0, z1)],
+                    ..Prism::rect(0.0, 0.0, 1.0, 1.0, 0.0, 3.0)
+                };
+                let o = Obstacles::from_prisms(&[
+                    slab(-1.6, 0.0, -1.3, 3.6),
+                    slab(1.3, 0.0, 1.6, 3.6),
+                    slab(-1.6, 3.3, 1.6, 3.6),
+                    slab(-1.6, 0.0, -gap * 0.5, 0.02),
+                    slab(gap * 0.5, 0.0, 1.6, 0.02),
+                ])
+                .unwrap();
+                assert_eq!(
+                    o.can_leave(at(-0.75, 2.75), BODY_RADIUS),
+                    out,
+                    "a gap of {gap} m, turned {turn}"
+                );
+            }
+        }
+    }
+
+    /// A body whose edge is in a wall is pushed off it on its own side, by no
+    /// more than its radius, however little room there is there; only one with
+    /// its middle in something is put elsewhere.
+    #[test]
+    fn a_graze_is_pushed_off_on_the_side_it_is_on() {
+        let o = small_house(true);
+        let foot = Span::on_foot(0.0);
+        // 5 cm into the west wall from inside the room.
+        let from = p(-1.3 + BODY_RADIUS - 0.05, 2.0);
+        let r = o.resolve_at(from, p(from.x - 0.1, from.z), BODY_RADIUS, foot);
+        assert!(r.deflected);
+        assert!((r.x - (-1.3 + BODY_RADIUS)).abs() < 1e-3 && (r.z - 2.0).abs() < 1e-4);
+        // The same from outside, at the same wall.
+        let from = p(-1.6 - BODY_RADIUS + 0.05, 2.0);
+        let r = o.resolve_at(from, p(from.x + 0.1, from.z), BODY_RADIUS, foot);
+        assert!((r.x - (-1.6 - BODY_RADIUS)).abs() < 1e-3);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(20261222);
+        let mut grazes = 0;
+        while grazes < 2000 {
+            let at = p(rng.gen_range(-2.2..2.2), rng.gen_range(-0.6..6.2));
+            if o.is_free_at(at, BODY_RADIUS, foot) {
+                continue;
+            }
+            let Some(off) = o.off_a_graze(at, BODY_RADIUS, foot) else {
+                continue;
+            };
+            grazes += 1;
+            assert!(o.is_free_at(off, BODY_RADIUS, foot));
+            let within = |q: P2| q.x.abs() < 1.45 && (0.15..5.45).contains(&q.z);
+            assert_eq!(
+                within(at),
+                within(off),
+                "{at:?} was put through a wall to {off:?}"
+            );
         }
     }
 
@@ -1780,11 +2337,41 @@ mod tests {
                         prism.top = snap(rng.gen_range(0.2..2.0));
                     }
                 }
+                // A door, and every other one stands open (`fixture_doors`).
+                2 if i % 2 == 0 => {
+                    prism.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND | FLAG_DOOR;
+                    prism.top = snap(prism.top.min(2.6));
+                }
                 _ => {}
             }
             prisms.push(prism);
         }
+        // North of all that, a house of two small rooms, one behind the
+        // other, with a shut door in the front and a doorway between, and
+        // beside it a closet with no way out at all.
+        for (x0, z0, x1, z1) in [
+            (-2.0, 44.0, -1.7, 51.0),
+            (1.7, 44.0, 2.0, 51.0),
+            (-2.0, 50.7, 2.0, 51.0),
+            (-2.0, 44.0, -0.55, 44.3),
+            (0.55, 44.0, 2.0, 44.3),
+            (-1.7, 47.4, 0.5, 47.6),
+            (8.0, 44.0, 8.2, 46.6),
+            (10.4, 44.0, 10.6, 46.6),
+            (8.0, 44.0, 10.6, 44.2),
+            (8.0, 46.4, 10.6, 46.6),
+        ] {
+            prisms.push(Prism::rect(x0, z0, x1, z1, 0.0, 3.0));
+        }
+        prisms.push(Prism::door(-0.55, 44.0, 0.55, 44.3, 0.0, 2.3));
         prisms
+    }
+
+    /// Every other door of the fixtures' scenery stands open.
+    fn open_fixture_doors(o: &Obstacles) {
+        for id in (0..o.door_count() as u16).step_by(2) {
+            o.set_open(id, true);
+        }
     }
 
     /// The rule's answers on a fixed set of cases, as text the client's
@@ -1797,17 +2384,21 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x0B57_AC1E);
         let prisms = fixture_prisms(&mut rng);
         let o = Obstacles::from_prisms(&prisms).unwrap();
+        assert!(o.door_count() >= 5, "{} doors", o.door_count());
+        open_fixture_doors(&o);
         let mut out = String::new();
         out.push_str(
             "# Written by `cargo test` (world/obstacles.rs, rule_fixtures); do not edit.\n\
              # Regenerate with PD_WRITE_FIXTURES=1 after a deliberate change to the rule.\n\
              # prism flags base top sight_scale n x z ...\n\
+             # door id open: how each door stands for every case below\n\
              # step from_x from_z to_x to_z radius -> x z deflected\n\
              # clear x z radius -> x z\n\
              # sight ax ay az bx by bz -> blocked\n\
              # stepat from_x from_z to_x to_z radius feet up -> x z deflected\n\
              # top x z max_y -> top (none: no floor)\n\
-             # ceiling x z radius above -> underside (none: nothing over)\n",
+             # ceiling x z radius above -> underside (none: nothing over)\n\
+             # leave x z radius feet up -> whether a body put there can walk away\n",
         );
         for q in &prisms {
             write!(
@@ -1824,6 +2415,9 @@ mod tests {
                 write!(out, " {:?} {:?}", c.x, c.z).unwrap();
             }
             out.push('\n');
+        }
+        for id in 0..o.door_count() as u16 {
+            writeln!(out, "door {id} {}", u8::from(o.is_open(id))).unwrap();
         }
         const NUDGE: f32 = 0.000_05;
         const SAME: f32 = 0.001;
@@ -1957,7 +2551,11 @@ mod tests {
                 _ => snap3(rng.gen_range(0.0..5.0)),
             };
             let up = if rng.gen_bool(0.5) { STEP_UP } else { 0.0 };
-            let span = Span { feet, up };
+            let span = Span {
+                feet,
+                up,
+                past_doors: false,
+            };
             let from = if rng.gen_bool(0.9) {
                 o.clear_of_at(start, BODY_RADIUS, span)
             } else {
@@ -1990,7 +2588,7 @@ mod tests {
                     BODY_RADIUS,
                     Span {
                         feet: feet + df,
-                        up,
+                        ..span
                     },
                 ))
             });
@@ -2061,6 +2659,40 @@ mod tests {
             )
             .unwrap();
             ceilings += 1;
+        }
+
+        // Whether a body put somewhere can walk away: mostly in the little
+        // house, whose front door is shut (a door counts as open here).
+        let mut leaves = 0;
+        while leaves < 150 {
+            let at = match leaves % 3 {
+                0 => p(rng.gen_range(-32.0..32.0), rng.gen_range(-32.0..32.0)),
+                1 => p(rng.gen_range(-1.3..1.3), rng.gen_range(44.6..50.4)),
+                _ => p(rng.gen_range(8.6..10.0), rng.gen_range(44.6..46.0)),
+            };
+            let span = Span::on_foot(0.0);
+            if !o.is_free_at(at, BODY_RADIUS, span) {
+                continue;
+            }
+            let leave = o.can_leave_at(at, BODY_RADIUS, span);
+            let steady = nudges.iter().all(|(nx, nz)| {
+                o.can_leave_at(p(at.x + nx, at.z + nz), BODY_RADIUS, span) == leave
+            });
+            if !steady {
+                continue;
+            }
+            writeln!(
+                out,
+                "leave {:?} {:?} {:?} {:?} {:?} -> {}",
+                at.x,
+                at.z,
+                BODY_RADIUS,
+                span.feet,
+                span.up,
+                u8::from(leave)
+            )
+            .unwrap();
+            leaves += 1;
         }
         out
     }

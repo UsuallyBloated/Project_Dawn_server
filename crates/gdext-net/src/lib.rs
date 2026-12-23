@@ -387,6 +387,17 @@ impl NetClient {
     #[signal]
     fn player_pose(id: i64, pose: GString);
 
+    /// PD_W0035 — a door opened or shut (its number is its place among the
+    /// obstacle file's doors, the same on both sides). Sent to everyone in
+    /// the world.
+    #[signal]
+    fn door_state(door: i64, open: bool);
+
+    /// PD_W0035 — on entering the world: the doors standing open. Every other
+    /// door is shut, whatever this client last heard.
+    #[signal]
+    fn door_states(open: PackedInt32Array);
+
     /// The memorized spell bar as the server holds it (index = gem, "" =
     /// empty); `seeded` false means the server holds none yet and the client
     /// may offer its own once. Client-authority audit fix 5.
@@ -1021,6 +1032,18 @@ impl NetClient {
     #[func]
     fn send_stop_song(&mut self) -> bool {
         self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::StopSong)
+    }
+
+    /// PD_W0035 — open or shut a door, by its number. The server checks the
+    /// reach, the life and the doorway, and answers with a `door_state` or a
+    /// line of chat that says why not.
+    #[func]
+    fn send_use_door(&mut self, door: i64, open: bool) -> bool {
+        // No such door, no message (door 0 would be worked instead).
+        let Ok(door) = u16::try_from(door) else {
+            return false;
+        };
+        self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::UseDoor { door, open })
     }
 
     /// Consider an NPC (by its npcs.toml id; "" for none) or a mob (by
@@ -2050,6 +2073,13 @@ enum Incoming {
         id: i64,
         pose: &'static str,
     },
+    DoorState {
+        door: i64,
+        open: bool,
+    },
+    DoorStates {
+        open: Vec<i32>,
+    },
     ChatMessage {
         speaker: String,
         channel: i64,
@@ -2954,6 +2984,16 @@ impl NetClient {
                         &[id.to_variant(), GString::from(pose).to_variant()],
                     );
                 }
+                Incoming::DoorState { door, open } => {
+                    self.base_mut()
+                        .emit_signal("door_state", &[door.to_variant(), open.to_variant()]);
+                }
+                Incoming::DoorStates { open } => {
+                    self.base_mut().emit_signal(
+                        "door_states",
+                        &[PackedInt32Array::from(open.as_slice()).to_variant()],
+                    );
+                }
                 Incoming::SkillProgressSnapshot {
                     weapon,
                     armor,
@@ -3478,6 +3518,13 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
         ServerWorldMsg::PlayerPose { id, pose } => Incoming::PlayerPose {
             id: id as i64,
             pose: pose.as_str(),
+        },
+        ServerWorldMsg::DoorState { door, open } => Incoming::DoorState {
+            door: i64::from(door),
+            open,
+        },
+        ServerWorldMsg::DoorStates { open } => Incoming::DoorStates {
+            open: open.into_iter().map(i32::from).collect(),
         },
         ServerWorldMsg::ChatMessage {
             speaker,

@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) fn run_enemy_ai(
     world: &mut WorldState,
-    _q: &mut Intents,
+    q: &mut Intents,
     now: Instant,
     dt: f32,
     in_world_recipients_now: &[ClientId],
@@ -332,6 +332,9 @@ pub(super) fn run_enemy_ai(
                 now,
                 terrain,
             );
+            // Held at a shut door it can open: opened by the door step below,
+            // this tick (tick/doors.rs).
+            q.mob_door_intents.extend(entity.held_at_door.take());
             // A wanderer (wandering wildlife). One that was idle and now
             // chases picked its target this tick (the idle scan's two paths
             // are the only way from Idle to Chase inside `tick_ai`; a charm

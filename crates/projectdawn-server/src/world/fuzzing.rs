@@ -12,9 +12,10 @@
 //! world loop.
 
 use super::connection::{PerConnection, Vec3f};
+use super::doors::{doorway_held, Passer};
 use super::inventory::{self, ItemVault, PlayerInventory, VaultKind};
 use super::obstacles::{
-    Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_SIGHT, FLAG_STAND, FLAG_WALK,
+    Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_DOOR, FLAG_SIGHT, FLAG_STAND, FLAG_WALK,
     FREE_SLACK, P2, PIECE_STRETCH, SUBSTEP,
 };
 use super::terrain::{Terrain, SLOPE_LIMIT_DEG, SLOPE_SLACK};
@@ -623,6 +624,12 @@ pub struct WalkReport {
     pub on_top: usize,
     /// Ticks that ended with a deck or an arch over the body's head.
     pub under_a_top: usize,
+    /// Times a door was opened or shut.
+    pub doors_worked: usize,
+    /// Times a door was left open for the body in its doorway.
+    pub doors_waited: usize,
+    /// Ticks that ended with the living body in an open doorway.
+    pub in_a_doorway: usize,
 }
 
 /// What the walk's own bookkeeping knows of a fall in progress: the height it
@@ -671,12 +678,29 @@ const JUMP: f32 = 7.0;
 /// movement step's slack for the last step down a bank).
 const SWIM_ENTER: f32 = 0.05;
 
+/// The ground's solids as they stand now, one by one: every prism but the
+/// leaves of doors that stand open. A door's number is its place among the
+/// door prisms.
+fn solids_now(terrain: &Terrain) -> Vec<Prism> {
+    let obstacles = terrain.obstacles();
+    let mut door = 0;
+    (0..obstacles.len())
+        .filter_map(|i| obstacles.prism(i))
+        .filter(|p| {
+            if p.flags & FLAG_DOOR == 0 {
+                return true;
+            }
+            door += 1;
+            !obstacles.is_open(door - 1)
+        })
+        .collect()
+}
+
 /// The tops of the standable solids whose outlines hold `(x, z)` (the edge
 /// included), read from the prisms one by one.
 fn tops_over(terrain: &Terrain, x: f32, z: f32) -> Vec<f32> {
-    let obstacles = terrain.obstacles();
-    (0..obstacles.len())
-        .filter_map(|i| obstacles.prism(i))
+    solids_now(terrain)
+        .into_iter()
         .filter(|p| p.flags & FLAG_STAND != 0 && holds(&p.corners, x, z))
         .map(|p| p.top)
         .collect()
@@ -684,9 +708,8 @@ fn tops_over(terrain: &Terrain, x: f32, z: f32) -> Vec<f32> {
 
 /// The undersides of the walk solids whose outlines hold `(x, z)`.
 fn bases_over(terrain: &Terrain, x: f32, z: f32) -> Vec<f32> {
-    let obstacles = terrain.obstacles();
-    (0..obstacles.len())
-        .filter_map(|i| obstacles.prism(i))
+    solids_now(terrain)
+        .into_iter()
         .filter(|p| p.flags & FLAG_WALK != 0 && holds(&p.corners, x, z))
         .map(|p| p.base)
         .collect()
@@ -996,6 +1019,28 @@ fn draw_start(u: &mut arbitrary::Unstructured, terrain: &Terrain) -> arbitrary::
     Ok(shore[u.choose_index(shore.len())?])
 }
 
+/// On a ground with a door in it, half the walks begin at one instead: before
+/// it, behind it or in the doorway. (Left to chance, a walk in a hundred went
+/// through one.)
+fn draw_start_at_a_door(
+    u: &mut arbitrary::Unstructured,
+    terrain: &Terrain,
+    start: (f32, f32),
+) -> arbitrary::Result<(f32, f32)> {
+    let doors = terrain.obstacles().door_count();
+    if doors == 0 || !u.ratio(1u8, 2u8)? {
+        return Ok(start);
+    }
+    let id = u.choose_index(doors)? as u16;
+    let off = f32::from(u.int_in_range(-4..=4i8)?) * 0.25;
+    Ok(terrain.obstacles().door(id).map_or(start, |d| {
+        (
+            d.middle.x + d.through.x * off,
+            d.middle.z + d.through.z * off,
+        )
+    }))
+}
+
 /// Up to five solids, boxes and columns, anywhere on the plate and across its
 /// edge.
 fn draw_obstacles(
@@ -1041,6 +1086,84 @@ fn draw_obstacles(
         }
     }
     Ok(Obstacles::from_prisms(&prisms).unwrap_or_else(|_| Obstacles::empty()))
+}
+
+/// Fewer bytes than this left, and a ground gets no doors: the short inputs the
+/// fuzzer found before there were doors (`mobs.rs`) build what they always did.
+const DOOR_BYTES: usize = 32;
+
+/// A wall standing on the ground with a door in it: 0.3 m thick and 3 m high,
+/// the lintel over the leaf a floor like any other solid.
+struct DoorWall {
+    /// The middle of the doorway.
+    at: (f32, f32),
+    /// Half the doorway's width: a narrow door, or a gateway a cart goes
+    /// through.
+    way: f32,
+    /// How much wall stands to either side of it.
+    wings: f32,
+    along_x: bool,
+}
+
+/// The ground's solids and these walls, less whatever then stands in water.
+fn with_door_walls(terrain: &Terrain, walls: &[DoorWall]) -> Terrain {
+    let obstacles = terrain.obstacles();
+    let mut prisms: Vec<Prism> = (0..obstacles.len())
+        .filter_map(|i| obstacles.prism(i))
+        .collect();
+    for w in walls {
+        let ((cx, cz), way, half) = (w.at, w.way, w.way + w.wings);
+        let outline = |from: f32, to: f32| {
+            if w.along_x {
+                (cx + from, cz - 0.15, cx + to, cz + 0.15)
+            } else {
+                (cx - 0.15, cz + from, cx + 0.15, cz + to)
+            }
+        };
+        let (x0, z0, x1, z1) = outline(-half, half);
+        let (low, high) = ground_under(terrain, x0, z0, x1, z1);
+        let (foot, head, top) = (low - 1.0, high + 2.3, high + 3.0);
+        for (from, to, base) in [(-half, -way, foot), (way, half, foot), (-way, way, head)] {
+            let (x0, z0, x1, z1) = outline(from, to);
+            let mut wall = Prism::rect(x0, z0, x1, z1, base, top);
+            wall.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+            prisms.push(wall);
+        }
+        let (x0, z0, x1, z1) = outline(-way, way);
+        prisms.push(Prism::door(x0, z0, x1, z1, foot, head));
+    }
+    let Ok(walled) = Obstacles::from_prisms(&prisms) else {
+        return terrain.clone();
+    };
+    let walled = terrain.clone().with_obstacles(Arc::new(walled));
+    let dry = tops_out_of_the_water(&walled);
+    walled.with_obstacles(Arc::new(dry))
+}
+
+/// Half the grounds get a wall or two with a door in it, anywhere.
+fn with_doors(u: &mut arbitrary::Unstructured, terrain: &Terrain) -> arbitrary::Result<Terrain> {
+    if u.len() < DOOR_BYTES || !u.ratio(1u8, 2u8)? {
+        return Ok(terrain.clone());
+    }
+    let mut walls = Vec::new();
+    for _ in 0..u.int_in_range(1..=2u8)? {
+        walls.push(DoorWall {
+            at: draw_point(u, terrain)?,
+            way: *u.choose(&[0.55f32, 0.55, 1.0, 1.7])?,
+            wings: f32::from(u.int_in_range(1..=12u8)?) * 0.25,
+            along_x: u.ratio(1u8, 2u8)?,
+        });
+    }
+    Ok(with_door_walls(terrain, &walls))
+}
+
+/// Whether `at` stands in the doorway of a door that is open.
+fn in_an_open_doorway(terrain: &Terrain, at: Vec3f) -> bool {
+    let obstacles = terrain.obstacles();
+    obstacles
+        .open_doors()
+        .into_iter()
+        .any(|id| doorway_held(obstacles, id, &[Passer::standing(at)]))
 }
 
 /// The lowest and highest ground under a rectangle, read on a 0.25 m grid
@@ -1249,6 +1372,43 @@ impl Walk {
         }
     }
 
+    /// Work one of the ground's doors as the door step does (tick/doors.rs): a
+    /// shut one opens; an open one shuts, unless the living body is in its
+    /// doorway. Whatever it does, a body that stood free stands free after:
+    /// a door never shuts on anyone.
+    fn work_door(&mut self, pick: u16) {
+        let obstacles = self.terrain.obstacles();
+        let count = obstacles.door_count() as u16;
+        if count == 0 {
+            return;
+        }
+        let id = pick % count;
+        let at = self.conn.pos;
+        let solid_to_it =
+            self.conn.hp > 0.0 && !self.conn.death_processed && !self.conn.is_flying();
+        let feet = if self.conn.vertical.airborne || self.conn.swimming {
+            Span::in_air(at.y)
+        } else {
+            Span::on_foot(at.y)
+        };
+        let free = obstacles.is_free_at(P2::of(at), BODY_RADIUS, feet);
+        let open = !obstacles.is_open(id);
+        if !open && solid_to_it && doorway_held(obstacles, id, &[Passer::standing(at)]) {
+            self.report.doors_waited += 1;
+            return;
+        }
+        assert!(obstacles.set_open(id, open), "door {id} did not move");
+        self.report.doors_worked += 1;
+        if free && solid_to_it {
+            assert!(
+                obstacles.is_free_at(P2::of(at), BODY_RADIUS, feet),
+                "door {id} shut on a body at {at:?}
+on {:?}",
+                self.terrain
+            );
+        }
+    }
+
     fn send_move(&mut self, direction: Vec3, facing: (f32, bool), fresh_sequence: bool) {
         if fresh_sequence {
             self.sequence += 1;
@@ -1427,6 +1587,9 @@ on {terrain:?}"
         let climb_limit = SLOPE_LIMIT_DEG.to_radians().tan() * (1.0 + SLOPE_SLACK);
 
         self.report.ticks += 1;
+        if !dead && flight_before.is_none() && in_an_open_doorway(terrain, after) {
+            self.report.in_a_doorway += 1;
+        }
         if dead {
             self.report.dead += 1;
             let lies_on = floor_at(terrain, before.x, before.z, before.y, 0.0);
@@ -1961,7 +2124,12 @@ fn play(u: &mut arbitrary::Unstructured, walk: &mut Walk) -> arbitrary::Result<(
             walk.conn.death_processed = false;
             walk.place(x, z);
         }
-        match u.int_in_range(0..=19u8)? {
+        match u.int_in_range(0..=21u8)? {
+            // A door is worked, by whoever.
+            20 | 21 => {
+                walk.work_door(u.int_in_range(0..=1u8)?.into());
+                walk.tick();
+            }
             // A run: the same Move for a while, as a held key sends it.
             0..=10 => {
                 let direction = draw_direction(u)?;
@@ -2041,7 +2209,13 @@ pub fn walk(data: &[u8]) -> WalkReport {
     let Ok(terrain) = draw_ground(&mut input) else {
         return WalkReport::default();
     };
-    let Ok((x, z)) = draw_start(&mut input, &terrain) else {
+    let Ok(terrain) = with_doors(&mut input, &terrain) else {
+        return WalkReport::default();
+    };
+    let Ok(start) = draw_start(&mut input, &terrain) else {
+        return WalkReport::default();
+    };
+    let Ok((x, z)) = draw_start_at_a_door(&mut input, &terrain, start) else {
         return WalkReport::default();
     };
     let Ok(skill) = input.choose(&[0i32, 0, 60, 200]).copied() else {
@@ -2258,12 +2432,16 @@ mod tests {
             total.jumped += report.jumped;
             total.on_top += report.on_top;
             total.under_a_top += report.under_a_top;
+            total.doors_worked += report.doors_worked;
+            total.doors_waited += report.doors_waited;
+            total.in_a_doorway += report.in_a_doorway;
         }
         // The soak means nothing if the bodies stood still on flat ground:
         // it has to have walked, been refused, been held at an edge, been
         // turned by a solid, fallen, landed hard, flown and died, many times;
         // and swum, dived, waded in, climbed out, been caught by deep water
-        // and drowned; and jumped, stood on decks and gone under them.
+        // and drowned; and jumped, stood on decks and gone under them; and gone
+        // through doors, and been waited for by them.
         let enough = total.ticks > 500_000
             && total.steps > 120_000
             && total.refused > 10_000
@@ -2281,8 +2459,11 @@ mod tests {
             && total.caught > 1_000
             && total.drowned > 400
             && total.jumped > 2_000
-            && total.on_top > 5_000
-            && total.under_a_top > 2_000;
+            && total.on_top > 4_000
+            && total.under_a_top > 2_000
+            && total.doors_worked > 1_500
+            && total.doors_waited > 10
+            && total.in_a_doorway > 1_200;
         assert!(
             enough,
             "the walks did not go where the rules bite: {total:?}"

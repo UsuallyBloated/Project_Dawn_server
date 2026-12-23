@@ -395,6 +395,8 @@ pub struct PerConnection {
     pub jump_taken: bool,
     /// When this player's last jump was relayed (`JUMP_RELAY_MIN_INTERVAL`).
     pub last_jump_relayed_at: Option<Instant>,
+    /// When this player last worked a door (`may_use_door`).
+    pub last_door_use: Option<Instant>,
     /// The `crouching` flag of the last accepted Move (PD_W0033). Read into
     /// the pose other players are told and into nothing else.
     pub crouching: bool,
@@ -821,6 +823,7 @@ impl PerConnection {
             jump_wanted: false,
             jump_taken: false,
             last_jump_relayed_at: None,
+            last_door_use: None,
             crouching: false,
             pose_told: protocol::world::Pose::Standing,
             pose_told_at: None,
@@ -1120,6 +1123,18 @@ impl PerConnection {
             .is_none_or(|t| now.duration_since(t) >= super::JUMP_RELAY_MIN_INTERVAL);
         if due {
             self.last_jump_relayed_at = Some(now);
+        }
+        due
+    }
+
+    /// Whether a door may be worked now, noted if so: at most one use every
+    /// [`super::doors::DOOR_USE_INTERVAL`].
+    pub fn may_use_door(&mut self, now: Instant) -> bool {
+        let due = self
+            .last_door_use
+            .is_none_or(|t| now.duration_since(t) >= super::doors::DOOR_USE_INTERVAL);
+        if due {
+            self.last_door_use = Some(now);
         }
         due
     }

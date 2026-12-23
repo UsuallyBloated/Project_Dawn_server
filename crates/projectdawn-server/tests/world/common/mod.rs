@@ -1100,6 +1100,14 @@ impl WorldClient {
         send_msg(&mut self.client, CHANNEL_SYSTEM, &msg);
     }
 
+    pub fn send_use_door(&mut self, door: u16, open: bool) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::UseDoor { door, open },
+        );
+    }
+
     pub fn send_stop_song(&mut self) {
         send_msg(&mut self.client, CHANNEL_SYSTEM, &ClientWorldMsg::StopSong);
     }
@@ -2518,4 +2526,79 @@ pub async fn ledger_mismatches(db_url: &str) -> Vec<projectdawn_server::db::Ledg
     projectdawn_server::db::ledger_mismatches(&pool)
         .await
         .expect("ledger check")
+}
+
+/// A plain account's character, standing at (x, z) when it enters.
+pub async fn player_at(h: &Harness, user: &str, x: f32, z: f32) -> (WorldClient, i64) {
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, user, &format!("{user}a"), "Human", "Warrior").await;
+    seed_position(&h.db_url, char_id, x, z).await;
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    c.pump_for(Duration::from_millis(300)).await;
+    (c, char_id)
+}
+
+/// A GM of `class` at `level`, standing at (x, z) when it enters (a dev spawn
+/// needs one).
+pub async fn gm_at(
+    h: &Harness,
+    user: &str,
+    class: &str,
+    level: i32,
+    x: f32,
+    z: f32,
+) -> (WorldClient, i64) {
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, user, &format!("{user}a"), "Human", class).await;
+    let pool = db::open(&h.db_url).await.expect("open pool");
+    db::set_account_gm(&pool, user, true)
+        .await
+        .expect("set is_gm");
+    if level > 1 {
+        set_char_level(&h.db_url, char_id, level).await;
+    }
+    seed_position(&h.db_url, char_id, x, z).await;
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    c.pump_for(Duration::from_millis(300)).await;
+    (c, char_id)
+}
+
+/// Hold `dir` for `ticks` Moves, whatever the server answers: what a client
+/// that ignores its own obstacles (or has none) sends. Returns every Position
+/// the server fanned for the character on the way, then parks it.
+pub async fn hold_direction(
+    c: &mut WorldClient,
+    seq: &mut u32,
+    char_id: i64,
+    dir: Vec3,
+    ticks: u32,
+) -> Vec<Vec3> {
+    let mut seen = Vec::new();
+    for tick in 0..ticks + 3 {
+        let d = if tick < ticks {
+            dir
+        } else {
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            }
+        };
+        c.send_move(*seq, d);
+        *seq += 1;
+        tick_one(&mut c.client, &mut c.transport);
+        while let Some(bytes) = c.client.receive_message(CHANNEL_POSITION) {
+            if let Ok((ServerWorldMsg::Position { id, pos, .. }, _)) =
+                bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
+            {
+                if id == char_id as u64 {
+                    seen.push(pos);
+                }
+            }
+        }
+        tokio::time::sleep(TICK_DT).await;
+    }
+    seen
 }

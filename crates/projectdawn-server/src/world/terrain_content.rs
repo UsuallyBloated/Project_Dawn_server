@@ -395,7 +395,7 @@ fn nobody_jumps_out_of_the_zone() {
     const LEDGE_MOST: usize = 8;
     let t = compiled()
         .clone()
-        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
     let walk = walk_from_town(&t);
     let mut server = renet::RenetServer::new(crate::world::connection_config());
     server.add_connection(1);
@@ -807,12 +807,12 @@ fn outline_gap(a: &[super::obstacles::P2], b: &[super::obstacles::P2]) -> f32 {
     best
 }
 
-/// Nobody climbs out of the zone over its scenery (`ways_up`).
+/// Nobody climbs out of the zone over its scenery (`ways_up`), every door open.
 #[test]
 fn nobody_climbs_out_of_the_zone() {
     let t = compiled()
         .clone()
-        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
     let (found, reached) = ways_up(&t);
     assert!(
         found.is_empty(),
@@ -1046,7 +1046,7 @@ fn nobody_is_put_out_of_the_zone() {
     use crate::world::obstacles::{FLAG_WALK, P2};
     let t = compiled()
         .clone()
-        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
     let walk = walk_from_town(&t);
     let obs = t.obstacles();
     let near_the_edge = |q: P2| {

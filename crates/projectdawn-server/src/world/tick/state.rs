@@ -132,6 +132,9 @@ pub(super) struct WorldState {
     /// The air each departed character left with (tick/breath.rs): leaving
     /// is no way to a fresh breath.
     pub(super) air_ledger: super::breath::AirLedger,
+    /// Since when each open door has stood open (tick/doors.rs). Which are
+    /// open the obstacles know themselves (`Obstacles::is_open`).
+    pub(super) open_since: HashMap<u16, Instant>,
 }
 
 // Track 6 sub-task 5 — group intents buffered for the
@@ -447,6 +450,10 @@ pub(super) struct Intents {
     pub(super) bank_store_item_intents: Vec<BankStoreItemI>,
     pub(super) bank_withdraw_item_intents: Vec<BankWithdrawItemI>,
     pub(super) bank_move_item_intents: Vec<BankMoveItemI>,
+    // PD_W0035 — doors worked this tick (tick/doors.rs): who, which, and
+    // whether it is to stand open; and the ones creatures are held at.
+    pub(super) use_door_intents: Vec<(ClientId, u16, bool)>,
+    pub(super) mob_door_intents: Vec<u16>,
     // EQ's eating emote for the people near anyone who eats or drinks this tick
     // (by hand in the consumable step, on their own at the regen step), fanned
     // once both steps have run.

@@ -48,6 +48,7 @@ mod buff_tick;
 mod camp;
 mod casting;
 mod death_sweep;
+mod doors;
 mod enemy_ai;
 mod fanout;
 mod grouping;
@@ -203,7 +204,14 @@ pub async fn run(
         seas = %terrain.waters().describe_seas(),
         "water"
     );
-    let terrain = Arc::new((*terrain).clone().with_obstacles(obstacles));
+    // A copy of the obstacles, not the shared one: which doors stand open is
+    // this world's own (`obstacles.rs`, `DoorSwitches`), and every door is
+    // shut when a world starts.
+    let terrain = Arc::new(
+        (*terrain)
+            .clone()
+            .with_obstacles(Arc::new((*obstacles).clone())),
+    );
     // Wandering wildlife (world/roam.rs): the roam map is the ground an
     // animal may stand on, flooded once from the settlements over this
     // server's own terrain. With `Config::roamers`
@@ -313,6 +321,7 @@ pub async fn run(
         terrain,
         roam_map,
         air_ledger: breath::AirLedger::new(),
+        open_since: HashMap::new(),
     };
 
     loop {
@@ -442,6 +451,8 @@ pub async fn run(
         looting::apply_loot_intents(&mut world, &mut q, now, &in_world_recipients_now).await;
 
         looting::expire_bags_and_corpses(&mut world, &mut q, now, &in_world_recipients_now).await;
+
+        doors::run_doors(&mut world, &mut q, now, &in_world_recipients_now);
 
         movement::run_movement(&mut world, &mut q, now, dt, &in_world_recipients_now);
 

@@ -12,6 +12,7 @@ mod common;
 
 mod admin;
 mod death;
+mod doors;
 mod durability;
 mod falls;
 mod flight;

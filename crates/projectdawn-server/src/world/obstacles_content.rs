@@ -10,7 +10,8 @@
 
 use super::connection::Vec3f;
 use super::obstacles::{
-    compiled, Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_STAND, P2, STEP_UP,
+    compiled, compiled_doors_open, Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_DOOR,
+    FLAG_STAND, FLAG_WALK, P2, STEP_UP,
 };
 use super::{npcs, safe_areas, terrain, zones};
 use std::collections::HashMap;
@@ -60,10 +61,12 @@ const SEAL_CELL: f32 = 0.1;
 const SEAL_MARGIN: f32 = 12.0;
 const SEAL_OUT: f32 = 3.0;
 
+/// The solids that stand in a body's way, less the doors: a shut door is a way
+/// through, since whoever is behind it can open it.
 fn walk_prisms(o: &Obstacles) -> Vec<Prism> {
     (0..o.len())
         .filter_map(|i| o.prism(i))
-        .filter(|p| p.flags & super::obstacles::FLAG_WALK != 0)
+        .filter(|p| p.flags & (FLAG_WALK | FLAG_DOOR) == FLAG_WALK)
         .collect()
 }
 
@@ -289,6 +292,7 @@ fn free_standing(o: &Obstacles, at: Vec3f) -> bool {
     o.is_free_at(xz(at), BODY_RADIUS, Span::on_foot(feet))
 }
 
+/// With every door shut, as the world begins: nobody stands in a doorway either.
 #[test]
 fn the_towns_people_and_every_arrival_point_stand_on_free_ground() {
     let o = compiled();
@@ -399,14 +403,17 @@ fn coldruns_four_gates_are_open_and_the_wall_beside_them_is_not() {
     }
 }
 
-/// The free ground a body reaches from `start` in steps of `cell`, kept
-/// inside `window` (x0, z0, x1, z1), with each of `plugs` (a gate's middle
-/// and whether its wall runs along x) stopped up: the first point reached
-/// that `escaped` calls out, or None. Two free points a cell apart have no
-/// solid between them: a solid is grown by the body's radius, so the
-/// thinnest wall bars a band wider than a cell.
+/// The free ground a body on foot (its feet at `ground`) reaches from `start`
+/// in steps of `cell`, kept inside `window` (x0, z0, x1, z1), with each of
+/// `plugs` (a gate's middle and whether its wall runs along x) stopped up: the
+/// first point reached that `escaped` calls out, or None. Two free points a
+/// cell apart have no solid between them: a solid is grown by the body's
+/// radius, so the thinnest wall bars a band wider than a cell. What hangs over
+/// a head is no wall: a tower with a door on either side of the town's wall
+/// is a way through it, floors overhead or none.
 fn seal_flood(
     o: &Obstacles,
+    ground: &dyn Fn(P2) -> f32,
     start: P2,
     window: (f32, f32, f32, f32),
     cell: f32,
@@ -428,7 +435,7 @@ fn seal_flood(
             along.abs() <= GATE_PLUG_HALF && across.abs() <= GATE_PLUG_DEPTH
         })
     };
-    let open = |p: P2| !plugged(p) && o.is_free(p, BODY_RADIUS);
+    let open = |p: P2| !plugged(p) && o.is_free_at(p, BODY_RADIUS, Span::on_foot(ground(p)));
     let mut seen = vec![false; (nx as usize + 1) * (nz as usize + 1)];
     let si = ((start.x - x0) / cell).round() as i32;
     let sj = ((start.z - z0) / cell).round() as i32;
@@ -467,11 +474,13 @@ fn seal_flood(
 /// past a wall's line, anywhere along the west, north and east walls
 /// (the fourth side is the harbour; the search stops at the line of the two
 /// sea towers). A run of wall that stops short of a tower, a gate tower set
-/// a body's width off its wall or a corner left open fails here; the gate
-/// test above tries one spot beside each gate.
+/// a body's width off its wall or a corner left open fails here, and so does
+/// a tower with doors both ways (every door stands open here); the gate test
+/// above tries one spot beside each gate.
 #[test]
 fn coldruns_walls_are_shut_everywhere_but_at_their_gates() {
-    let o = compiled();
+    let o = &*compiled_doors_open();
+    let ground = |p: P2| terrain::compiled().ground(p.x, p.z);
     let window = (
         COLDRUN_WEST - SEAL_MARGIN,
         COLDRUN_NORTH - SEAL_MARGIN,
@@ -490,10 +499,10 @@ fn coldruns_walls_are_shut_everywhere_but_at_their_gates() {
         .collect();
     // The search can get out at all: on a coarse grid, the gates open.
     assert!(
-        seal_flood(o, start, window, 0.4, &[], escaped).is_some(),
+        seal_flood(o, &ground, start, window, 0.4, &[], escaped).is_some(),
         "with its gates open a body walks out of Coldrun"
     );
-    let out = seal_flood(o, start, window, SEAL_CELL, &plugs, escaped);
+    let out = seal_flood(o, &ground, start, window, SEAL_CELL, &plugs, escaped);
     assert!(
         out.is_none(),
         "a way through Coldrun's walls that is no gate: a body reached {out:?}"
@@ -501,11 +510,13 @@ fn coldruns_walls_are_shut_everywhere_but_at_their_gates() {
 }
 
 /// The seal search finds a slit a body fits through and passes one it does
-/// not: a walled yard 40 m across with gates like the town's.
+/// not: a walled yard 40 m across with gates like the town's. A tower hollow
+/// all the way through, with a floor overhead, is a way out too.
 #[test]
 fn the_seal_search_finds_a_slit_in_a_wall_and_passes_one_too_narrow() {
     let half = 20.0;
     let (lo, hi) = (half - 0.5, half + 0.5);
+    let flat = |_: P2| 0.0;
     let yard = |slit: f32| {
         // Each wall in two runs either side of a 9 m gate; the east wall's
         // southern run is also broken by a slit `slit` wide at z = -12, clear
@@ -537,21 +548,36 @@ fn the_seal_search_finds_a_slit_in_a_wall_and_passes_one_too_narrow() {
     let out = |p: P2| p.x.abs() > half + 3.0 || p.z.abs() > half + 3.0;
     let start = P2::new(0.0, 0.0);
     assert!(
-        seal_flood(&yard(0.0), start, window, SEAL_CELL, &[], out).is_some(),
+        seal_flood(&yard(0.0), &flat, start, window, SEAL_CELL, &[], out).is_some(),
         "the yard's gates are open"
     );
     assert!(
-        seal_flood(&yard(0.0), start, window, SEAL_CELL, &plugs, out).is_none(),
+        seal_flood(&yard(0.0), &flat, start, window, SEAL_CELL, &plugs, out).is_none(),
         "a whole wall holds"
     );
     // A body is 0.8 m wide: a 1 m slit lets it out, a 0.7 m one does not.
     assert!(
-        seal_flood(&yard(1.0), start, window, SEAL_CELL, &plugs, out).is_some(),
+        seal_flood(&yard(1.0), &flat, start, window, SEAL_CELL, &plugs, out).is_some(),
         "a 1 m slit is a way out"
     );
     assert!(
-        seal_flood(&yard(0.7), start, window, SEAL_CELL, &plugs, out).is_none(),
+        seal_flood(&yard(0.7), &flat, start, window, SEAL_CELL, &plugs, out).is_none(),
         "a 0.7 m slit holds a body"
+    );
+    // The 1 m slit under a floor 2.6 m up, as a tower's two doorways are.
+    let roofed = |slit: f32| {
+        let o = yard(slit);
+        let mut prisms: Vec<Prism> = (0..o.len()).filter_map(|i| o.prism(i)).collect();
+        prisms.push(Prism::rect(lo - 2.0, -14.0, hi + 2.0, -10.0, 2.6, 2.9));
+        Obstacles::from_prisms(&prisms).unwrap()
+    };
+    assert!(
+        seal_flood(&roofed(1.0), &flat, start, window, SEAL_CELL, &plugs, out).is_some(),
+        "a floor overhead hid a way out"
+    );
+    assert!(
+        seal_flood(&roofed(0.0), &flat, start, window, SEAL_CELL, &plugs, out).is_none(),
+        "a floor overhead is no way out"
     );
 }
 
@@ -565,7 +591,7 @@ fn the_seal_search_finds_a_slit_in_a_wall_and_passes_one_too_narrow() {
 fn every_one_of_the_towns_people_is_walked_to_from_the_arrival_point_and_back() {
     let t = terrain::compiled()
         .clone()
-        .with_obstacles(std::sync::Arc::clone(compiled()));
+        .with_obstacles(compiled_doors_open());
     let window = (
         COLDRUN_WEST - 4.0,
         COLDRUN_NORTH - 4.0,

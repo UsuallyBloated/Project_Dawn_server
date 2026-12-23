@@ -179,6 +179,7 @@ fn route_outcome(
         bank_store_item_intents,
         bank_withdraw_item_intents,
         bank_move_item_intents,
+        use_door_intents,
         ..
     } = q;
     match outcome {
@@ -549,6 +550,9 @@ fn route_outcome(
                 inner_slot,
                 to_cursor,
             });
+        }
+        Outcome::UseDoorIntent { user, door, open } => {
+            use_door_intents.push((user, door, open));
         }
         Outcome::GroupInviteIntent {
             inviter,

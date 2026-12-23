@@ -220,7 +220,16 @@ use serde::{Deserialize, Serialize};
 /// change raises the minimum client anyway. (The vehicles branch also took
 /// PD_W0034 for its own messages; whichever of the two merges second takes
 /// PD_W0035.)
-pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3334; // "PD_W0034"
+///
+/// PD_W0035: doors (the client repo's docs/design/interiors_and_doors.md).
+/// `UseDoor` is appended to `ClientWorldMsg`: open a door, or shut it.
+/// `DoorState` and `DoorStates` are appended to `ServerWorldMsg`: one
+/// door's change to everyone in the world, and the doors standing open to a
+/// player entering it. A door is named by its id, its place among the door
+/// solids of the obstacle file both sides compile in or load, so the two
+/// files must be the same bytes, which the raised minimum client sees to.
+/// (The vehicles branch, which meant to take this number, takes the next.)
+pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3335; // "PD_W0035"
 
 pub type EntityId = u64;
 
@@ -1230,6 +1239,16 @@ pub enum ClientWorldMsg {
         inner_slot: Option<u32>,
         to_cursor: bool,
     },
+    /// PD_W0035 — work a door: `open` is how the player wants it, so two
+    /// people who open the same door at once do not shut it again. The server
+    /// decides (alive, within reach of it with no wall between, nobody
+    /// standing in the doorway when it is to shut) and answers with a
+    /// `DoorState` to everyone, or a line saying why not. A door already so,
+    /// or an id that names no door, is left alone.
+    UseDoor {
+        door: u16,
+        open: bool,
+    },
 }
 
 // ─── Server → Client ─────────────────────────────────────────────────────
@@ -1890,6 +1909,19 @@ pub enum ServerWorldMsg {
     PlayerPose {
         id: EntityId,
         pose: Pose,
+    },
+    /// PD_W0035 — a door has opened or shut, whoever or whatever worked it
+    /// (a player, a mob, its own ten seconds running out): to every player
+    /// in the world.
+    DoorState {
+        door: u16,
+        open: bool,
+    },
+    /// PD_W0035 — every door standing open, to a player entering the world;
+    /// all the others are shut. Sent when none is open too, so a client
+    /// coming back after a drop forgets the ones it knew.
+    DoorStates {
+        open: Vec<u16>,
     },
 }
 

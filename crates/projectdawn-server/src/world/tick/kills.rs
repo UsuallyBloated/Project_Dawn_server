@@ -602,4 +602,39 @@ mod tests {
         assert_eq!(mob.threat[&hurt_it], 12.0);
         assert!(mob.threat[&rooted_it] > 0.0);
     }
+
+    /// A spell that does no damage is resented, and is no part of the kill:
+    /// nothing it leaves on the mob can answer for who killed it. One that
+    /// does some is both.
+    #[test]
+    fn a_spell_of_no_damage_is_no_credit_for_a_kill() {
+        let caster: EntityId = 1;
+        for (name, credit) in [("Slow", false), ("Smite", true)] {
+            let spell = spells::lookup(name).expect("the spell");
+            assert_eq!(spell.base_damage > 0.0, credit, "{name}");
+            let now = Instant::now();
+            let template = crate::world::pet_templates::lookup("skeleton").expect("a template");
+            let mut mob = Entity::from_spawn(0, Vec3f::ZERO, template, now);
+            (mob.hp, mob.max_hp) = (5_000.0, 5_000.0);
+            let id = mob.id;
+            let mut enemies = HashMap::from([(id, mob)]);
+            assert!(apply_spell_damage_to_enemy(
+                &mut RenetServer::new(crate::world::connection_config()),
+                &[],
+                &mut HashMap::new(),
+                &mut enemies,
+                &mut HashMap::new(),
+                &mut AoiGrid::default(),
+                &groups::GroupManager::new(),
+                caster,
+                id,
+                spell,
+                DamageType::Holy,
+                now,
+            ));
+            let mob = &enemies[&id];
+            assert!(mob.threat[&caster] >= 1.0, "{name}: {:?}", mob.threat);
+            assert_eq!(mob.aggro.contains_key(&caster), credit, "{name}");
+        }
+    }
 }

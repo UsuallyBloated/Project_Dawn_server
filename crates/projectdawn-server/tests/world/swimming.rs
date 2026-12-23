@@ -267,6 +267,26 @@ async fn a_diver_runs_out_of_air_and_drowns() {
         "the first hit comes no sooner than two seconds after thirty seconds of air: {since} s"
     );
     let first_hit = Instant::now();
+    // The water struck no blow: hurt by it a moment ago, the diver is in no fight, and a
+    // Board is answered about the vehicle it names (here a made-up one). Drowning counted
+    // as a fight for ten seconds, so a swimmer out of air was refused the boat beside
+    // them and drowned there.
+    const NOTHING: &str = "There is nothing in reach to board.";
+    const IN_A_FIGHT: &str = "You cannot board in the middle of a fight.";
+    c.send_board(
+        protocol::world::VEHICLE_ID_BASE + 987_654,
+        protocol::world::ANY_SEAT,
+    );
+    let answer = c
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(1), |m| {
+            matches!(m, ServerWorldMsg::ChatMessage { text, .. }
+                if text == NOTHING || text == IN_A_FIGHT)
+        })
+        .await;
+    assert!(
+        matches!(&answer, Some(ServerWorldMsg::ChatMessage { text, .. }) if text == NOTHING),
+        "drowning is no fight: {answer:?}"
+    );
     assert!(
         wait_alive(&mut c, Duration::from_secs(12), |m| drowning_line(
             m,

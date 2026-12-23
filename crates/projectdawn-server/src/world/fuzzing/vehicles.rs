@@ -43,8 +43,10 @@
 //!   and the zone's; it moved no further than its kind's speed, turned no
 //!   more than its kind's turn rate, and climbed no more than its speed and
 //!   the ground allow; no part of its hull's inner half crossed a solid on
-//!   the way; with nobody at the helm, or a driver the server has not heard
-//!   from, it did not move;
+//!   the way; with a driver the server has not heard from it did not move,
+//!   and with nobody at the helm it did not move but to come to rest: an air
+//!   vehicle nobody flies, low over its floor, is on it wherever its hull
+//!   may be there;
 //! * a boat lies afloat by the soak's own reading: water a swimmer reaches
 //!   under its middle and every point its hull is read at, at least its
 //!   draft deep and no steeper than a boat rides, no step in the water under
@@ -300,6 +302,10 @@ pub struct VoyageReport {
     pub carried: u64,
     /// Ticks a vehicle was too high to get off.
     pub high: u64,
+    /// Ticks an air vehicle nobody flew came to rest on the floor under it,
+    /// and ticks one hung low over a floor its hull may not be on.
+    pub came_to_rest: u64,
+    pub hung_low: u64,
     /// Ticks one of the soak's own kinds moved.
     pub long_hulls: u64,
     /// Ticks a vehicle was over water.
@@ -390,6 +396,8 @@ impl VoyageReport {
         self.held += o.held;
         self.carried += o.carried;
         self.high += o.high;
+        self.came_to_rest += o.came_to_rest;
+        self.hung_low += o.hung_low;
         self.long_hulls += o.long_hulls;
         self.over_water += o.over_water;
         self.ported_off += o.ported_off;
@@ -2237,6 +2245,30 @@ impl Voyage {
             if !boat && pose.pos.y - floor > VEHICLE_LAND_HEIGHT {
                 self.report.high += 1;
             }
+            // Nobody at the helm of an air vehicle low over its floor: it is
+            // on it, or its hull may not be there. (Judged clear of both
+            // thresholds: the server reads the floor its own way.)
+            let over = pose.pos.y - floor;
+            if !boat
+                && vehicle.helm().is_none()
+                && over > 2.0 * EPS
+                && over <= VEHICLE_LAND_HEIGHT - EPS
+            {
+                let rest = Pose {
+                    pos: Vec3f {
+                        y: floor,
+                        ..pose.pos
+                    },
+                    ..pose
+                };
+                assert!(
+                    !rules::air_pose_ok(terrain, kind, rest),
+                    "vehicle {vid} hangs {over:.2} m over its floor with nobody at its helm, \
+                     where it could rest, {}",
+                    self.what()
+                );
+                self.report.hung_low += 1;
+            }
             if !boat && terrain.water_level(pose.pos.x, pose.pos.z).is_some() {
                 self.report.over_water += 1;
             }
@@ -2267,12 +2299,29 @@ impl Voyage {
             }
             let flat =
                 ((pose.pos.x - from.pos.x).powi(2) + (pose.pos.z - from.pos.z).powi(2)).sqrt();
+            // Nobody flies it: it lies or hangs where it was left, but for
+            // an air vehicle low over its floor coming to rest on it,
+            // straight down (which is no flight: its speed does not bound
+            // it).
+            let came_to_rest = driver.is_none()
+                && !boat
+                && (pose.pos.x - from.pos.x).abs() <= 1e-6
+                && (pose.pos.z - from.pos.z).abs() <= 1e-6
+                && (pose.yaw - from.yaw).abs() <= 1e-6
+                && pose.pos.y < from.pos.y
+                && from.pos.y - floor_under(terrain, kind, from) <= VEHICLE_LAND_HEIGHT + EPS
+                && (pose.pos.y - floor).abs() <= EPS;
             match driver {
-                None => assert!(
-                    !moved,
-                    "vehicle {vid} moved with nobody at its helm, from {from:?}, {}",
-                    self.what()
-                ),
+                None => {
+                    assert!(
+                        !moved || came_to_rest,
+                        "vehicle {vid} moved with nobody at its helm, from {from:?}, {}",
+                        self.what()
+                    );
+                    if came_to_rest {
+                        self.report.came_to_rest += 1;
+                    }
+                }
                 Some((_, d)) if !d.fresh && boat => {
                     // Not rowed: the current alone carries it, and it does
                     // not turn.
@@ -2377,7 +2426,7 @@ impl Voyage {
                 );
             } else {
                 assert!(
-                    rise <= reach + RISE + EPS && rise >= -reach - EPS,
+                    rise <= reach + RISE + EPS && (rise >= -reach - EPS || came_to_rest),
                     "vehicle {vid} rose {rise:.3} m in a tick; its speed allows {reach:.3}, {}",
                     self.what()
                 );
@@ -2566,10 +2615,7 @@ impl Voyage {
                     let was = mid_c
                         .get(&cid)
                         .filter(|c| c.aboard == Some((a.vehicle, ON_DECK)));
-                    let who = WHO
-                        .iter()
-                        .position(|w| *w == cid)
-                        .expect("everyone in the soak is one of its players");
+                    let who = idx(cid);
                     if was.and_then(|c| c.deck).is_none() {
                         self.left_at[who] = None;
                     }
@@ -4019,6 +4065,7 @@ mod tests {
             && total.held > 4_000
             && total.carried > 40
             && total.high > 7_000
+            && total.came_to_rest > 5
             && total.long_hulls > 1_500
             && total.over_water > 450
             && total.ported_off > 110

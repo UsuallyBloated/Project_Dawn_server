@@ -29,7 +29,7 @@ use super::connection::Vec3f;
 use super::decks::{Deck, RawDeck};
 use super::obstacles::{Span, BODY_HEIGHT, BODY_RADIUS, P2};
 use super::terrain::Terrain;
-use super::{aoi, FLY_CEILING, TICK_DT, VEHICLE_MAX_HEIGHT};
+use super::{aoi, FLY_CEILING, TICK_DT, VEHICLE_LAND_HEIGHT, VEHICLE_MAX_HEIGHT};
 use protocol::world::EntityId;
 use renet::ClientId;
 use serde::Deserialize;
@@ -514,6 +514,41 @@ pub fn air_pose_ok(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> bool {
         && hull_clear_of_solids(terrain, kind, pose)
 }
 
+/// No nearer the floor under its hull than this, an air vehicle is on it.
+const AT_REST: f32 = 1e-3;
+
+/// Where an air vehicle nobody flies comes to rest, when it does: straight
+/// down onto the floor under its hull, from no higher than a vehicle lands
+/// from (`VEHICLE_LAND_HEIGHT`) and when its hull may be there. Higher, it
+/// hangs where it was left (a driver who gets up to walk the deck drops
+/// nobody out of the sky), and so it does over a thing its hull cannot come
+/// down onto. A boat lies where it is.
+///
+/// One rule for every way a helm empties. (Only a driver who stepped
+/// straight down from the helm used to settle it: one who took another seat
+/// or the deck first, and got off from there, left the vehicle hanging up
+/// to three metres up for as long as it stands empty, out of reach of some
+/// who would board it; the review of 2026-12-22.)
+pub fn rest_pose(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<Pose> {
+    if kind.medium != Medium::Air {
+        return None;
+    }
+    let floor = hull_floor(terrain, kind, pose);
+    let over = pose.pos.y - floor;
+    // (Keep-only-when-low: a height that is no number is not.)
+    if !(over > AT_REST && over <= VEHICLE_LAND_HEIGHT) {
+        return None;
+    }
+    let rest = Pose {
+        pos: Vec3f {
+            y: floor,
+            ..pose.pos
+        },
+        ..pose
+    };
+    air_pose_ok(terrain, kind, rest).then_some(rest)
+}
+
 /// The floor at a point with nothing that stands on the ground counted: the
 /// ground or, over water, the surface (an air vehicle skims a lake). No hull
 /// is ever under it; a top over a hull's base is a solid in its way, which
@@ -957,7 +992,8 @@ pub fn set_down_spot(terrain: &Terrain, medium: Medium, x: f32, z: f32) -> Optio
 /// the vehicle's medium (`set_down_spot`) from which the vehicle could be
 /// boarded (so a gangway leads through no wall and onto no ledge out of
 /// reach), else under the vehicle's middle, which is where everyone leaves a
-/// vehicle that has no deck.
+/// vehicle that has no deck: for an air vehicle, when that is no further
+/// under its hull than a vehicle lands from (`under_the_hull`).
 pub fn way_off(terrain: &Terrain, kind: &VehicleKind, pose: Pose, from: P2) -> Option<Vec3f> {
     let gangways = kind
         .deck
@@ -971,7 +1007,24 @@ pub fn way_off(terrain: &Terrain, kind: &VehicleKind, pose: Pose, from: P2) -> O
             set_down_spot(terrain, kind.medium, x, z)
                 .filter(|spot| in_boarding_reach(terrain, kind, pose, *spot))
         })
-        .or_else(|| set_down_spot(terrain, kind.medium, pose.pos.x, pose.pos.z))
+        .or_else(|| under_the_hull(terrain, kind, pose))
+}
+
+/// The spot under a vehicle's middle a body leaving it may be set down on,
+/// when there is one: a spot of its medium (`set_down_spot`) and, for an air
+/// vehicle, no further under the hull's base than a vehicle lands from
+/// (`VEHICLE_LAND_HEIGHT`).
+///
+/// How low a vehicle is, is read under the highest ground its hull is over
+/// (`hull_floor`), which is what it would come to rest on. A long hull with
+/// its bow over a cliff's top is low there, with its middle over the valley:
+/// getting off was a body set down on the valley's floor at no cost, a free
+/// way down any height, and so was putting the vehicle away with everyone
+/// aboard (the review of 2026-12-22).
+pub fn under_the_hull(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<Vec3f> {
+    set_down_spot(terrain, kind.medium, pose.pos.x, pose.pos.z).filter(|spot| {
+        kind.medium != Medium::Air || pose.pos.y - spot.y <= VEHICLE_LAND_HEIGHT + 1e-3
+    })
 }
 
 /// Whether a body at `at` is near enough to a vehicle at `pose` to go aboard
@@ -1109,6 +1162,10 @@ pub struct Vehicle {
     pub driver_ack: u32,
     /// How fast it moved over the last tick, m/s.
     pub speed_now: f32,
+    /// Whether someone has been at the helm since the vehicle was last looked
+    /// at for coming to rest (`rest_pose`). The look is taken once, when the
+    /// helm empties: nothing but a driver moves a vehicle.
+    pub flown: bool,
     /// Since when nobody has been aboard.
     pub empty_since: Option<Instant>,
     /// The AOI cell of `pose`: who can see the vehicle, and the cell of
@@ -1182,6 +1239,121 @@ pub(crate) mod tests {
 
     pub(crate) fn rowboat() -> &'static VehicleKind {
         kind("rowboat").expect("the rowboat is in the table")
+    }
+
+    /// An air vehicle nobody flies comes to rest on the floor under its hull
+    /// from as high as a vehicle lands from, straight down, and from no
+    /// higher: over that it hangs where it was left, and so it does over a
+    /// thing its hull cannot come down onto. A boat lies where it is.
+    #[test]
+    fn an_air_vehicle_nobody_flies_comes_to_rest_from_low_and_no_higher() {
+        let open = Terrain::flat(40, 10.0, 0.0);
+        let ship = kind("airship").expect("the airship ships");
+        for kind in [griffon(), gyrocopter(), ship] {
+            for up in [0.4, 1.5, VEHICLE_LAND_HEIGHT] {
+                let rest = rest_pose(&open, kind, at(3.0, up, -4.0, 0.7))
+                    .unwrap_or_else(|| panic!("the {} hangs {up} m up", kind.id));
+                assert!(
+                    rest.pos.y.abs() < 1e-3
+                        && rest.pos.x == 3.0
+                        && rest.pos.z == -4.0
+                        && rest.yaw == 0.7,
+                    "the {} came to rest at {rest:?}",
+                    kind.id
+                );
+                assert!(
+                    rest_pose(&open, kind, rest).is_none(),
+                    "at rest, the {} stays",
+                    kind.id
+                );
+            }
+            for up in [VEHICLE_LAND_HEIGHT + 0.01, 10.0, 80.0, f32::NAN] {
+                assert!(
+                    rest_pose(&open, kind, at(3.0, up, -4.0, 0.7)).is_none(),
+                    "the {} dropped out of the sky from {up} m",
+                    kind.id
+                );
+            }
+        }
+        // A crate under the gyrocopter's hull, between the points its floor
+        // is read at: the ground is her floor, and she may not be on it.
+        let yard = flat_with(&[floor_prism(0.25, 0.25, 0.55, 0.55, 0.0, 1.0)]);
+        let over = at(0.0, 2.0, 0.0, 0.0);
+        assert!(
+            hull_floor(&yard, gyrocopter(), over).abs() < 1e-3
+                && air_pose_ok(&yard, gyrocopter(), over),
+            "she hangs over the yard, the ground her floor"
+        );
+        assert!(
+            rest_pose(&yard, gyrocopter(), over).is_none(),
+            "she came down onto a crate"
+        );
+        // A boat is on its water.
+        assert!(rest_pose(&open, rowboat(), at(3.0, 1.0, -4.0, 0.0)).is_none());
+    }
+
+    /// A valley with a cliff 40 m high along its north side (ground 2 m
+    /// cells, the top north of z = -10, the foot at z = -8).
+    pub(crate) fn cliff() -> Terrain {
+        let (n, cell) = (40usize, 2.0f32);
+        let mut heights = Vec::with_capacity((n + 1) * (n + 1));
+        for iz in 0..=n {
+            for _ix in 0..=n {
+                let z = -40.0 + iz as f32 * cell;
+                heights.push(if z <= -10.0 { 40.0 } else { 0.0 });
+            }
+        }
+        // (A terrain's origin is the middle of its grid.)
+        Terrain::from_heights(n, cell, [0.0; 3], 0.0, heights).expect("a cliff")
+    }
+
+    /// Getting off an air vehicle is getting off near the ground. The spot
+    /// under its middle is no way off when it is further under the hull than a
+    /// vehicle lands from, however low the hull is over what its bow is over.
+    #[test]
+    fn nobody_steps_off_a_hull_onto_ground_far_below_it() {
+        let terrain = cliff();
+        let ship = kind("airship").expect("the airship ships");
+        // Her bow over the cliff's top, her middle over the valley.
+        let over_the_edge = Pose {
+            pos: V(0.0, 40.0, -3.0),
+            yaw: 0.0,
+        };
+        assert!(
+            (hull_floor(&terrain, ship, over_the_edge) - 40.0).abs() < 1e-3,
+            "she is low over the cliff's top"
+        );
+        assert!(
+            landing_spot(&terrain, 0.0, -3.0).is_some_and(|s| s.y.abs() < 1e-3),
+            "and the valley's floor is under her middle"
+        );
+        let deck = P2::new(0.0, 0.0);
+        assert!(
+            way_off(&terrain, ship, over_the_edge, deck).is_none(),
+            "a way off, 40 m down"
+        );
+        assert!(under_the_hull(&terrain, ship, over_the_edge).is_none());
+        // Come down into the valley, the same spot is the way off, from on
+        // the ground and from as high as a vehicle lands from.
+        for up in [0.0, VEHICLE_LAND_HEIGHT] {
+            let landed = Pose {
+                pos: V(0.0, up, 20.0),
+                yaw: 0.0,
+            };
+            assert!(
+                way_off(&terrain, ship, landed, deck).is_some_and(|s| s.y.abs() < 1e-3),
+                "no way off {up} m over the valley's floor"
+            );
+        }
+        // A boat is on the water it floats on: nothing to hold it to.
+        let afloat = Pose {
+            pos: V(0.0, 5.0, 20.0),
+            yaw: 0.0,
+        };
+        assert_eq!(
+            under_the_hull(&terrain, rowboat(), afloat).is_some(),
+            set_down_spot(&terrain, Medium::Water, 0.0, 20.0).is_some()
+        );
     }
 
     /// A long, tall test hull: three circles in a row (the bow 3 m ahead of

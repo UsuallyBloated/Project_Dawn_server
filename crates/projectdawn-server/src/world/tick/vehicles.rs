@@ -211,7 +211,8 @@ fn is_hunted(enemies: &HashMap<EntityId, Entity>, cid: ClientId) -> bool {
 /// Why this player may not take a seat (or summon a vehicle) now, whatever
 /// the vehicle, if they may not: dead, flying, in a fight (a blow dealt or
 /// taken, or a hostile spell cast, inside `VEHICLE_COMBAT_LOCKOUT`, or a mob
-/// that hunts them, `hunted`), falling, unable to move, or inside the
+/// that hunts them, `hunted`; a fall and drowning are no blow), falling,
+/// unable to move, or inside the
 /// `VEHICLE_CHANGE_COOLDOWN` of their last seat change. (A swimmer is refused
 /// by everything but a boat: `water_refusal`, asked once the vehicle is
 /// known.)
@@ -228,7 +229,7 @@ pub(in crate::world) fn board_refusal(
     } else if conn.is_flying() {
         Some(handlers::FLYING_REFUSAL)
     } else if hunted
-        || recent(conn.last_damaged_at, VEHICLE_COMBAT_LOCKOUT)
+        || recent(conn.last_struck_at, VEHICLE_COMBAT_LOCKOUT)
         || recent(conn.last_attack_at, VEHICLE_COMBAT_LOCKOUT)
         || recent(conn.last_hostile_cast_at, VEHICLE_COMBAT_LOCKOUT)
     {
@@ -362,6 +363,27 @@ fn take_place(
     conn.last_attacked_enemy = None;
     conn.last_attacked_at = None;
     conn.vehicle_changed_at = Some(now);
+    // A spell being cast ends where its caster goes aboard. Nothing is cast
+    // from a seat or a deck; a bar begun on the ground ran on in one all the
+    // same, where no blow reaches its caster to break it, and was let go the
+    // moment they stepped off (the review of 2026-12-22). Nothing was taken
+    // for it (a cast pays at its release). Stamped as an interrupt is, so a
+    // release of this bar is refused whenever it comes; the caster and
+    // everyone who drew the bar are told it is over.
+    if !conn.cast_spell_name.is_empty() || conn.cast_set_at.is_some() {
+        conn.cast_spell_name.clear();
+        conn.cast_total_duration = 0.0;
+        conn.cast_set_at = None;
+        conn.cast_interrupted_at = Some(now);
+        let caster = conn.char_id as u64;
+        handlers::fan_out_cast_fail(
+            server,
+            in_world,
+            caster,
+            handlers::ABOARD_REFUSAL.to_string(),
+        );
+        handlers::fan_out_mana_update(server, &[cid], caster, conn.mp, conn.max_mp);
+    }
     // Going aboard is a move: it ends a hide or a feign death.
     if buffs::end_on_move(&mut conn.active_buffs) {
         handlers::fan_out_buff_snapshot(server, in_world, conn);
@@ -375,7 +397,20 @@ pub(in crate::world) fn apply_vehicle_requests(
     in_world: &[ClientId],
 ) {
     let mut boarded: Vec<ClientId> = Vec::new();
+    // One request a player a tick, the first they sent. An honest client asks
+    // once a click. Unlimited, a client that packed a thousand deeds into one
+    // tick had a thousand places looked for in it, and every refusal sent.
+    let mut asked: Vec<ClientId> = Vec::new();
     for request in requests {
+        let by = match &request {
+            VehicleRequest::UseDeed { cid, .. }
+            | VehicleRequest::Board { cid, .. }
+            | VehicleRequest::Disembark { cid } => *cid,
+        };
+        if asked.contains(&by) {
+            continue;
+        }
+        asked.push(by);
         match request {
             VehicleRequest::UseDeed { cid, item } => {
                 use_deed(parts, cid, item, now, in_world, &mut boarded)
@@ -452,6 +487,14 @@ fn summon(
     } else {
         board_refusal(conn, hunted, now).or_else(|| water_refusal(conn, kind))
     };
+    // (A deed that has just found no place waits before another is looked
+    // for: the search below is the dearest thing a request costs, and a
+    // client could otherwise ask for one every tick.)
+    let refusal = refusal.or_else(|| {
+        conn.summon_refused_at
+            .is_some_and(|t| now.saturating_duration_since(t) < VEHICLE_PLACE_COOLDOWN)
+            .then_some(WAIT)
+    });
     if let Some(why) = refusal {
         handlers::send_refusal(&mut *parts.server, cid, why);
         return;
@@ -494,6 +537,9 @@ fn summon(
             ),
         };
         handlers::send_refusal(&mut *parts.server, cid, &line);
+        if let Some(conn) = parts.connections.get_mut(&cid) {
+            conn.summon_refused_at = Some(now);
+        }
         return;
     };
     let cell = aoi::cell_for(pose.pos.x, pose.pos.z);
@@ -509,6 +555,7 @@ fn summon(
         sequence: 0,
         driver_ack: 0,
         speed_now: 0.0,
+        flown: true,
         empty_since: None,
         cell,
         last_sent_at: None,
@@ -666,12 +713,13 @@ fn is_low(terrain: &Terrain, vehicle: &Vehicle) -> bool {
 
 /// Why an air vehicle's owner may not put it away where it is, if they may
 /// not: it is more than `VEHICLE_LAND_HEIGHT` over the floor under its hull,
-/// or its middle is not over a spot a body may be set down on (which is where
-/// everyone aboard is put when it ends).
+/// or its middle is not over a spot a body may be set down on, no further
+/// under it than a vehicle lands from (which is where everyone aboard is put
+/// when it ends: `rules::under_the_hull`).
 fn landing_refusal(terrain: &Terrain, vehicle: &Vehicle) -> Option<&'static str> {
     if !is_low(terrain, vehicle) {
         Some(TOO_HIGH)
-    } else if rules::landing_spot(terrain, vehicle.pose.pos.x, vehicle.pose.pos.z).is_none() {
+    } else if rules::under_the_hull(terrain, vehicle.kind, vehicle.pose).is_none() {
         Some(NO_LANDING)
     } else {
         None
@@ -908,8 +956,8 @@ fn board(
 /// `Disembark`: off the vehicle by the way `way_off` finds from where the
 /// body is aboard it: down a gangway, or under the vehicle's middle. From an
 /// air vehicle only where it is low over the ground: no drop a body could
-/// steer onto a top. An air vehicle left by its driver comes to rest on its
-/// floor. From a boat always, into the water.
+/// steer onto a top. (An air vehicle nobody flies then comes to rest on its
+/// floor: the vehicle step.) From a boat always, into the water.
 fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
     let Some(conn) = parts.connections.get_mut(&cid) else {
         return;
@@ -962,24 +1010,9 @@ fn disembark(parts: &mut VehicleParts<'_>, cid: ClientId, now: Instant) {
     if vehicle.is_empty() {
         vehicle.empty_since = Some(now);
     }
-    let drove = a.seat() == Some(HELM);
-    if drove && vehicle.kind.medium == Medium::Air {
-        // Nobody flies it now: it settles onto the floor under it, when the
-        // hull fits there (else it hangs where it was left). (A boat left by
-        // its driver lies where it is.)
-        let rest = Pose {
-            pos: Vec3f {
-                y: rules::hull_floor(parts.terrain, vehicle.kind, vehicle.pose),
-                ..vehicle.pose.pos
-            },
-            ..vehicle.pose
-        };
-        if rules::air_pose_ok(parts.terrain, vehicle.kind, rest) {
-            vehicle.pose = rest;
-            vehicle.sequence = vehicle.sequence.wrapping_add(1);
-        }
-    }
-    if drove {
+    // (An air vehicle nobody flies now comes to rest in this tick's vehicle
+    // step, whichever place its driver left it from: `step_vehicles`, 3.)
+    if a.seat() == Some(HELM) {
         vehicle.speed_now = 0.0;
     }
     tracing::info!(char_id = cid, vehicle = vehicle.id, "vehicle left");
@@ -1180,21 +1213,38 @@ pub(in crate::world) fn step_vehicles(
     // 3. Each driven vehicle takes its step: the helm's Move steers (its
     //    direction and its facing), unless it is stale or the driver's link
     //    is down, when an air vehicle holds and a boat is carried by the
-    //    current alone. A vehicle with nobody at the helm does not step at
-    //    all: an empty boat lies where it was left.
+    //    current alone. A vehicle with nobody at the helm takes no step: a
+    //    boat lies where it was left, and an air vehicle hangs where it was
+    //    left or, low over its floor, comes to rest on it.
     for vehicle in parts.vehicles.values_mut() {
         let Some(driver) = vehicle.helm().and_then(|cid| parts.connections.get(&cid)) else {
             vehicle.speed_now = 0.0;
             // Nobody's Move is in this pose (the wire's word for it: 0).
             vehicle.driver_ack = 0;
+            // Nobody flies it. Low over the floor under its hull, an air
+            // vehicle comes to rest on it, however its helm emptied (its
+            // driver stepped down, got up to walk the deck, took another
+            // seat, died, was ported off or left the world): `rest_pose`.
+            // Looked at once, when the helm empties, and told this tick, not
+            // at the next keepalive.
+            let rest = std::mem::take(&mut vehicle.flown)
+                .then(|| rules::rest_pose(parts.terrain, vehicle.kind, vehicle.pose))
+                .flatten();
+            if let Some(rest) = rest {
+                vehicle.pose = rest;
+                vehicle.sequence = vehicle.sequence.wrapping_add(1);
+                vehicle.last_sent_at = None;
+            }
             continue;
         };
+        vehicle.flown = true;
         let fresh = driver.linkdead_since.is_none()
             && driver
                 .last_move_received
                 .is_some_and(|t| now.saturating_duration_since(t) < STALE_MOVE_THRESHOLD);
+        // (A driver who is held steers nothing: `acting_direction`.)
         let (dir, want_yaw) = if fresh {
-            (driver.latest_direction, driver.yaw)
+            (driver.acting_direction(now), driver.yaw)
         } else {
             (Vec3f::ZERO, vehicle.pose.yaw)
         };
@@ -1236,6 +1286,7 @@ pub(in crate::world) fn step_vehicles(
                         std::slice::from_ref(cid),
                         vehicle,
                     );
+                    handlers::send_riders(&mut *parts.server, *cid, vehicle, &*parts.connections);
                 } else if saw && !sees {
                     handlers::send_entity_despawn(&mut *parts.server, *cid, vehicle.id);
                 }
@@ -1270,6 +1321,28 @@ pub(in crate::world) fn step_vehicles(
     }
 }
 
+/// What a player who crossed a view line is told of the vehicles: each one
+/// in a cell that came into their view is shown, with who is aboard it
+/// (`handlers::send_riders`), and each in a cell that left it is told gone.
+/// (Vehicles are not in the grid: each carries its cell.)
+pub(in crate::world) fn show_vehicles_at_crossing(
+    server: &mut RenetServer,
+    connections: &HashMap<ClientId, PerConnection>,
+    vehicles: &HashMap<EntityId, Vehicle>,
+    mover: ClientId,
+    gained: &[aoi::Cell],
+    lost: &[aoi::Cell],
+) {
+    for vehicle in vehicles.values() {
+        if gained.contains(&vehicle.cell) {
+            handlers::send_vehicle_spawn(server, std::slice::from_ref(&mover), vehicle);
+            handlers::send_riders(server, mover, vehicle, connections);
+        } else if lost.contains(&vehicle.cell) {
+            handlers::send_entity_despawn(server, mover, vehicle.id);
+        }
+    }
+}
+
 /// One body's tick on a deck: the direction its last Move carried, in the
 /// deck's frame, at the speed it would walk at on the ground, as the deck
 /// takes it (`Deck::step`); then its place and facing in the world, from the
@@ -1284,15 +1357,8 @@ fn walk_the_deck(
     dt: f32,
     in_world: &[ClientId],
 ) {
-    let fresh = conn.linkdead_since.is_none()
-        && conn
-            .last_move_received
-            .is_some_and(|t| now.saturating_duration_since(t) < STALE_MOVE_THRESHOLD);
-    let dir = if fresh {
-        conn.latest_direction
-    } else {
-        Vec3f::ZERO
-    };
+    // (Nothing for a body that is held or dead, as on the ground.)
+    let dir = conn.acting_direction(now);
     let held = buffs::is_rooted(&conn.active_buffs)
         || buffs::is_stunned(&conn.active_buffs)
         || buffs::is_mezzed(&conn.active_buffs);
@@ -1452,7 +1518,15 @@ mod tests {
             Some(IN_COMBAT),
             "a mob hunts them"
         );
-        conn.last_damaged_at = Some(now);
+        // What the world does to a body is no fight: a fall, drowning.
+        conn.note_hurt(now);
+        assert!(conn.last_damaged_at.is_some());
+        assert_eq!(
+            board_refusal(&conn, false, now),
+            None,
+            "hurt by the ground or the water, and refused a seat for a fight"
+        );
+        conn.note_damage_taken(now);
         assert_eq!(board_refusal(&conn, false, now), Some(IN_COMBAT));
         let later = now + VEHICLE_COMBAT_LOCKOUT;
         assert_eq!(
@@ -1662,6 +1736,282 @@ mod tests {
         assert!(!conn.steering(), "on foot");
     }
 
+    /// An airship with her bow over a cliff's top and her middle over the
+    /// valley is low, and is not put away there: everyone aboard would be set
+    /// down on the valley's floor, 40 m under her, at no cost.
+    #[test]
+    fn a_vehicle_is_not_put_away_over_ground_far_below_its_middle() {
+        let terrain = rules::tests::cliff();
+        let (mut ship, _) = airship();
+        ship.pose.pos = Vec3f {
+            x: 0.0,
+            y: 40.0,
+            z: -3.0,
+        };
+        assert!(is_low(&terrain, &ship), "low over the cliff's top");
+        assert_eq!(landing_refusal(&terrain, &ship), Some(NO_LANDING));
+        ship.pose.pos = Vec3f {
+            x: 0.0,
+            y: 2.0,
+            z: 20.0,
+        };
+        assert_eq!(
+            landing_refusal(&terrain, &ship),
+            None,
+            "in the valley she is"
+        );
+        ship.pose.pos.y = 30.0;
+        assert_eq!(landing_refusal(&terrain, &ship), Some(TOO_HIGH));
+    }
+
+    /// A body set down from a vehicle asks for nothing on the ground: the
+    /// direction and the jump its last Move left were made for the deck, in
+    /// the deck's own frame.
+    #[test]
+    fn a_body_set_down_from_a_deck_asks_for_nothing_on_the_ground() {
+        let now = Instant::now();
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let (ship, deck) = airship();
+        let mut conn = conn_at(now);
+        conn.last_move_received = Some(now);
+        step_aboard(&mut conn, &ship, deck, 0);
+        conn.latest_direction = Vec3f {
+            x: 0.0,
+            y: 0.0,
+            z: -1.0,
+        };
+        conn.jump_wanted = true;
+        set_down(&mut server, 7, &mut conn, Vec3f::ZERO);
+        assert!(conn.aboard.is_none());
+        let dir = conn.acting_direction(now);
+        assert!(dir.x == 0.0 && dir.y == 0.0 && dir.z == 0.0, "it walks on");
+        assert!(!conn.jump_wanted, "it jumps where it is put");
+        // On foot a port leaves a walk as it was (the keys are still held).
+        conn.latest_direction = Vec3f {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        conn.teleport_to(Vec3f::ZERO);
+        assert_eq!(conn.acting_direction(now).x, 1.0);
+    }
+
+    /// A spell being cast ends where its caster takes a place aboard: the
+    /// bar is gone and stamped as broken, so no release of it casts anything,
+    /// from the seat or after stepping off.
+    #[test]
+    fn a_spell_being_cast_ends_where_its_caster_goes_aboard() {
+        let now = Instant::now();
+        let began = now - std::time::Duration::from_millis(400);
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let (mut ship, deck) = airship();
+        let cid: ClientId = 7;
+        let mut connections: HashMap<ClientId, PerConnection> = HashMap::new();
+        let mut conn = conn_at(now);
+        conn.cast_spell_name = "Healing Light".to_string();
+        conn.cast_total_duration = 1.2;
+        conn.cast_set_at = Some(began);
+        connections.insert(cid, conn);
+        let place = Place::Deck(deck.at_gangway(&deck.gangways[0], 0.0));
+        take_place(
+            &mut server,
+            &mut connections,
+            &[],
+            cid,
+            &mut ship,
+            place,
+            now,
+        );
+        let conn = &connections[&cid];
+        assert!(conn.aboard.is_some(), "aboard");
+        assert!(
+            conn.cast_spell_name.is_empty()
+                && conn.cast_set_at.is_none()
+                && conn.cast_total_duration == 0.0,
+            "the bar ran on aboard: {:?} since {:?}",
+            conn.cast_spell_name,
+            conn.cast_set_at
+        );
+        assert!(
+            conn.cast_interrupted_at.is_some_and(|t| t >= began),
+            "a release of the bar begun before boarding is refused"
+        );
+        // Nothing being cast, nothing is stamped: a change of place aboard is
+        // no interrupt of a cast that never was.
+        let mut idle = conn_at(now);
+        idle.cast_interrupted_at = None;
+        connections.insert(9, idle);
+        take_place(&mut server, &mut connections, &[], 9, &mut ship, place, now);
+        assert!(connections[&9].cast_interrupted_at.is_none());
+    }
+
+    /// What a connected client was sent on the ordered channel since it was
+    /// last asked.
+    fn heard(
+        server: &mut RenetServer,
+        cid: ClientId,
+        ear: &mut renet::RenetClient,
+    ) -> Vec<ServerWorldMsg> {
+        server
+            .process_local_client(cid, ear)
+            .expect("a client that is connected");
+        let mut out = Vec::new();
+        while let Some(bytes) = ear.receive_message(crate::world::CHANNEL_SYSTEM) {
+            let (msg, _) = bincode::serde::decode_from_slice::<ServerWorldMsg, _>(
+                &bytes,
+                bincode::config::standard(),
+            )
+            .expect("a message the client can read");
+            out.push(msg);
+        }
+        out
+    }
+
+    /// The vehicle shown, then each of `riders` in their place aboard it,
+    /// and nothing else.
+    fn shown_with(msgs: &[ServerWorldMsg], vid: EntityId, riders: &[(ClientId, u8)]) -> bool {
+        let spawned =
+            matches!(msgs.first(), Some(ServerWorldMsg::VehicleSpawn { id, .. }) if *id == vid);
+        let aboard: Vec<(u64, u8)> = msgs
+            .iter()
+            .skip(1)
+            .filter_map(|m| match m {
+                ServerWorldMsg::PlayerAboard {
+                    id, vehicle, seat, ..
+                } if *vehicle == Some(vid) => Some((*id, *seat)),
+                _ => None,
+            })
+            .collect();
+        let want: Vec<(u64, u8)> = riders.iter().map(|(cid, seat)| (*cid, *seat)).collect();
+        spawned && aboard == want && msgs.len() == 1 + riders.len()
+    }
+
+    /// A vehicle shown to someone where view lines are crossed is shown with
+    /// who is aboard it: when it flies into their view (the vehicle step),
+    /// and when they come into view of it (the movement step). A spawn
+    /// carries no riders, and a client told a vehicle is gone takes everyone
+    /// off it: a watcher and a vehicle that crossed a line in the same tick
+    /// left the watcher looking at riders standing in the air where the
+    /// vehicle had been.
+    #[test]
+    fn a_vehicle_shown_at_a_crossing_is_shown_with_who_is_aboard() {
+        let now = Instant::now();
+        let dt = crate::world::TICK_DT.as_secs_f32();
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let (mut ship, deck) = airship();
+        let (driver, walker, viewer): (ClientId, ClientId, ClientId) = (1, 2, 3);
+        let in_world = [driver, walker, viewer];
+        // The ship 0.2 m west of the line between cells 1 and 2, heading
+        // east; the viewer in cell 3, which sees cell 2 and not cell 1.
+        let line = 2.0 * aoi::CELL_SIZE;
+        ship.owner = driver;
+        ship.pose = Pose {
+            pos: Vec3f {
+                x: line - 0.2,
+                y: 30.0,
+                z: 10.0,
+            },
+            yaw: 0.0,
+        };
+        ship.set_down = Vec3f {
+            x: line - 0.2,
+            y: 0.0,
+            z: 10.0,
+        };
+        ship.cell = aoi::cell_for(ship.pose.pos.x, ship.pose.pos.z);
+        assert_eq!(ship.cell, (1, 0));
+        let vid = ship.id;
+        let mut aoi_grid = AoiGrid::default();
+        let mut connections = HashMap::new();
+        for cid in in_world {
+            let mut spawn = crate::world::connection::tests::test_spawn();
+            spawn.char_id = cid as i64;
+            let mut conn = PerConnection::from_spawn(spawn, now);
+            conn.ready = true;
+            conn.in_world = true;
+            conn.aoi_cell = if cid == viewer { (3, 0) } else { ship.cell };
+            aoi_grid.insert(cid as EntityId, conn.aoi_cell);
+            connections.insert(cid, conn);
+        }
+        {
+            let conn = connections.get_mut(&driver).expect("the driver");
+            conn.inventory
+                .add_item(ship.deed, 1)
+                .expect("room for the deed");
+            conn.aboard = Some(Aboard {
+                vehicle: vid,
+                place: Place::Seat(HELM),
+                vehicle_pos: ship.pose.pos,
+                set_down: ship.set_down,
+            });
+            conn.aboard_told = Some((vid, HELM));
+            conn.last_move_received = Some(now);
+            conn.latest_direction = Vec3f {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            };
+            ship.seats[HELM as usize] = Some(driver);
+            let conn = connections.get_mut(&walker).expect("the walker");
+            step_aboard(conn, &ship, deck, 0);
+            conn.aboard_told = Some((vid, ON_DECK));
+            ship.walkers.push(walker);
+            connections.get_mut(&viewer).expect("the viewer").pos = Vec3f {
+                x: 3.0 * aoi::CELL_SIZE + 10.0,
+                y: 0.0,
+                z: 10.0,
+            };
+        }
+        let mut ear = server.new_local_client(viewer);
+        let mut enemies = HashMap::new();
+        let mut vehicles = HashMap::from([(vid, ship)]);
+        let terrain = Terrain::flat(100, 10.0, 0.0);
+        let riders = [(driver, HELM), (walker, ON_DECK)];
+
+        // She flies into the viewer's view.
+        step_vehicles(
+            &mut VehicleParts {
+                server: &mut server,
+                connections: &mut connections,
+                enemies: &mut enemies,
+                vehicles: &mut vehicles,
+                aoi: &aoi_grid,
+                terrain: &terrain,
+            },
+            now,
+            dt,
+            &in_world,
+        );
+        assert_eq!(vehicles[&vid].cell, (2, 0), "she crossed the line");
+        let msgs = heard(&mut server, viewer, &mut ear);
+        assert!(
+            shown_with(&msgs, vid, &riders),
+            "flown into view, she is shown with who is aboard: {msgs:?}"
+        );
+
+        // The viewer comes into view of her; and leaves it.
+        show_vehicles_at_crossing(&mut server, &connections, &vehicles, viewer, &[(2, 0)], &[]);
+        let msgs = heard(&mut server, viewer, &mut ear);
+        assert!(
+            shown_with(&msgs, vid, &riders),
+            "come into view of, she is shown with who is aboard: {msgs:?}"
+        );
+        show_vehicles_at_crossing(&mut server, &connections, &vehicles, viewer, &[], &[(2, 0)]);
+        let msgs = heard(&mut server, viewer, &mut ear);
+        assert!(
+            matches!(msgs.as_slice(), [ServerWorldMsg::EntityDespawn { id }] if *id == vid),
+            "left behind, she is told gone: {msgs:?}"
+        );
+        // Someone aboard her is not told their own place again.
+        let mut own = server.new_local_client(walker);
+        show_vehicles_at_crossing(&mut server, &connections, &vehicles, walker, &[(2, 0)], &[]);
+        let msgs = heard(&mut server, walker, &mut own);
+        assert!(
+            shown_with(&msgs, vid, &[(driver, HELM)]),
+            "the walker is told the driver's place and not their own: {msgs:?}"
+        );
+    }
+
     /// The seat a `Board` gets: the owner the helm and anyone else a
     /// passenger seat when none is named, the helm when it is all that is
     /// left, and a named seat only when it exists and is free.
@@ -1684,6 +2034,7 @@ mod tests {
             sequence: 0,
             driver_ack: 0,
             speed_now: 0.0,
+            flown: false,
             empty_since: None,
             cell: aoi::cell_for(0.0, 0.0),
             last_sent_at: None,
@@ -1726,6 +2077,7 @@ mod tests {
             sequence: 0,
             driver_ack: 0,
             speed_now: 0.0,
+            flown: false,
             empty_since: None,
             cell: aoi::cell_for(0.0, 0.0),
             last_sent_at: None,
@@ -1826,6 +2178,25 @@ mod tests {
             assert!(
                 tick(&mut conn).pos.y == deck.floor && !conn.jump_taken,
                 "a jump asked for while {what} was kept for later"
+            );
+            // Nor does it walk on the direction its last Move left.
+            let mut conn = standing();
+            conn.latest_direction = Vec3f {
+                x: 0.0,
+                y: 0.0,
+                z: -1.0,
+            };
+            let from = deck_body(&conn).pos;
+            assert!(
+                tick(&mut conn).pos.distance_to(from) > 0.1,
+                "it was not walking"
+            );
+            conn.hp = hp;
+            conn.active_buffs.extend(effect.map(buff));
+            let held_at = deck_body(&conn).pos;
+            assert!(
+                tick(&mut conn).pos.distance_to(held_at) < 1e-4,
+                "a {what} body walked the deck"
             );
         }
 

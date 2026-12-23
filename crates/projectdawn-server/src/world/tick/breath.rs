@@ -35,7 +35,8 @@ pub(super) fn run_breath(world: &mut WorldState, now: Instant, dt: f32) {
             match event {
                 Breath::Hurt(damage) => {
                     regen::mark_dirty(conn);
-                    conn.note_damage_taken(now);
+                    // (The water struck no blow: `note_hurt`.)
+                    conn.note_hurt(now);
                     handlers::send_system_line(
                         &mut *server,
                         *client_id,

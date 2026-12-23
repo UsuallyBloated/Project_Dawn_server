@@ -157,6 +157,33 @@ pub(super) fn run_enemy_ai(
                 pet.target = target;
             }
         }
+        // A pet whose owner is where nothing can reach them (a GM in flight,
+        // anyone aboard a vehicle) does nothing for them: it takes no target
+        // (here, every tick), does not hit back, lands no blow, and its
+        // damage shield does not bite (below). The takeoff stood it down
+        // (`settle_takeoffs`), but a pet left on guard took a target again
+        // the moment a mob hit it and fought on with its owner safe in a
+        // seat; what it did was written down to the owner, who stepped off
+        // before the last blow and was paid for the kill, XP, quest credit
+        // and loot (`kill_pays` asks only who is out of reach when the mob
+        // dies). The review of 2026-12-22.
+        let out_of_reach: Vec<EntityId> = connections
+            .values()
+            .filter(|c| c.in_world && c.untouchable())
+            .map(|c| c.char_id as u64)
+            .collect();
+        let stood_down = |pet: &Entity| pet.owner.is_some_and(|o| out_of_reach.contains(&o));
+        for pet in enemies.values_mut().filter(|e| stood_down(e)) {
+            pet.command_at = None;
+            if pet.target.take().is_some() {
+                handlers::fan_out_entity_target(
+                    &mut *server,
+                    in_world_recipients_now,
+                    pet.id,
+                    None,
+                );
+            }
+        }
         // Drop expired command stickiness so a stale Attack
         // command doesn't keep the pet pinned to a dead target
         // when the player just stops giving commands.
@@ -504,9 +531,12 @@ pub(super) fn run_enemy_ai(
                     let new_hp = pet.hp;
                     let max_hp = pet.max_hp;
                     let died = new_hp <= 0.0;
-                    pet_shield = buffs::damage_shield_total(&pet.active_buffs);
-                    pet_shield_name =
-                        buffs::first_damage_shield_name(&pet.active_buffs).map(|s| s.to_string());
+                    // (Nothing bites for an owner out of reach: `stood_down`.)
+                    if !stood_down(pet) {
+                        pet_shield = buffs::damage_shield_total(&pet.active_buffs);
+                        pet_shield_name = buffs::first_damage_shield_name(&pet.active_buffs)
+                            .map(|s| s.to_string());
+                    }
                     if died {
                         pet.transition(EnemyState::Dead, now);
                     }
@@ -516,7 +546,11 @@ pub(super) fn run_enemy_ai(
                     // target via the owner-inheritance pre-pass
                     // (or by being commanded); Sit ignores
                     // incoming damage on purpose.
-                    if !died && pet.stance == entity::PetStance::Guard && pet.target.is_none() {
+                    if !died
+                        && pet.stance == entity::PetStance::Guard
+                        && pet.target.is_none()
+                        && !stood_down(pet)
+                    {
                         pet.target = Some(attacker);
                         pet.command_at = Some(now);
                     }
@@ -639,6 +673,10 @@ pub(super) fn run_enemy_ai(
                 && matches!(IdKind::of(hit.target), IdKind::Enemy | IdKind::Pet)
             {
                 let owner_id_opt = enemies.get(&attacker).and_then(|p| p.owner);
+                // (A pet whose owner is out of reach lands no blow.)
+                if owner_id_opt.is_some_and(|o| out_of_reach.contains(&o)) {
+                    continue;
+                }
                 let amount = hit.amount.max(0);
                 if let Some(target_entity) = enemies.get_mut(&hit.target) {
                     if !target_entity.is_alive() {

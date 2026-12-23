@@ -169,6 +169,7 @@ fn under_way(seated: usize, standing: usize, walking: usize, ticks: u32) -> Cost
         sequence: 0,
         driver_ack: 0,
         speed_now: 0.0,
+        flown: true,
         empty_since: None,
         cell: aoi::cell_for(start.x, start.z),
         last_sent_at: None,

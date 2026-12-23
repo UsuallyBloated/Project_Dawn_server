@@ -2863,6 +2863,33 @@ pub fn send_player_aboard(server: &mut RenetServer, recipients: &[ClientId], con
     }
 }
 
+/// Who is aboard `vehicle`, told to one `viewer` it was just shown to where
+/// view lines were crossed (the vehicle flew into their view, or they came
+/// into view of it). A spawn carries no riders, and a client told a vehicle
+/// is gone takes everyone off it. When the viewer and the vehicle crossed a
+/// line in the same tick (the vehicle out of the viewer's old view and into
+/// their new one), a rider the viewer never lost sight of was sent neither a
+/// despawn nor a spawn of their own, and stood where they had been while the
+/// vehicle flew on without them (the review of 2026-12-22). A rider the
+/// viewer is not shown yet is told again with their own spawn; the client
+/// keeps the place either way. Never the viewer's own place: that is theirs
+/// by their own telling.
+pub fn send_riders(
+    server: &mut RenetServer,
+    viewer: ClientId,
+    vehicle: &super::vehicles::Vehicle,
+    connections: &HashMap<ClientId, PerConnection>,
+) {
+    for cid in vehicle.occupants().filter(|cid| *cid != viewer) {
+        let told = connections
+            .get(&cid)
+            .filter(|c| c.in_world && c.aboard_told.is_some_and(|(v, _)| v == vehicle.id));
+        if let Some(rider) = told {
+            send_player_aboard(server, &[viewer], rider);
+        }
+    }
+}
+
 /// Where a player on a vehicle's deck is, in the vehicle's frame, to
 /// `recipients` (nothing for a player who is not on one). On the position
 /// channel, like every other position: it may be lost, and the next one

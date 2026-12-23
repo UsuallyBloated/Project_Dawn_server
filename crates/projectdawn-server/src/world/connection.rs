@@ -304,6 +304,12 @@ pub struct PerConnection {
     /// application sites in the tick loop; never cleared (it's a monotonic
     /// last-hit marker, only meaningful relative to `camp_since`).
     pub last_damaged_at: Option<Instant>,
+    /// When a blow last landed on this player: damage somebody or something
+    /// dealt (a mob's swing, a player's, a spell, a damage-over-time tick, a
+    /// damage shield), and not what the world does to a body (a fall,
+    /// drowning). What "in a fight" asks (a seat on a vehicle is refused
+    /// inside `VEHICLE_COMBAT_LOCKOUT` of it): `note_damage_taken`.
+    pub last_struck_at: Option<Instant>,
     /// Falls (`fall.rs`): on the ground, or in the air with a vertical
     /// speed. The movement step moves it; every teleport, port, respawn and
     /// load lands the body standing (a move onto lower ground is never a
@@ -472,6 +478,10 @@ pub struct PerConnection {
     /// left a place aboard (a new change waits `VEHICLE_CHANGE_COOLDOWN`).
     pub aboard_told: Option<(protocol::world::EntityId, u8)>,
     pub vehicle_changed_at: Option<Instant>,
+    /// When a deed of this player's last found no place for its vehicle: the
+    /// next is not looked for until `VEHICLE_PLACE_COOLDOWN` has gone by
+    /// (the search is the dearest thing a vehicle request costs).
+    pub summon_refused_at: Option<Instant>,
     /// Where on a deck the players in view were last told this one is
     /// (`PassengerPosition`), and when: the next telling waits for a move or
     /// the keepalive.
@@ -858,6 +868,7 @@ impl PerConnection {
             linkdead_since: None,
             camp_since: None,
             last_damaged_at: None,
+            last_struck_at: None,
             vertical: super::fall::Vertical::default(),
             flight: None,
             swimming: false,
@@ -902,6 +913,7 @@ impl PerConnection {
             aboard_told: None,
             deck_sent: None,
             vehicle_changed_at: None,
+            summon_refused_at: None,
             hp: spawn.hp,
             max_hp: spawn.max_hp,
             mp: spawn.mp,
@@ -1297,6 +1309,36 @@ impl PerConnection {
         }
     }
 
+    /// The direction this body acts on this tick: what its last Move asked
+    /// for, or nothing. Nothing for a body whose link has dropped or whose
+    /// last Move is older than `STALE_MOVE_THRESHOLD` (one that dropped
+    /// mid-run would keep drifting for the whole linger window), for the
+    /// dead, and for one that is held: rooted, stunned or mesmerized.
+    ///
+    /// The hold is read here, every tick, by everything that moves a body on
+    /// its direction (the walk on the ground, the walk on a deck, a helm),
+    /// and not only where a Move arrives (the handler stores no direction for
+    /// a held body). Read only there, a direction stored the moment before a
+    /// root landed was walked until the body's next Move came: a client that
+    /// held its Moves back walked on for up to half a second (2.5 m at a run)
+    /// under every root, stun and mez.
+    pub fn acting_direction(&self, now: Instant) -> Vec3f {
+        let fresh = self.linkdead_since.is_none()
+            && self
+                .last_move_received
+                .is_some_and(|t| now.saturating_duration_since(t) < super::STALE_MOVE_THRESHOLD);
+        let held = self.hp <= 0.0
+            || self.death_processed
+            || super::buffs::is_rooted(&self.active_buffs)
+            || super::buffs::is_stunned(&self.active_buffs)
+            || super::buffs::is_mezzed(&self.active_buffs);
+        if fresh && !held {
+            self.latest_direction
+        } else {
+            Vec3f::ZERO
+        }
+    }
+
     /// True while this body, at a vehicle's helm, asks the vehicle to go
     /// somewhere: its last Move carries a direction. A camp is thirty seconds
     /// of sitting still, and a helm that flies is not that (`tick/camp.rs`);
@@ -1340,6 +1382,16 @@ impl PerConnection {
     /// undo the move). The caller sends the `Teleport`, which is also what
     /// ends flight and a seat on the client.
     pub fn teleport_to(&mut self, pos: Vec3f) {
+        // A direction and a jump asked for aboard were made for the vehicle
+        // (a deck's own frame, a helm's steer): on the ground they are
+        // nothing. (Kept, a body set down from a deck walked the deck's
+        // direction as the world's until its next Move came, up to half a
+        // second from a client that held its Moves back, and jumped where it
+        // was put.)
+        if self.aboard.is_some() {
+            self.latest_direction = Vec3f::ZERO;
+            self.jump_wanted = false;
+        }
         self.pos = pos;
         self.vertical = super::fall::Vertical::default();
         self.aboard = None;
@@ -1411,7 +1463,18 @@ impl PerConnection {
     /// receives, since nothing on the wire carries the flag. Called at every
     /// player-damage application site in the tick loop (melee, spells, DoT
     /// ticks, damage shields): one home for what taking damage does to you.
+    /// A blow is also a fight (`last_struck_at`).
     pub fn note_damage_taken(&mut self, now: Instant) {
+        self.last_struck_at = Some(now);
+        self.note_hurt(now);
+    }
+
+    /// Record damage the world did to this player, with nobody behind it: a
+    /// fall, drowning. Everything a blow does (`note_damage_taken`) but the
+    /// fight: nobody struck, so nothing is fled by taking a seat. (Counted as
+    /// a fight, a swimmer out of air was refused the boat beside them for ten
+    /// seconds, "in the middle of a fight", and drowned there.)
+    pub fn note_hurt(&mut self, now: Instant) {
         self.last_damaged_at = Some(now);
         self.is_sitting = false;
     }

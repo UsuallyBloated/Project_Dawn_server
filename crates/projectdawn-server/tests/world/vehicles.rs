@@ -293,10 +293,66 @@ async fn an_owner_flies_their_griffon_and_gets_off_near_the_ground() {
         "on the ground: {landed:?}"
     );
 
-    // Hurt a moment ago, the owner is in a fight for ten seconds, and a Board says so
-    // whatever id it names: what a body's own state refuses is said before anything
-    // about the vehicle, so no answer tells which vehicle ids are out in the zone.
+    // Hurt by the fall a moment ago, the owner is in no fight (the ground struck no
+    // blow): a Board is answered about the vehicle it names.
     a.send_board(VEHICLE_ID_BASE + 987_654, ANY_SEAT);
+    let msgs = until_says(&mut a, NOTHING).await;
+    assert!(
+        says(&msgs, NOTHING) && !says(&msgs, IN_A_FIGHT),
+        "a fall is no fight: {msgs:?}"
+    );
+}
+
+/// Struck a moment ago, a player is in a fight for ten seconds, and a Board says so
+/// whatever id it names: what a body's own state refuses is said before anything about
+/// the vehicle, so no answer tells which vehicle ids are out in the zone. The blow counts
+/// after the mob that dealt it is gone. What the world does to a body is no fight: a
+/// fall's hurt (and a drowning's) refused a seat for ten seconds, so a swimmer out of
+/// air could not climb into the boat beside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_board_in_a_fight_says_so_whatever_it_names_and_a_fall_is_no_fight() {
+    let h = start_both().await;
+    let (a_session, a_char_id, _stale) =
+        provision_client(&h.auth_url, "vehfight", "Brawla", "Human", "Warrior").await;
+    let pool = projectdawn_server::db::open(&h.db_url)
+        .await
+        .expect("open pool");
+    projectdawn_server::db::set_account_gm(&pool, "vehfight", true)
+        .await
+        .expect("set is_gm");
+    set_char_pos(&h.db_url, a_char_id, 0.0, 80.0).await;
+    let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
+    a.pump_for(Duration::from_millis(400)).await;
+    let _ = collect_system(&mut a, Duration::from_millis(200)).await;
+    let made_up = VEHICLE_ID_BASE + 987_654;
+
+    // A fall first: flung five metres, the landing hurts, and it is no fight.
+    a.send_dev_fling(5.0);
+    let msgs = until_says(&mut a, "You hit the ground hard").await;
+    assert!(says(&msgs, "You hit the ground hard"), "{msgs:?}");
+    a.send_board(made_up, ANY_SEAT);
+    let msgs = until_says(&mut a, NOTHING).await;
+    assert!(
+        says(&msgs, NOTHING) && !says(&msgs, IN_A_FIGHT),
+        "a fall is no fight: {msgs:?}"
+    );
+
+    // A mob that notices from 30 m and hits for 1 lands a blow.
+    a.send_dev_spawn("Seat Poker", 1, 400.0, 1, 4.0, 30.0);
+    let struck = a
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(8),
+            |m| matches!(m, ServerWorldMsg::Hit { target, .. } if *target == a_char_id as u64),
+        )
+        .await;
+    assert!(struck.is_some(), "the mob lands a blow");
+    // Gone again, no mob hunts them: the blow alone is the fight.
+    a.send_dev_despawn_enemies();
+    let msgs = until_says(&mut a, "Despawned").await;
+    assert!(says(&msgs, "Despawned"), "{msgs:?}");
+    a.send_board(made_up, ANY_SEAT);
     let msgs = until_says(&mut a, IN_A_FIGHT).await;
     assert!(
         says(&msgs, IN_A_FIGHT) && !says(&msgs, NOTHING),
@@ -406,6 +462,171 @@ async fn an_owner_alone_camps_only_while_it_holds_and_lands_before_putting_away(
         (still.y - high.y).abs() < 0.05,
         "with nobody at the helm it hangs where it was left: {still:?}"
     );
+}
+
+/// An air vehicle nobody flies, low over the ground, comes to rest on it, however its
+/// helm emptied. The owner climbs a little and steps to the passenger seat: the
+/// gyrocopter comes down under them, and they get off beside a gyrocopter that stands
+/// on the ground. (Only a driver who stepped straight down from the helm used to
+/// settle it: left by way of another seat it hung there for as long as it stood empty.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_air_vehicle_nobody_flies_comes_to_rest_from_low() {
+    let h = start_both().await;
+    let (a_session, a_char_id, _) =
+        provision_client(&h.auth_url, "vehrest", "Resto", "Human", "Warrior").await;
+    set_char_pos(&h.db_url, a_char_id, 0.0, 80.0).await;
+    give_char_item(&h.db_url, a_char_id, "base", 0, GYRO_KEY, 1).await;
+    let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
+    a.pump_for(Duration::from_millis(400)).await;
+    let _ = collect_system(&mut a, Duration::from_millis(200)).await;
+    a.send_use_consumable_base(0);
+    let msgs = until_says(&mut a, "You take the helm of your Gnomish Gyrocopter").await;
+    let shown = vehicle_spawns(&msgs);
+    assert_eq!(shown.len(), 1, "{msgs:?}");
+    let vid = shown[0].0;
+    let mut seq: u32 = 1;
+
+    // Up a little, gently: under the height a vehicle lands from.
+    let gently = Vec3 {
+        x: 0.0,
+        y: 0.3,
+        z: 0.0,
+    };
+    steer(&mut a, &mut seq, gently, 5).await;
+    let (low, _) = vehicle_position_now(&mut a, vid).await;
+    assert!(
+        low.y > GROUND + 0.5 && low.y < GROUND + 2.9,
+        "the gyrocopter hangs low: {low:?}"
+    );
+
+    // Past the wait, the owner steps to the passenger seat: nobody flies it now.
+    a.pump_for(Duration::from_millis(2_100)).await;
+    a.send_board(vid, 1);
+    let msgs = collect_system(&mut a, Duration::from_millis(600)).await;
+    assert_eq!(
+        aboard_of(&msgs, a_char_id),
+        vec![(Some(vid), 1)],
+        "moved to the passenger seat: {msgs:?}"
+    );
+    let (rest, _) = vehicle_position_now(&mut a, vid).await;
+    assert!(
+        (rest.y - GROUND).abs() < 0.05,
+        "with nobody at the helm and low it comes to rest; it hangs at {rest:?}"
+    );
+    assert!(
+        (rest.x - low.x).abs() < 0.05 && (rest.z - low.z).abs() < 0.05,
+        "straight down from {low:?}: {rest:?}"
+    );
+
+    // And off it, onto the ground it stands on.
+    a.pump_for(Duration::from_millis(2_100)).await;
+    a.send_disembark();
+    let msgs = until_says(&mut a, "You step down.").await;
+    assert!(says(&msgs, "You step down."), "{msgs:?}");
+    let down = teleports(&msgs);
+    assert!(
+        down.last().is_some_and(|p| (p.y - GROUND).abs() < 0.05),
+        "set down on the ground: {down:?}"
+    );
+    let (still, _) = vehicle_position_now(&mut a, vid).await;
+    assert!(
+        (still.y - GROUND).abs() < 0.05,
+        "and the gyrocopter stands where it came to rest: {still:?}"
+    );
+}
+
+/// A spell being cast ends where its caster goes aboard. A bar begun on the ground ran
+/// on in a seat, where no blow reaches its caster to break it, and was let go the moment
+/// they stepped off: now the caster and whoever drew the bar are told it is over, and the
+/// release after stepping off casts nothing and costs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spell_being_cast_ends_where_its_caster_goes_aboard() {
+    let h = start_both().await;
+    let (a_session, a_char_id, _) =
+        provision_client(&h.auth_url, "vehcast", "Castor", "Human", "Cleric").await;
+    let (w_session, w_char_id, _) =
+        provision_client(&h.auth_url, "vehcastw", "Watcha", "Human", "Warrior").await;
+    set_char_pos(&h.db_url, a_char_id, 0.0, 80.0).await;
+    set_char_pos(&h.db_url, w_char_id, 3.0, 80.0).await;
+    give_char_item(&h.db_url, a_char_id, "base", 0, GYRO_KEY, 1).await;
+    let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
+    let w_token = request_world_token(&h.auth_url, &w_session, w_char_id).await;
+    let mut w = WorldClient::start(w_token, &w_session, w_char_id).await;
+    tokio::join!(
+        a.pump_for(Duration::from_millis(400)),
+        w.pump_for(Duration::from_millis(400))
+    );
+    let _ = collect_system(&mut a, Duration::from_millis(200)).await;
+    let me = a_char_id as u64;
+    let cast_fails = |msgs: &[ServerWorldMsg]| -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerWorldMsg::CastFail { caster, reason } if *caster == me => {
+                    Some(reason.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // The gyrocopter out, and its owner on the ground under it.
+    a.send_use_consumable_base(0);
+    let msgs = until_says(&mut a, "You take the helm of your Gnomish Gyrocopter").await;
+    let shown = vehicle_spawns(&msgs);
+    assert_eq!(shown.len(), 1, "{msgs:?}");
+    let vid = shown[0].0;
+    beat(&mut [&mut w]);
+    a.pump_for(Duration::from_millis(2_100)).await;
+    a.send_disembark();
+    let msgs = until_says(&mut a, "You step down.").await;
+    assert!(says(&msgs, "You step down."), "{msgs:?}");
+    beat(&mut [&mut w]);
+    a.pump_for(Duration::from_millis(2_100)).await;
+    beat(&mut [&mut w]);
+    let _ = collect_system(&mut w, Duration::from_millis(200)).await;
+
+    // A bar begun on the ground, and a seat taken under it.
+    a.send_cast_start("Healing Light", 1.2);
+    a.send_board(vid, ANY_SEAT);
+    let (msgs, w_msgs) = tokio::join!(
+        collect_system(&mut a, Duration::from_millis(600)),
+        collect_system(&mut w, Duration::from_millis(600)),
+    );
+    assert!(
+        !aboard_of(&msgs, a_char_id).is_empty(),
+        "the caster is aboard: {msgs:?}"
+    );
+    assert_eq!(
+        cast_fails(&msgs),
+        vec![ABOARD.to_string()],
+        "the caster is told the cast is over: {msgs:?}"
+    );
+    assert_eq!(
+        cast_fails(&w_msgs).len(),
+        1,
+        "and so is whoever drew the bar: {w_msgs:?}"
+    );
+
+    // Off again past the wait, inside the time a finished bar may be held: the
+    // release casts nothing and costs nothing.
+    a.pump_for(Duration::from_millis(1_600)).await;
+    beat(&mut [&mut w]);
+    a.send_disembark();
+    let msgs = until_says(&mut a, "You step down.").await;
+    assert!(says(&msgs, "You step down."), "{msgs:?}");
+    a.send_cast_spell("Healing Light", None);
+    let msgs = collect_system(&mut a, Duration::from_millis(800)).await;
+    assert_eq!(
+        cast_fails(&msgs).len(),
+        1,
+        "the release of a bar carried through a seat is refused: {msgs:?}"
+    );
+    let spent = msgs.iter().any(
+        |m| matches!(m, ServerWorldMsg::ManaUpdate { id, mp, max_mp } if *id == me && *mp < *max_mp - 0.5),
+    );
+    assert!(!spent, "and costs nothing: {msgs:?}");
 }
 
 /// A newcomer who arrives while someone is aboard a vehicle is shown the vehicle, then
@@ -852,6 +1073,181 @@ async fn nobody_aboard_takes_an_xp_share() {
             .iter()
             .any(|m| matches!(m, ServerWorldMsg::XpGained { amount, .. } if *amount > 0)),
         "nothing is earned from a seat: {a_msgs:?}"
+    );
+}
+
+/// A pet does nothing for an owner nothing can reach. A Necromancer leaves a skeleton on
+/// guard and takes a seat on a griffon; a mob comes for the skeleton and hits it, and
+/// the skeleton does not hit back, for as long as its owner sits there. (It did: it took
+/// the mob for its target the moment it was hit, its damage was written down to the
+/// owner, and an owner who stepped off before the last blow was paid for a kill no mob
+/// could answer.) On the ground again, the owner's skeleton fights for them as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pet_left_on_guard_fights_nobody_while_its_owner_is_aboard() {
+    let h = start_both().await;
+    let (a_session, a_char_id, _stale) =
+        provision_client(&h.auth_url, "vehguard", "Wardell", "Human", "Necromancer").await;
+    // Summon Skeleton requires level 6.
+    set_char_level(&h.db_url, a_char_id, 6).await;
+    let pool = projectdawn_server::db::open(&h.db_url)
+        .await
+        .expect("open pool");
+    projectdawn_server::db::set_account_gm(&pool, "vehguard", true)
+        .await
+        .expect("set is_gm");
+    give_char_item(&h.db_url, a_char_id, "base", 0, FEATHER, 1).await;
+    let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
+
+    // Summon in peace, and leave the skeleton on guard.
+    a.send_cast_start("Summon Skeleton", 3.0);
+    a.pump_for(Duration::from_millis(3100)).await;
+    a.send_cast_spell("Summon Skeleton", None);
+    let pet = match a
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::PetSpawn { owner, .. } if *owner == a_char_id as u64),
+        )
+        .await
+        .expect("the skeleton spawns")
+    {
+        ServerWorldMsg::PetSpawn { id, .. } => id,
+        _ => unreachable!(),
+    };
+    a.send_pet_command(protocol::world::pet_command::GUARD, None);
+    // (Past the cast's own lockout on boarding: a summon is no fight, but it is a cast.)
+    a.pump_for(Duration::from_millis(500)).await;
+
+    // The owner takes a seat. On the ground or over it, nothing reaches them there.
+    a.send_use_consumable_base(0);
+    let msgs = until_says(&mut a, "You take the helm of your Griffon").await;
+    assert!(
+        !vehicle_spawns(&msgs).is_empty(),
+        "the griffon is under its owner: {msgs:?}"
+    );
+
+    // A mob that notices from 30 m and hits for 1 comes for the only thing it can see.
+    a.send_dev_spawn("Pet Poker", 3, 400.0, 1, 4.0, 30.0);
+    let mob = match a
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::EnemySpawn { mob_name, .. } if mob_name == "Pet Poker"),
+        )
+        .await
+        .expect("the mob spawns")
+    {
+        ServerWorldMsg::EnemySpawn { id, .. } => id,
+        _ => unreachable!(),
+    };
+    let poked = a
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(10), |m| {
+            matches!(m, ServerWorldMsg::Hit { attacker, target, .. }
+                if *attacker == mob && *target == pet)
+        })
+        .await;
+    assert!(poked.is_some(), "the mob hits the skeleton");
+    // Six seconds of it: the skeleton lands nothing, and the mob is not hurt.
+    let fight = a.collect_for(Duration::from_secs(6)).await;
+    let hits_back = |msgs: &[ServerWorldMsg]| {
+        msgs.iter().any(|m| {
+            matches!(m, ServerWorldMsg::Hit { attacker, target, .. }
+                if *attacker == pet && *target == mob)
+        })
+    };
+    assert!(
+        fight
+            .iter()
+            .any(|m| matches!(m, ServerWorldMsg::Hit { attacker, target, .. }
+            if *attacker == mob && *target == pet)),
+        "the mob goes on hitting it: {fight:?}"
+    );
+    assert!(
+        !hits_back(&fight),
+        "the skeleton fought for an owner no mob could reach"
+    );
+    assert!(
+        !fight.iter().any(
+            |m| matches!(m, ServerWorldMsg::HealthUpdate { id, hp, max_hp }
+            if *id == mob && hp < max_hp)
+        ),
+        "the mob was hurt with the owner aboard"
+    );
+
+    // Off the griffon, the owner is in the fight, and their skeleton is too.
+    a.send_disembark();
+    let back = a
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(12), |m| {
+            matches!(m, ServerWorldMsg::Hit { attacker, target, .. }
+                if *attacker == pet && *target == mob)
+        })
+        .await;
+    assert!(
+        back.is_some(),
+        "on the ground again, the skeleton hits back"
+    );
+}
+
+/// A burst of vehicle requests is one request, and a deed that found no place for its
+/// vehicle waits before the next is looked for. Six oars used at once, inland, are told
+/// once that there is no water (they were told six times, six places looked for in one
+/// tick); the next, straight after, waits; half a second on it is looked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_vehicle_requests_is_one_and_a_refused_summon_waits() {
+    const NO_WATER: &str = "There is no water here to float your Rowboat";
+    const WAIT: &str = "You must wait a moment.";
+    let h = start_both().await;
+    let (session, char_id, _) =
+        provision_client(&h.auth_url, "vehburst", "Bursta", "Human", "Warrior").await;
+    give_char_item(&h.db_url, char_id, "base", 0, OAR, 1).await;
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    c.pump_for(Duration::from_millis(400)).await;
+    let count = |msgs: &[ServerWorldMsg], prefix: &str| {
+        system_lines(msgs)
+            .iter()
+            .filter(|l| l.starts_with(prefix))
+            .count()
+    };
+
+    for _ in 0..6 {
+        c.send_use_consumable_base(0);
+    }
+    let msgs = c.collect_for(Duration::from_millis(350)).await;
+    assert_eq!(
+        count(&msgs, NO_WATER),
+        1,
+        "a place was looked for once: {:?}",
+        system_lines(&msgs)
+    );
+    // (Six sent together reach the server in one tick, or two.)
+    assert!(
+        count(&msgs, WAIT) <= 1,
+        "the rest were answered: {:?}",
+        system_lines(&msgs)
+    );
+
+    // Straight after a refusal the next deed waits, and a moment later it is looked for.
+    c.pump_for(Duration::from_millis(600)).await;
+    c.send_use_consumable_base(0);
+    let msgs = c.collect_for(Duration::from_millis(150)).await;
+    assert_eq!(count(&msgs, NO_WATER), 1, "{:?}", system_lines(&msgs));
+    c.send_use_consumable_base(0);
+    let msgs = c.collect_for(Duration::from_millis(150)).await;
+    assert!(
+        count(&msgs, NO_WATER) == 0 && count(&msgs, WAIT) == 1,
+        "a deed just refused waits: {:?}",
+        system_lines(&msgs)
+    );
+    c.pump_for(Duration::from_millis(600)).await;
+    c.send_use_consumable_base(0);
+    let msgs = c.collect_for(Duration::from_millis(150)).await;
+    assert_eq!(
+        count(&msgs, NO_WATER),
+        1,
+        "half a second on it is looked for again: {:?}",
+        system_lines(&msgs)
     );
 }
 

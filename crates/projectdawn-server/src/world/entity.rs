@@ -1147,10 +1147,10 @@ impl Entity {
         }
     }
 
-    /// Whether its own walk ends before it gets to `goal` (`own_walk`): at
-    /// solids, or at solids and then the ground; or at the ground alone, where
-    /// that is asked about (`cut_off_from` says of whom: a mob comes to a
-    /// shore or a cliff's foot as it comes to anybody, and is held there).
+    /// Whether solids end its own walk before it gets to `goal` (`own_walk`),
+    /// with or without the ground after them. The ground alone is not asked
+    /// about here (`cut_off_from` is where, and says of whom: a mob comes to
+    /// a shore or a cliff's foot as it comes to anybody, and is held there).
     /// What it saw is good for a while (`Look`).
     fn way_shut(&mut self, terrain: &crate::world::terrain::Terrain, goal: Vec3f) -> bool {
         if !self.hunting() {
@@ -1159,11 +1159,7 @@ impl Entity {
         let mut look = self.look_at(terrain, goal);
         look.ticks += 1;
         self.look = Some(look);
-        match look.ends {
-            Walk::There => false,
-            Walk::BySolids => true,
-            Walk::ByGround => self.held_by_ground || self.drawn_off,
-        }
+        look.ends == Walk::BySolids
     }
 
     /// Whether something keeps it from somebody at `at`: no straight walk ends
@@ -6513,6 +6509,44 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A mob rooted under a deck, with nothing having stopped a step of its
+    /// yet, is held there from the tick its target is up on that deck, as a
+    /// walking one is: it has its second, evades, and gives up in its time.
+    /// (Only the soak of the fights said so, and that by a fight in which the
+    /// mob could have walked up a bank to them; 2026-12-23.)
+    #[test]
+    fn a_mob_rooted_under_a_deck_is_held_there() {
+        let t = deck_over(6.0, 6.0);
+        let ann: EntityId = 1;
+        let start = Instant::now();
+        let mut e = chaser(on_plate(3.0, 0.5), ann, start);
+        let (mut now, mut open) = (start, 0);
+        // A few steps after her on the ground, a root, and she is up there.
+        for _ in 0..3 {
+            now += Duration::from_millis(50);
+            let _ = e.tick_ai(&[(ann, on_plate(-3.0, 0.0))], &[], &[], 0.05, now, &t);
+        }
+        assert!(e.stuck.is_none(), "nothing has held it yet");
+        e.apply_cc(ActiveCc {
+            kind: CcKind::Root,
+            remaining: 15.0,
+        });
+        let rooted_at = now;
+        let targets = vec![(ann, on_deck(-3.0, 0.0))];
+        while e.state == EnemyState::Chase && now < start + Duration::from_secs(60) {
+            now += Duration::from_millis(50);
+            let _ = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+            open += usize::from(e.state == EnemyState::Chase && !e.is_evading(now));
+        }
+        assert!(open <= GRACE_TICKS, "open for {open} ticks");
+        assert_eq!(e.state, EnemyState::Leash, "it gives up, rooted or not");
+        let took = now.duration_since(rooted_at).as_secs_f32();
+        assert!(
+            took <= crate::world::MOB_STUCK_SECS + 0.2,
+            "it gave up {took} s after the root"
+        );
+    }
+
     /// Two on one bridge have one second between them, as two on one rock
     /// have. (Given up on, the first was no goal for one tick before the
     /// clock turned to the second, a tick in which every blow landed and put
@@ -7314,7 +7348,7 @@ mod tests {
         // under.
         let down = |x: f32, _: f32| 10.0 - 0.3 * (x + 8.0);
         use Walk::{ByGround, BySolids, There};
-        let grounds: [(&str, Ground, Vec<Prism>, Walk); 13] = [
+        let grounds: [(&str, Ground, Vec<Prism>, Walk); 14] = [
             ("nothing", &level, vec![], There),
             ("a trunk", &level, vec![trunk.clone()], There),
             ("between pools", &pools, vec![trunk.clone()], BySolids),
@@ -7324,6 +7358,14 @@ mod tests {
             ("water across it", &trench, vec![], ByGround),
             ("a trunk before it", &trench, vec![before], BySolids),
             ("a cliff across it", &cliff, vec![], ByGround),
+            // A wall it gets round with a moment of its patience to spare,
+            // running free at them for a second.
+            (
+                "a long wall",
+                &level,
+                vec![Prism::rect(-0.3, -8.3, 0.3, 8.3, 0.0, 16.0)],
+                There,
+            ),
             (
                 "a stone past a ledge",
                 &level,
@@ -7371,6 +7413,27 @@ mod tests {
                 e.pos
             );
         }
+    }
+
+    /// In its head a mob has the patience of one that has used its second,
+    /// which is what a mob that asks has done: round a wall a little too long
+    /// for that it does not get, though the line from the wall's end on is
+    /// bare. (A fresh mob has a second more, and gets round it.)
+    #[test]
+    fn in_its_head_a_mob_has_the_patience_it_has_left() {
+        use crate::world::obstacles::{Obstacles, Prism};
+        let behind = |half: f32| {
+            let wall = Prism::rect(-0.3, -half, 0.3, half, 0.0, 16.0);
+            let t = crate::world::terrain::Terrain::flat(80, 0.5, 10.0).with_obstacles(
+                std::sync::Arc::new(Obstacles::from_prisms(&[wall]).unwrap()),
+            );
+            let on = |x: f32| t.ground_vec(on_plate(x, 0.0));
+            let mut e = chaser(on(-8.0), 1, Instant::now());
+            e.mob.speed = 1.8;
+            e.own_walk(&t, on(8.0))
+        };
+        assert_eq!(behind(8.3), Walk::There);
+        assert_eq!(behind(9.4), Walk::BySolids);
     }
 
     /// The other half of it: between two people it can walk to, with nothing

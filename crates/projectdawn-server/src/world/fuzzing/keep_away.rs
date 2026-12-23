@@ -573,6 +573,20 @@ enum Sent {
 /// How a mob at `from`, fresh and unhindered, fares that is sent at somebody
 /// who stands at `to`.
 fn sent_at(terrain: &Terrain, from: Vec3f, to: Vec3f, speed: f32, start: Instant) -> Sent {
+    sent_on(terrain, from, None, to, speed, start)
+}
+
+/// The same of one that is on its `way` along something that held it, as the
+/// mob of the fight may be: round a wall by the end it has set off for, where
+/// a fresh one would turn for the other.
+fn sent_on(
+    terrain: &Terrain,
+    from: Vec3f,
+    way: Option<(f32, f32)>,
+    to: Vec3f,
+    speed: f32,
+    start: Instant,
+) -> Sent {
     let (who, dt) = (PLAYERS[0], TICK_DT.as_secs_f32());
     let mut mob = Entity::from_spawn(0, from, template(speed, 10.0), start);
     // (However far off they are: a leash is nothing that stands between them.)
@@ -580,6 +594,7 @@ fn sent_at(terrain: &Terrain, from: Vec3f, to: Vec3f, speed: f32, start: Instant
     mob.target = Some(who);
     mob.threat.insert(who, 10.0);
     mob.transition(EnemyState::Chase, start);
+    mob.detour = way;
     for tick in 1..MAX_TICKS {
         let now = start + TICK_DT * tick;
         let by_ground = mob.held_by_ground;
@@ -640,8 +655,19 @@ fn tricked(trick: Option<(u64, Trick)>, mob: &Entity) -> bool {
     trick.is_some_and(|(id, _)| mob.target == Some(id))
 }
 
+/// A tick of a hold in which a blow landed: where the mob was and whoever it
+/// was after, and which of the hold's counts it went into.
+#[derive(Debug, Clone, Copy)]
+struct Blow {
+    from: Vec3f,
+    at: Vec3f,
+    by_ground: bool,
+    turned: bool,
+    walled: bool,
+}
+
 /// One hold (above), and what it has come to.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Hold {
     since: u32,
     open: u32,
@@ -676,9 +702,47 @@ struct Hold {
     /// straight line to them there is, but for a solid on it that the ground
     /// lets nobody round.
     again: u32,
+    /// The ticks a blow landed in.
+    blows: Vec<Blow>,
 }
 
 impl Hold {
+    /// The hold without the blows that landed while whoever the mob was after
+    /// stood where a mob sent from its place `gets_to`: those landed in a fight
+    /// like any other. (It stands rooted, one of two comes down to where it
+    /// could walk to them, and the other strikes it from a rock: a root and a
+    /// nuke, with somebody for it to come for.)
+    fn less_the_fair(&self, gets_to: &dyn Fn(Vec3f, Vec3f) -> bool) -> Hold {
+        let same = |a: Vec3f, b: Vec3f| a.distance_to(b) == 0.0;
+        let mut less = self.clone();
+        let mut asked: Vec<(Blow, bool)> = Vec::new();
+        for blow in &self.blows {
+            let known = asked
+                .iter()
+                .find(|(b, _)| same(b.from, blow.from) && same(b.at, blow.at));
+            let fair = match known {
+                Some((_, fair)) => *fair,
+                None => {
+                    let fair = gets_to(blow.from, blow.at);
+                    asked.push((*blow, fair));
+                    fair
+                }
+            };
+            if !fair {
+                continue;
+            }
+            less.open = less.open.saturating_sub(1);
+            if let Some((_, open)) = less.by_ground.as_mut().filter(|_| blow.by_ground) {
+                *open = open.saturating_sub(1);
+            }
+            if let Some(open) = less.since_turned.as_mut().filter(|_| blow.turned) {
+                *open = open.saturating_sub(1);
+            }
+            less.walled = less.walled.saturating_sub(u32::from(blow.walled));
+        }
+        less
+    }
+
     /// Whether it may have come round whatever it bumped and be running free
     /// at somebody, with ground between that has not stopped it yet. (Not one
     /// that was drawn off somebody it was kept from: the way to and fro between
@@ -1078,8 +1142,11 @@ fn fight(
         // Whether it can get to one of them after all, by a closer look: to
         // the place they are kept, wherever a trick has them.
         let another_would = |mob: &Entity| {
-            away.iter()
-                .any(|a| gets_to(&terrain, mob.pos, a.at, speed, start))
+            away.iter().any(|a| {
+                gets_to(&terrain, mob.pos, a.at, speed, start)
+                    || mob.detour.is_some()
+                        && sent_on(&terrain, mob.pos, mob.detour, a.at, speed, start) == Sent::There
+            })
         };
         let looked_again = |mob: &Entity| {
             another_would(mob)
@@ -1168,7 +1235,16 @@ fn fight(
                 if let Some(open) = h.since_turned.as_mut() {
                     *open += 1;
                 }
-                h.walled += u32::from(own_place && solids_alone());
+                let walled = own_place && solids_alone();
+                h.walled += u32::from(walled);
+                let after = targets.iter().find(|t| mob.target == Some(t.0));
+                h.blows.push(Blow {
+                    from: mob.pos,
+                    at: after.map_or(mob.pos, |t| t.1),
+                    by_ground: h.by_ground.is_some(),
+                    turned: h.since_turned.is_some(),
+                    walled,
+                });
                 let broken = |h: &Hold| {
                     let strict = h.by_ground.is_some_and(|(_, open)| open > GRACE_TICKS)
                         || h.since_turned.is_some_and(|open| open > GRACE_TICKS)
@@ -1176,7 +1252,10 @@ fn fight(
                     h.open > h.worth(speed) || strict
                 };
                 h.shut_in |= broken(h) && only_solids_between(&mob);
-                if broken(h) && looked_again(&mob) {
+                // (Or, by a closer look at each of those ticks, they were for
+                // a while where it could have got to them.)
+                let could_then = |from: Vec3f, at: Vec3f| gets_to(&terrain, from, at, speed, start);
+                if broken(h) && (looked_again(&mob) || !broken(&h.less_the_fair(&could_then))) {
                     report.looked = 1;
                     return Ok(report);
                 }
@@ -1490,6 +1569,11 @@ mod tests {
     fn a_way_found_is_a_way_taken() {
         use super::*;
         const EVERY_DAY: usize = 400;
+        /// Grounds past those of every day that are looked at all the same:
+        /// on each a mob's clock runs out a few steps after it has come round
+        /// something, with bare ground before it. (A walk that asked only the
+        /// ground from there on said it got there.)
+        const ALSO: [usize; 5] = [4839, 6175, 10425, 14965, 16595];
         let grounds = std::env::var("PD_SOAK_WAYS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -1499,9 +1583,12 @@ mod tests {
         // How many got there, were stopped by the ground, and by solids: where
         // it says there is a way, and where it says there is none.
         let mut fared = [[0u32; 3]; 2];
-        for i in 0..grounds {
+        for i in 0..grounds.max(ALSO[4] + 1) {
             let mut buf = vec![0u8; 900];
             rng.fill_bytes(&mut buf);
+            if i >= grounds && !ALSO.contains(&i) {
+                continue;
+            }
             let mut u = arbitrary::Unstructured::new(&buf);
             let Ok(ways) = ways_on_a_ground(&mut u, i % 8 == 5) else {
                 continue;

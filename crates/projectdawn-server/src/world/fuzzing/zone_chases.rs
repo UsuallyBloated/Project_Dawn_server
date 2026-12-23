@@ -414,9 +414,11 @@ const SETTLED: u32 = 300;
 /// of theirs lands. The one it is not after draws it off the other every
 /// `every` ticks. None, when it swung at one of them.
 ///
-/// With `fair` it is asked every second or so whether the mob could have walked
-/// to one of them from where it had got to: none either, where it could, since
-/// theirs is a fight like any other.
+/// With `fair` it is asked every second or so, and at every tick that would
+/// count, whether the mob could have walked to one of them from where it had
+/// got to: none either, where it could, since theirs is a fight like any other.
+/// (Every second alone missed a mob that came by such a spot for five ticks in
+/// two hundred, and was open there for two of them.)
 fn between_two(
     terrain: &Terrain,
     from: Vec3f,
@@ -451,7 +453,11 @@ fn between_two(
         }
         if !mob.is_evading(now) {
             let near = |p: &Vec3f| p.distance_to(mob.pos) <= SPELLS_REACH;
-            open += u32::from(tick > SETTLED && people.iter().any(near));
+            let counts = tick > SETTLED && people.iter().any(near);
+            if counts && fair && people.iter().any(|&p| gets_to(terrain, mob.pos, speed, p)) {
+                return 0;
+            }
+            open += u32::from(counts);
             for (id, _) in &at {
                 mob.resent(*id, 10.0);
                 *mob.aggro.entry(*id).or_insert(0.0) += 10.0;

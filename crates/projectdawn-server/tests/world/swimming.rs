@@ -326,9 +326,17 @@ async fn a_body_that_leaves_under_water_comes_back_as_it_left() {
     let h = start_with_terrain(lake()).await;
     let (mut c, char_id, session) = diver(&h, "Leava", false).await;
     let mut seq: u32 = 1;
-    // Up a metre and a half from the bed: neither the bed nor the surface.
-    steer(&mut c, &mut seq, v(0.0, 1.0, 0.0), 18).await;
-    let depth = own_position_now(&mut c, char_id).await;
+    // Up a metre and a half from the bed: neither the bed nor the surface. A little at
+    // a time, by where the body is: on a busy machine the moves come slower than the
+    // server's ticks, and a set number of them carries it further.
+    let mut depth = own_position_now(&mut c, char_id).await;
+    for _ in 0..8 {
+        if depth.y > BED + 1.3 {
+            break;
+        }
+        steer(&mut c, &mut seq, v(0.0, 1.0, 0.0), 5).await;
+        depth = own_position_now(&mut c, char_id).await;
+    }
     assert!(
         depth.y > BED + 1.0 && depth.y < LEVEL - FLOAT_DRAFT - 1.0,
         "part of the way up: {depth:?}"

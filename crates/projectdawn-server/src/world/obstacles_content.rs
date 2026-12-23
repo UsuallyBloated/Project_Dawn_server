@@ -14,7 +14,7 @@ use super::obstacles::{
     FLAG_STAND, FLAG_WALK, P2, STEP_UP,
 };
 use super::{npcs, safe_areas, terrain, zones};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How far a camp's spawn may be moved to stand clear of its own camp's
 /// scenery (`Obstacles::clear_of` at spawn): past this the camp and its set
@@ -699,24 +699,42 @@ const SHIP_WALK_CELL: f32 = 0.5;
 
 /// The walk search's cell, metres, and the most a move may drop (a stair's
 /// riser is 0.44 m; a terrace's retaining wall is 5 m and more).
-const WALK_CELL: f32 = 1.0;
+pub(super) const WALK_CELL: f32 = 1.0;
 const STAIR_DROP: f32 = 0.6;
 /// The most short steps a one-cell move may take (a slope as steep as the
 /// slope rule allows halves a step).
 const WALK_STEPS: usize = 16;
 
 /// The cells (`cell` apart, inside `window`) a body walks to from `start`,
-/// each with where it stands there: four neighbours a cell, each move taken
-/// in short steps by the movement step's own rules (`Terrain::foot_step`,
-/// then the obstacles' `resolve_at` on the body's span), and refused when a
-/// step is refused, turned aside, puts the head into a deck, drops further
-/// than `STAIR_DROP` or ends afloat.
+/// each with where it stands there: `walk_tree` without the ways.
 fn walk_reach(
     t: &terrain::Terrain,
     start: Vec3f,
     window: (f32, f32, f32, f32),
     cell: f32,
-) -> HashMap<(i32, i32), Vec3f> {
+) -> HashMap<Cell, Vec3f> {
+    walk_tree(t, start, window, cell)
+        .into_iter()
+        .map(|(k, (p, _))| (k, p))
+        .collect()
+}
+
+/// A cell of the walk search.
+pub(super) type Cell = (i32, i32);
+
+/// The cells (`cell` apart, inside `window`) a body walks to from `start`,
+/// each with where it stands there and the cell it came from (the first from
+/// itself): four neighbours a cell, each move taken
+/// in short steps by the movement step's own rules (`Terrain::foot_step`,
+/// then the obstacles' `resolve_at` on the body's span), and refused when a
+/// step is refused, turned aside, puts the head into a deck, drops further
+/// than `STAIR_DROP` or ends afloat.
+pub(super) fn walk_tree(
+    t: &terrain::Terrain,
+    start: Vec3f,
+    window: (f32, f32, f32, f32),
+    cell: f32,
+) -> HashMap<Cell, (Vec3f, Cell)> {
     let o = t.obstacles();
     let (x0, z0, x1, z1) = window;
     let key = |p: Vec3f| {
@@ -734,22 +752,52 @@ fn walk_reach(
     if let Some(p) = walk_move(t, o, first, c0) {
         first = p;
     }
-    let mut seen = HashMap::from([(k0, first)]);
+    let mut seen = HashMap::from([(k0, (first, k0))]);
     let mut queue = std::collections::VecDeque::from([k0]);
     while let Some(k) = queue.pop_front() {
-        let here = seen[&k];
+        let here = seen[&k].0;
         for d in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let n = (k.0 + d.0, k.1 + d.1);
             if seen.contains_key(&n) || !inside(centre(n)) {
                 continue;
             }
             if let Some(p) = walk_move(t, o, here, centre(n)) {
-                seen.insert(n, p);
+                seen.insert(n, (p, k));
                 queue.push_back(n);
             }
         }
     }
     seen
+}
+
+/// Whether a body walks back to where `tree` began from its cell `from`, the
+/// way it came. `home` holds the cells already known to, and takes the new
+/// ones.
+pub(super) fn walks_home(
+    t: &terrain::Terrain,
+    tree: &HashMap<Cell, (Vec3f, Cell)>,
+    from: Cell,
+    home: &mut HashSet<Cell>,
+) -> bool {
+    let mut way = Vec::new();
+    let mut k = from;
+    while !home.contains(&k) {
+        way.push(k);
+        let (here, before) = tree[&k];
+        let there = tree[&before].0;
+        if before != k
+            && !walk_move(t, t.obstacles(), here, P2::of(there))
+                .is_some_and(|p| (p.y - there.y).abs() < 0.3)
+        {
+            return false;
+        }
+        if before == k {
+            break;
+        }
+        k = before;
+    }
+    home.extend(way);
+    true
 }
 
 /// One move of the walk search: from `from` toward `to` in steps no longer

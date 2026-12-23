@@ -770,6 +770,88 @@ async fn nan_move_direction_is_dropped() {
     }
 }
 
+/// Nobody walks the world before entering it. A client that has connected
+/// and holds its EnterWorld back is in nobody's sight (no mob finds it, no
+/// player is told of it), and until 2026-12-22 its Moves moved it all the
+/// same: across the zone unseen and unhurt, told at every cell it crossed who
+/// and what was there, to enter (or quit and be saved) where it liked. Its
+/// Moves ask for nothing now, and it enters where it was saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_walks_the_world_before_entering_it() {
+    let h = start_both().await;
+    let (session, char_id, token) =
+        provision_client(&h.auth_url, "lurker", "Lurker", "Human", "Warrior").await;
+    let (w_session, w_char_id, w_token) =
+        provision_client(&h.auth_url, "lurkwatch", "Lurkwatch", "Elf", "Cleric").await;
+    let mut watcher = WorldClient::start(w_token, &w_session, w_char_id).await;
+    let mut lurker = WorldClient::start_in_the_lobby(token, &session, char_id).await;
+
+    // Two seconds at a run toward +x, never having entered: ten metres, as
+    // the server used to take it.
+    for sequence in 1..=40 {
+        lurker.send_move(
+            sequence,
+            Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        );
+        tick_one(&mut lurker.client, &mut lurker.transport);
+        tick_one(&mut watcher.client, &mut watcher.transport);
+        next_tick().await;
+    }
+    lurker.send_move(
+        41,
+        Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+    );
+    lurker.enter_world().await;
+
+    // The watcher is told of the body where it came into the world: where
+    // every new character is put, not ten metres along from there.
+    let spawn = watcher
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::EntitySpawn { id, .. } if *id == char_id as u64),
+        )
+        .await
+        .expect("the watcher is told of the body when it enters");
+    let ServerWorldMsg::EntitySpawn { pos: entered, .. } = spawn else {
+        unreachable!()
+    };
+    let own = own_position_now(&mut watcher, w_char_id).await;
+    let apart = ((entered.x - own.x).powi(2) + (entered.z - own.z).powi(2)).sqrt();
+    assert!(
+        apart < 1.0,
+        "it entered {apart:.2} m from where a new character stands ({entered:?}, the \
+         watcher at {own:?}): it walked before it was in the world"
+    );
+    // And from there it walks as anyone does.
+    for sequence in 42..=61 {
+        lurker.send_move(
+            sequence,
+            Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        );
+        tick_one(&mut lurker.client, &mut lurker.transport);
+        tick_one(&mut watcher.client, &mut watcher.transport);
+        next_tick().await;
+    }
+    let after = own_position_now(&mut lurker, char_id).await;
+    assert!(
+        after.x - entered.x > 2.0,
+        "in the world it walks: from {entered:?} to {after:?}"
+    );
+}
+
 /// The player target broadcast (target-of-target) was dead on the client
 /// from 2026-05-29 to 2026-10-12, so the server path was never exercised in
 /// play. Reviving it, the server fanned every SetTarget to EVERY player in the

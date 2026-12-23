@@ -662,6 +662,34 @@ impl WorldClient {
         answer
     }
 
+    /// Connected and not yet in the world (the lobby): `enter_world` is the
+    /// rest of `start`.
+    pub async fn start_in_the_lobby(
+        token_bytes: Vec<u8>,
+        session_token_hex: &str,
+        char_id: i64,
+    ) -> Self {
+        let mut this = Self::handshake_and_connect(token_bytes, session_token_hex, char_id).await;
+        this.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::ConnectOk { .. })
+        })
+        .await
+        .expect("ConnectOk arrived");
+        this
+    }
+
+    pub async fn enter_world(&mut self) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::EnterWorld,
+        );
+        for _ in 0..4 {
+            tick_one(&mut self.client, &mut self.transport);
+            next_tick().await;
+        }
+    }
+
     pub async fn start(token_bytes: Vec<u8>, session_token_hex: &str, char_id: i64) -> Self {
         let mut this = Self::handshake_and_connect(token_bytes, session_token_hex, char_id).await;
         this.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {

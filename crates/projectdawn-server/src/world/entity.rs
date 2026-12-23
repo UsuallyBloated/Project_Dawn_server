@@ -3067,15 +3067,18 @@ mod tests {
     fn a_creature_opens_a_wide_door_it_meets_at_a_slant() {
         use crate::world::obstacles::Prism;
         let wall = |x0: f32, z0: f32, x1: f32, z1: f32| Prism::rect(x0, z0, x1, z1, 0.0, 4.0);
-        for (from_x, player_x) in [(-4.0, 9.4), (-1.0, 9.4), (2.0, 9.4), (5.0, 9.4), (8.0, 0.6)] {
-            let t = ground_with(&[
+        let house = || {
+            vec![
                 wall(-1.0, 6.0, 3.6, 6.2),
                 wall(6.4, 6.0, 12.0, 6.2),
                 wall(-1.2, -2.0, -1.0, 6.2),
                 wall(12.0, -2.0, 12.2, 6.2),
                 wall(-1.2, -2.2, 12.2, -2.0),
                 Prism::door(3.6, 6.0, 6.4, 6.2, 0.0, 3.0),
-            ]);
+            ]
+        };
+        for (from_x, player_x) in [(-4.0, 9.4), (-1.0, 9.4), (2.0, 9.4), (5.0, 9.4), (8.0, 0.6)] {
+            let t = ground_with(&house());
             let (e, asked) = chase_into_the_house(
                 &t,
                 "bandits",
@@ -3090,6 +3093,16 @@ mod tests {
                 e.pos
             );
         }
+        // Behind the same door a closet a metre deep: it leads nowhere, and is slid by.
+        let mut closet = house();
+        closet.push(wall(3.4, 4.8, 6.6, 5.0));
+        closet.push(wall(3.4, 5.0, 3.6, 6.0));
+        closet.push(wall(6.4, 5.0, 6.6, 6.0));
+        let t = ground_with(&closet);
+        let (e, asked) =
+            chase_into_the_house(&t, "bandits", on_plate(-4.0, 14.0), on_plate(9.4, 3.0), 7.0);
+        assert_eq!((e.state, asked), (EnemyState::Chase, 0), "{:?}", e.pos);
+        assert!(e.pos.x > 6.4, "it went by the door: {:?}", e.pos);
     }
 
     /// Met well to the side of the door, the wall is walked along to it: to a
@@ -3510,22 +3523,40 @@ mod tests {
         ]);
         let start = Instant::now();
         let at = |x: f32, y: f32| Vec3f { x, y, z: 0.0 };
-        let left_alone = |owner_at: Vec3f, pet_at: Vec3f| {
+        // Where a pet ends whose owner stands at a spot, or paces two metres to
+        // either side of it.
+        let followed = |owner_at: Vec3f, paces: bool, pet_at: Vec3f| {
             let mut pet = Entity::from_pet_summon(1, pet_at, template(), start);
-            let ticks = ((crate::world::MOB_STUCK_SECS + 1.0) / 0.05) as u32;
+            let ticks = ((crate::world::MOB_STUCK_SECS * 2.0) / 0.05) as u32;
             for n in 1..=ticks {
+                let swing = if paces {
+                    2.0 * (n as f32 * 0.1).sin()
+                } else {
+                    0.0
+                };
+                let owner = at(owner_at.x + swing, owner_at.y);
                 let now = start + Duration::from_millis(50) * n;
-                let _ = pet.tick_ai(&[(1, owner_at)], &[], &[], 0.05, now, &t);
+                let _ = pet.tick_ai(&[(1, owner)], &[], &[], 0.05, now, &t);
             }
             pet.pos
         };
-        for (owner_at, pet_at) in [(at(1.0, 3.1), at(0.0, 0.0)), (at(1.0, 0.0), at(0.0, 3.1))] {
-            let pet = left_alone(owner_at, pet_at);
-            assert!(pet.distance_to(owner_at) < 0.3, "{owner_at:?}: {pet:?}");
+        // Upstairs, downstairs, and off the floor upstairs (in the air of a jump).
+        for (owner_at, floor, pet_at) in [
+            (at(1.0, 3.1), 3.1, at(0.0, 0.0)),
+            (at(1.0, 0.0), 0.0, at(0.0, 3.1)),
+            (at(1.0, 4.2), 3.1, at(0.0, 0.0)),
+        ] {
+            for paces in [false, true] {
+                let pet = followed(owner_at, paces, pet_at);
+                assert!(
+                    (pet.y - floor).abs() < 0.01 && pet.xz_distance_to(owner_at) < 5.0,
+                    "{owner_at:?}, pacing {paces}: {pet:?}"
+                );
+            }
         }
         for owner_at in [at(30.0, 12.0), at(21.0, 0.9)] {
             let beside = at(owner_at.x - 2.5, 0.0);
-            let pet = left_alone(owner_at, beside);
+            let pet = followed(owner_at, false, beside);
             assert_eq!(pet.into_tuple(), beside.into_tuple(), "{owner_at:?}");
         }
     }

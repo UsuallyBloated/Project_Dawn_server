@@ -1417,7 +1417,6 @@ impl Obstacles {
         [DECK_EPS, STEP_UP]
             .into_iter()
             .map(|up| terrain.body_floor(pos.x, pos.z, pos.y, up))
-            .filter(|y| (y - pos.y).abs() <= STEP_UP)
             .find(|&y| {
                 self.room_at(P2::of(pos), BODY_RADIUS, Span::on_foot(y))
                     .is_some_and(|p| {
@@ -3268,6 +3267,30 @@ mod tests {
         for put in [o.place(&ground, asked), o.place_player(&ground, asked)] {
             assert!(put.z > 0.0 && put.xz_distance_to(asked) < 1.5, "{put:?}");
         }
+    }
+
+    /// A player's body has room in a pocket a later build has closed round it, and is
+    /// put out of it: it could neither walk nor jump away.
+    #[test]
+    fn a_player_left_in_a_pocket_is_put_out_of_it() {
+        let solids = [
+            Prism::rect(-1.0, -1.0, 1.0, -0.7, 0.0, 3.0),
+            Prism::rect(-1.0, 0.7, 1.0, 1.0, 0.0, 3.0),
+            Prism::rect(-1.0, -0.7, -0.7, 0.7, 0.0, 3.0),
+            Prism::rect(0.7, -0.7, 1.0, 0.7, 0.0, 3.0),
+        ];
+        let ground = super::super::terrain::Terrain::flat(8, 10.0, 0.0).with_obstacles(
+            std::sync::Arc::new(Obstacles::from_prisms(&solids).unwrap()),
+        );
+        let left_at = Vec3f {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let o = ground.obstacles();
+        assert!(o.is_free_at(P2::of(left_at), BODY_RADIUS, Span::on_foot(0.0)));
+        let put = o.place_player(&ground, left_at);
+        assert!(put.x.abs().max(put.z.abs()) > 1.39, "{put:?}");
     }
 
     /// The walk soak's find of 2026-12-10: a body put down where it would

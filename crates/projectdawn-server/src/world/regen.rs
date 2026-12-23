@@ -104,8 +104,8 @@ pub fn natural_regen_allowed(hunger_secs: f32, thirst_secs: f32) -> (bool, bool,
 /// exploit (a seated auto-attacker keeping the sit rate mid-fight). And only
 /// with the ground under them: nothing can touch anyone aboard a vehicle, so a
 /// deck high over a camp would be a place to rest between pulls that no mob
-/// ever finds; sitting there is sitting to look at, to camp out and to
-/// memorize a spell, as a seat is.
+/// ever finds; sitting down there is sitting to look at, to camp out and to
+/// memorize a spell. (A seat is not sitting down. It will do to camp out.)
 pub(super) fn sitting_bonus_applies(conn: &PerConnection, now: Instant) -> bool {
     sitting_bonus_from(
         conn.is_sitting && conn.aboard.is_none(),

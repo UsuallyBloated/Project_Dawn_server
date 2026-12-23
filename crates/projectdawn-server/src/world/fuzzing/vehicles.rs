@@ -75,9 +75,10 @@
 //! * a seat is taken only by the living, on the ground, out of a fight and
 //!   past the wait, within the kind's reach of the hull along a clear run,
 //!   on a vehicle not moving faster than a run; a deck is come aboard by the
-//!   nearest gangway, and its seats are taken from beside them; a vehicle
-//!   appears only under its owner, on a spot a body could be set down on,
-//!   with its owner at the helm;
+//!   nearest gangway (its owner goes straight to its helm, when nobody has
+//!   it), and its seats are taken from beside them; a vehicle appears only
+//!   under its owner, on a spot a body could be set down on, with its owner
+//!   at the helm;
 //! * nobody leaves a seat without a cause, and whoever leaves is on the
 //!   ground at a spot the soak's own reading calls a landing spot (dry, bare,
 //!   landable, room for a body): under the vehicle, or at the foot of the
@@ -1150,6 +1151,18 @@ fn low_spot(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<Vec3f> 
     })
 }
 
+/// Where everyone aboard a vehicle is put when it ends where it is, and
+/// whether it had landed there, by the soak's own reading of the design: an
+/// air vehicle that is low has, and they get off it; from any other they are
+/// put at its set-down spot.
+fn ends_at(terrain: &Terrain, v: &VehicleWas) -> (Vec3f, bool) {
+    let low = match v.kind.medium {
+        Medium::Air => low_spot(terrain, v.kind, v.pose),
+        Medium::Water => None,
+    };
+    (low.unwrap_or(v.set_down), low.is_some())
+}
+
 /// The level of the water at (x, z) when a boat of this kind floats on it,
 /// by the soak's own reading of the design: water a swimmer reaches from
 /// the town, at least the kind's draft deep and no steeper than a boat
@@ -1913,7 +1926,8 @@ impl Voyage {
                         }
                         // Down the nearest gangway (from where they were
                         // aboard) whose foot is a place for a body in reach
-                        // of the hull; under its middle where none is.
+                        // of the hull, and no drop from it; under its middle
+                        // where none is.
                         let stood = match (was.deck, was.aboard) {
                             (Some(body), _) => P2::of(body.pos),
                             (None, Some((_, n))) => v
@@ -1942,7 +1956,10 @@ impl Voyage {
                                 },
                                 Medium::Water => water_spot_at(terrain, x, z)?,
                             };
-                            (fits(terrain, v.kind.medium, at)
+                            let no_drop = v.kind.medium == Medium::Water
+                                || v.pose.pos.y - at.y <= VEHICLE_LAND_HEIGHT + EPS;
+                            (no_drop
+                                && fits(terrain, v.kind.medium, at)
                                 && rules::in_boarding_reach(terrain, v.kind, v.pose, at))
                             .then_some(at)
                         });
@@ -2005,15 +2022,7 @@ impl Voyage {
                                 self.report.put_away_helm_empty += 1;
                             }
                         }
-                        // Landed, everyone is put where they would get off it;
-                        // else at its set-down spot.
-                        let low = low_spot(terrain, v.kind, v.pose).unwrap_or(v.set_down);
-                        let near = |at: Vec3f| conn.pos.xz_distance_to(at) <= EPS;
-                        let at = match (landed, sure) {
-                            (true, true) => low,
-                            (_, false) if near(low) => low,
-                            _ => v.set_down,
-                        };
+                        let (at, _) = ends_at(terrain, v);
                         self.judge_set_down(cid, at, "put away", v.kind.medium);
                         self.report.set_down += 1;
                         if v.kind.medium == Medium::Water {
@@ -2071,14 +2080,15 @@ impl Voyage {
                     let Some(v) = mid_v.get(&vid) else {
                         panic!("player {cid} was aboard nothing, {}", self.what());
                     };
-                    self.judge_set_down(cid, v.set_down, "the vehicle ended", v.kind.medium);
+                    let (at, landed) = ends_at(terrain, v);
+                    self.judge_set_down(cid, at, "the vehicle ended", v.kind.medium);
                     self.report.set_down += 1;
                     if v.kind.medium == Medium::Water {
                         self.report.into_the_water += 1;
                     }
                     // Only an owner whose deed went while they rode pays, and
-                    // only what the height costs (nothing over water deep
-                    // enough to catch a fall).
+                    // only what the height costs (nothing where it had landed,
+                    // nor over water deep enough to catch a fall).
                     let deed_went = cid == v.owner && !conn.inventory.holds(v.deed);
                     // (Over the floor under its hull, or over where they are
                     // set down: whichever is more.)
@@ -2088,7 +2098,7 @@ impl Voyage {
                     let cushioned = terrain
                         .water_level(mx, mz)
                         .is_some_and(|level| level - terrain.ground(mx, mz) >= CUSHION);
-                    let cost = if deed_went && !cushioned {
+                    let cost = if deed_went && !landed && !cushioned {
                         landing_cost(height)
                     } else {
                         0.0

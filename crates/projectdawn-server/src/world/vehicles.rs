@@ -989,10 +989,11 @@ pub fn set_down_spot(terrain: &Terrain, medium: Medium, x: f32, z: f32) -> Optio
 /// Where a body leaving a vehicle of this kind at `pose` from `from` (a point
 /// of its frame: where on the deck it stands, the seat it sits in) is put,
 /// when there is anywhere: down the nearest gangway whose foot is a spot of
-/// the vehicle's medium (`set_down_spot`) from which the vehicle could be
-/// boarded (so a gangway leads through no wall and onto no ledge out of
-/// reach), else under the vehicle (`under_the_hull`), which is where everyone
-/// leaves a vehicle that has no deck.
+/// the vehicle's medium (`set_down_spot`) that is no drop (`no_drop`) and
+/// from which the vehicle could be boarded (so a gangway leads through no
+/// wall and onto no ledge out of reach), else under the vehicle
+/// (`under_the_hull`), which is where everyone leaves a vehicle that has no
+/// deck.
 pub fn way_off(terrain: &Terrain, kind: &VehicleKind, pose: Pose, from: P2) -> Option<Vec3f> {
     let gangways = kind
         .deck
@@ -1003,17 +1004,24 @@ pub fn way_off(terrain: &Terrain, kind: &VehicleKind, pose: Pose, from: P2) -> O
         .iter()
         .find_map(|g| {
             let (x, z) = pose.to_world(g.ground.x, g.ground.z);
-            set_down_spot(terrain, kind.medium, x, z)
-                .filter(|spot| in_boarding_reach(terrain, kind, pose, *spot))
+            set_down_spot(terrain, kind.medium, x, z).filter(|spot| {
+                no_drop(kind, pose, *spot) && in_boarding_reach(terrain, kind, pose, *spot)
+            })
         })
         .or_else(|| under_the_hull(terrain, kind, pose))
 }
 
+/// Whether a body leaving a vehicle at `pose` steps down to `spot` and does
+/// not drop to it: off an air vehicle it is no further under the hull's base
+/// than one lands from (`VEHICLE_LAND_HEIGHT`). A boat lies on the water.
+fn no_drop(kind: &VehicleKind, pose: Pose, spot: Vec3f) -> bool {
+    kind.medium != Medium::Air || pose.pos.y - spot.y <= VEHICLE_LAND_HEIGHT + 1e-3
+}
+
 /// The spot under a vehicle a body leaving it may be set down on, when there
 /// is one: a spot of its medium (`set_down_spot`) under its middle; for an air
-/// vehicle one no further under the hull's base than a vehicle lands from
-/// (`VEHICLE_LAND_HEIGHT`), under its middle or, where that will not do, under
-/// the part of its hull nearest the middle where it will.
+/// vehicle one that is no drop (`no_drop`), under its middle or, where that
+/// will not do, under the part of its hull nearest the middle where it will.
 ///
 /// How low a vehicle is, is read under the highest ground its hull is over
 /// (`hull_floor`), which is what it would come to rest on. A long hull with
@@ -1025,9 +1033,7 @@ pub fn way_off(terrain: &Terrain, kind: &VehicleKind, pose: Pose, from: P2) -> O
 /// middle is further over the ground than that (and let nobody off it).
 pub fn under_the_hull(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> Option<Vec3f> {
     let spot = |x: f32, z: f32| {
-        set_down_spot(terrain, kind.medium, x, z).filter(|spot| {
-            kind.medium != Medium::Air || pose.pos.y - spot.y <= VEHICLE_LAND_HEIGHT + 1e-3
-        })
+        set_down_spot(terrain, kind.medium, x, z).filter(|spot| no_drop(kind, pose, *spot))
     };
     spot(pose.pos.x, pose.pos.z).or_else(|| {
         if kind.medium != Medium::Air {
@@ -1426,8 +1432,9 @@ pub(crate) mod tests {
                 };
                 pose.pos.y = hull_floor(&terrain, ship, pose);
                 let off = way_off(&terrain, ship, pose, P2::new(0.0, 0.0));
-                // (By a gangway as far down as she is boarded from.)
-                let far = VEHICLE_LAND_HEIGHT.max(ship.boarding_reach) + 1e-3;
+                // (By a gangway too: hers was a step of nearly five metres
+                // down, as far as she can be boarded from.)
+                let far = VEHICLE_LAND_HEIGHT + 1e-3;
                 assert!(
                     off.is_some_and(|s| pose.pos.y - s.y <= far
                         && (s.y - terrain.ground(s.x, s.z)).abs() < 1e-3),

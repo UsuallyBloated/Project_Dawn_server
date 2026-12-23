@@ -2,25 +2,6 @@
 
 use super::*;
 
-/// Award a kill to the creditor's group: split the XP pool (with
-/// GROUP_XP_BONUS when grouped) among online members and count the kill
-/// against each member's active quest objectives (PD_W0024 — the server
-/// counts kills now; each increment fans a private `QuestProgress`, which
-/// replaced the old `KillCredit`). EQ semantics: the group split applies
-/// regardless of HOW the mob died — melee, spell, or pet — so all three kill
-/// paths route here. Solo creditor = full base XP. Owned victims (pets /
-/// charmed mobs) award nothing — no XP and no quest credit (the warder is
-/// literally named "Wolf"). Non-player or fully-disconnected creditors award
-/// nothing.
-///
-/// Eligibility (decided 2026-09-19): an XP share goes only to members who
-/// are online, ALIVE, and within `GROUP_SHARE_RANGE` of the dying
-/// enemy — the coin split's range rule, plus the alive filter, because a
-/// corpse lying beside the mob would otherwise still collect under pure
-/// proximity, and classic EQ pays a corpse nothing. Alive means
-/// `!death_processed && hp > 0.0`: the death sweep runs at end of tick, so
-/// a member dropped by the mob's last swing in the SAME tick as the kill
-/// is a corpse by hp before the flag catches up. The kill-creditor is
 /// What a kill does to standings and alignment (factions, 2026-10-23), read
 /// off the dying entity before its borrow ends: its faction and alignment
 /// tier, the hit it is worth, and the players on its hate list.
@@ -79,6 +60,25 @@ pub(super) fn kill_pays(
         .is_none_or(|c| !c.untouchable())
 }
 
+/// Award a kill to the creditor's group: split the XP pool (with
+/// GROUP_XP_BONUS when grouped) among online members and count the kill
+/// against each member's active quest objectives (PD_W0024 — the server
+/// counts kills now; each increment fans a private `QuestProgress`, which
+/// replaced the old `KillCredit`). EQ semantics: the group split applies
+/// regardless of HOW the mob died — melee, spell, or pet — so all three kill
+/// paths route here. Solo creditor = full base XP. Owned victims (pets /
+/// charmed mobs) award nothing — no XP and no quest credit (the warder is
+/// literally named "Wolf"). Non-player or fully-disconnected creditors award
+/// nothing.
+///
+/// Eligibility (decided 2026-09-19): an XP share goes only to members who
+/// are online, ALIVE, and within `GROUP_SHARE_RANGE` of the dying
+/// enemy — the coin split's range rule, plus the alive filter, because a
+/// corpse lying beside the mob would otherwise still collect under pure
+/// proximity, and classic EQ pays a corpse nothing. Alive means
+/// `!death_processed && hp > 0.0`: the death sweep runs at end of tick, so
+/// a member dropped by the mob's last swing in the SAME tick as the kill
+/// is a corpse by hp before the flag catches up. The kill-creditor is
 /// exempt from the RANGE half only (a pet owner may legitimately direct a
 /// kill from afar, and the coin analogue — the looter — always collects),
 /// never from the alive half. The pool divides among eligible members only.

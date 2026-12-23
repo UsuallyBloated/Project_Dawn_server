@@ -475,15 +475,22 @@ impl Terrain {
     /// Whether a player may step from `from` to `to` in one tick: the rise
     /// between the two grounds is at most the run times `tan(SLOPE_LIMIT_DEG)`,
     /// with `SLOPE_SLACK` of that for rounding, and a step that rises does not
-    /// land on ground steeper than that. An angle, whatever the step's length,
-    /// so a step too short to measure climbs nothing. Downhill is always
-    /// allowed; a non-finite step never is.
+    /// land on ground steeper than that, going up it. An angle, whatever the
+    /// step's length, so a step too short to measure climbs nothing. Downhill
+    /// is always allowed; a non-finite step never is.
     ///
     /// The second half is the face itself: a step's own grade on a face of
     /// gradient g is g times the cosine of its angle to straight uphill, so a
     /// diagonal climbs a 63 degree face at 55 and zigzags up any face at all.
     /// The client's body cannot (it slides off ground steeper than its floor
     /// limit whichever way it faces), so neither may a modified client.
+    ///
+    /// Going up it: up a gentle slope to a cliff's edge the last step can end
+    /// a hair past the edge and still higher than it began. That is no climb,
+    /// and two shorter steps would have been taken. Refused, it was refused
+    /// again in every tick after: one run in 37 off a cliff on the real zone
+    /// stopped at the edge, a mob's for good, and a player's with their own
+    /// screen showing them over it (2026-12-23).
     pub fn slope_ok(&self, from: Vec3f, to: Vec3f) -> bool {
         if !(from.x.is_finite() && from.z.is_finite() && to.x.is_finite() && to.z.is_finite()) {
             return false;
@@ -497,8 +504,15 @@ impl Terrain {
         if rise > run * limit {
             return false;
         }
-        let (gx, gz) = self.gradient(to.x, to.z);
-        (gx * gx + gz * gz).sqrt() <= limit
+        !self.up_a_face(to.x, to.z, (to.x - from.x, to.z - from.z))
+    }
+
+    /// Whether the ground at (x, z) is too steep to climb and a step that goes
+    /// `along` goes up it there.
+    fn up_a_face(&self, x: f32, z: f32, along: (f32, f32)) -> bool {
+        let (gx, gz) = self.gradient(x, z);
+        let limit = slope_limit_tan() * (1.0 + SLOPE_SLACK);
+        gx * along.0 + gz * along.1 > 0.0 && (gx * gx + gz * gz).sqrt() > limit
     }
 
     /// Whether a body on the bare ground at `from` could walk to `to`: the
@@ -763,8 +777,9 @@ impl Terrain {
 
     /// Whether a body on foot at `from` may stand at `to`'s XZ after a step:
     /// onto a standable top within `STEP_UP` of its feet, yes; off a top,
-    /// onto ground no more than `STEP_UP` over its feet that is no face (or
-    /// any ground lower than its feet); on the ground, the slope rule.
+    /// onto ground no more than `STEP_UP` over its feet that is no face it
+    /// goes up (or any ground lower than its feet); on the ground, the slope
+    /// rule.
     pub fn foot_step_ok(&self, from: Vec3f, to: Vec3f) -> bool {
         if self.top_within_step(from, to.x, to.z).is_some() {
             return true;
@@ -777,9 +792,8 @@ impl Terrain {
             if ground <= from.y {
                 return true;
             }
-            let (gx, gz) = self.gradient(to.x, to.z);
-            let limit = slope_limit_tan() * (1.0 + SLOPE_SLACK);
-            return ground - from.y <= STEP_UP && (gx * gx + gz * gz).sqrt() <= limit;
+            return ground - from.y <= STEP_UP
+                && !self.up_a_face(to.x, to.z, (to.x - from.x, to.z - from.z));
         }
         self.slope_ok(from, to)
     }
@@ -1187,6 +1201,39 @@ mod tests {
             p = step.pos;
         }
         assert_eq!((p.x, p.y, p.z), (start.x, start.y, start.z), "{p:?}");
+    }
+
+    /// The last step up a gentle slope may end past a cliff's edge, higher
+    /// than it began: it is taken, as the two shorter ones it stands for are.
+    /// Nothing that goes up the cliff is.
+    #[test]
+    fn a_step_over_a_crest_is_no_climb() {
+        // Up a gentle slope to x = 0, and down a cliff from there.
+        let heights = (0..5).flat_map(|_| [2.0f32, 3.0, 4.0, 0.0, -4.0]).collect();
+        let t = Terrain::from_heights(4, 2.0, [0.0; 3], -10.0, heights).unwrap();
+        let limit = slope_limit_tan();
+        assert!(t.gradient(1.0, 0.1).0 < -limit, "the cliff is a face");
+        for step in [0.05f32, 0.1, 0.225, 0.3] {
+            // (Of a step that crosses the crest, so much of it is before it.)
+            for before in [0.1f32, 0.5, 0.85, 0.95, 0.99] {
+                let from = t.ground_vec(at(-step * before, 0.1));
+                let to = t.ground_vec(at(step * (1.0 - before), 0.1));
+                assert!(t.slope_ok(from, to), "{step} m, {before} of it before");
+                // And back up over it is a climb, however little of it: the
+                // face's own foot is not the crest's.
+                if before < 0.5 {
+                    assert!(!t.slope_ok(to, t.ground_vec(at(to.x - 0.01, 0.1))));
+                }
+            }
+        }
+        // On the face itself nothing that gains height is taken, straight up
+        // or aslant.
+        let on = t.ground_vec(at(1.0, 0.1));
+        for k in 0..64 {
+            let (sin, cos) = (k as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+            let to = t.ground_vec(at(on.x + 0.1 * cos, on.z + 0.1 * sin));
+            assert_eq!(t.slope_ok(on, to), to.y <= on.y, "{k}: {} m", to.y - on.y);
+        }
     }
 
     /// A step at an angle to straight uphill climbs a face at less than the

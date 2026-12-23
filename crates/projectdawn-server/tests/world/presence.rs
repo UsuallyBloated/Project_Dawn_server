@@ -852,6 +852,63 @@ async fn nobody_walks_the_world_before_entering_it() {
     );
 }
 
+/// Nor does anybody rest or cast there. A client in its lobby could sit, rest
+/// at the seated rate, learn to meditate and run a cast bar where no mob could
+/// find it, and come into the world seated, with the cast ready to let go (the
+/// review of 2026-12-23).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_rests_or_casts_before_entering_the_world() {
+    let h = start_both().await;
+    let (session, char_id, token) =
+        provision_client(&h.auth_url, "rester", "Rester", "Human", "Cleric").await;
+    let (w_session, w_char_id, w_token) =
+        provision_client(&h.auth_url, "restwatch", "Restwatch", "Elf", "Warrior").await;
+    let mut watcher = WorldClient::start(w_token, &w_session, w_char_id).await;
+    let mut rester = WorldClient::start_in_the_lobby(token, &session, char_id).await;
+
+    rester.send_sit();
+    rester.send_cast_start("Healing Light", 1.2);
+    rester.pump_alive_for(Duration::from_millis(1_400)).await;
+    rester.enter_world().await;
+    rester.send_cast_spell("Healing Light", None);
+
+    // The cast is refused: its bar never ran.
+    let refused = rester
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::CastFail { caster, .. } if *caster == char_id as u64),
+        )
+        .await;
+    assert!(
+        refused.is_some(),
+        "a bar that ran in the lobby lets a cast go in the world"
+    );
+    // And whoever sees them come in sees them on their feet.
+    let seen = watcher.collect_for(Duration::from_secs(1)).await;
+    assert!(
+        seen.iter()
+            .any(|m| matches!(m, ServerWorldMsg::EntitySpawn { id, .. } if *id == char_id as u64)),
+        "the watcher is told of them"
+    );
+    let posed: Vec<_> = seen
+        .iter()
+        .filter(|m| matches!(m, ServerWorldMsg::PlayerPose { id, .. } if *id == char_id as u64))
+        .collect();
+    assert!(posed.is_empty(), "they came in posed: {posed:?}");
+    // Asked again in the world, they sit.
+    rester.send_sit();
+    rester.pump_alive_for(Duration::from_millis(300)).await;
+    let sat = watcher
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::PlayerPose { id, .. } if *id == char_id as u64),
+        )
+        .await;
+    assert!(sat.is_some(), "in the world they are seen to sit");
+}
+
 /// The player target broadcast (target-of-target) was dead on the client
 /// from 2026-05-29 to 2026-10-12, so the server path was never exercised in
 /// play. Reviving it, the server fanned every SetTarget to EVERY player in the

@@ -656,6 +656,33 @@ pub fn handle_message(
         return Outcome::Continue;
     }
     conn.touch(now);
+    // ── The door ─────────────────────────────────────────────────────────
+    // A client that has connected and not yet sent EnterWorld is in nobody's
+    // sight: no mob can find it, no player is told of it, it does not
+    // breathe. All it may do is come in, or go. Until 2026-12-23 each arm
+    // below asked that for itself, and some did not: a modified client that
+    // held its EnterWorld back walked the whole zone unseen and unhurt (past
+    // every camp, to a corpse, to a named mob's door), was told who and what
+    // was in each place it crossed, and entered, or quit and was saved, where
+    // it liked; and it sat, rested and learned to meditate out of everyone's
+    // reach, and came in with a cast bar already full. An honest client sends
+    // nothing else from its lobby, so nobody is told.
+    if !conn.in_world
+        && !matches!(
+            msg,
+            ClientWorldMsg::Connect { .. }
+                | ClientWorldMsg::EnterWorld
+                | ClientWorldMsg::Heartbeat
+                | ClientWorldMsg::Disconnect
+        )
+    {
+        tracing::debug!(
+            char_id = conn.char_id,
+            refused = message_name(&msg),
+            "refused before entering the world"
+        );
+        return Outcome::Continue;
+    }
     // ── The dead-state gate (playtest 2026-09-23) ────────────────────────
     // A dead player looted their own corpse before respawning and kept all
     // the gear, voiding the corpse run. The death lock only covered Move,
@@ -844,22 +871,6 @@ pub fn handle_message(
             // and let a player wander into more mobs while awaiting respawn.
             // Cleared by Respawn, which resets `death_processed`.
             if conn.death_processed {
-                return Outcome::Continue;
-            }
-            if !conn.ready {
-                // Client started sending moves before completing the
-                // handshake — drop silently.
-                return Outcome::Continue;
-            }
-            // Nobody walks the world before entering it. A body that has
-            // connected and not yet sent EnterWorld is in nobody's sight: no
-            // mob can find it, no player is told of it, it does not breathe.
-            // Moved by its Moves all the same, as it was until 2026-12-22, a
-            // modified client that held EnterWorld back walked the whole
-            // zone unseen and unhurt (past every camp, to a corpse, to a
-            // named mob's door), was told who and what was in each place it
-            // crossed, and entered, or quit and was saved, where it liked.
-            if !conn.in_world {
                 return Outcome::Continue;
             }
             // A forged non-finite direction (NaN/Inf) would slip through

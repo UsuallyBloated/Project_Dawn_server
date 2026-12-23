@@ -61,14 +61,49 @@ pub fn handle_arbitrary(data: &[u8]) {
 
 /// Handle one message for a fresh character in the world, the way the tick's
 /// intake does. The character is a GM, so the dev commands' arms are reached
-/// too.
+/// too. Before that, the same message from one still in its lobby.
 fn handle(msg: protocol::world::ClientWorldMsg) {
     let mut server = renet::RenetServer::new(super::connection_config());
     server.add_connection(CLIENT);
+    handle_in_the_lobby(&mut server, msg.clone());
     let mut conn = PerConnection::from_spawn(spawn(), Instant::now());
     conn.in_world = true;
     conn.is_gm = true;
     let _ = handlers::handle_message(&mut server, &mut conn, CLIENT, msg, Instant::now());
+}
+
+/// The same message from a client that has connected and not entered the
+/// world. All it can do is come in or go: anything else is nothing at all, no
+/// intent for the tick and nothing about the character changed.
+fn handle_in_the_lobby(server: &mut renet::RenetServer, msg: protocol::world::ClientWorldMsg) {
+    use protocol::world::ClientWorldMsg as Msg;
+    if matches!(
+        msg,
+        Msg::Connect { .. } | Msg::EnterWorld | Msg::Heartbeat | Msg::Disconnect
+    ) {
+        return;
+    }
+    let mut conn = PerConnection::from_spawn(spawn(), Instant::now());
+    conn.ready = true;
+    conn.is_gm = true;
+    let what = |c: &PerConnection| {
+        format!(
+            "{:?}",
+            (
+                (c.pos, c.yaw, c.is_sitting, c.crouching, c.current_target),
+                (&c.cast_spell_name, c.cast_set_at, c.cast_start_pos),
+                (c.pvp_override_on, c.autosplit, c.hp, c.mp, c.stamina),
+            )
+        )
+    };
+    let before = what(&conn);
+    let sent = format!("{msg:?}");
+    let out = handlers::handle_message(server, &mut conn, CLIENT, msg, Instant::now());
+    assert!(
+        matches!(out, handlers::Outcome::Continue) && what(&conn) == before,
+        "{sent} from the lobby: {before} before, {} after",
+        what(&conn)
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -135,6 +135,20 @@ pub const FREE_SLACK: f32 = 0.001;
 /// where a body put down comes to rest (the zone's tallest stack, the lookout
 /// tors, has three tiers).
 pub const PLACE_STEPS: usize = 16;
+/// How far a step frees a body wedged between solids (`off_a_wedge`), and how
+/// far one on foot that is still wedged is let go (`way_out`), metres.
+pub const WEDGE_REACH: f32 = 1.2;
+pub const WAY_OUT_REACH: f32 = 4.0;
+/// The rings that room is looked for on: this far apart, and further out this
+/// share of their own radius.
+pub const WEDGE_RING_STEP: f32 = 0.1;
+pub const WEDGE_RING_GROWTH: f32 = 0.15;
+/// Half the obstacle file's millimetre: what a body in the air steps over is
+/// asked with this to spare (`Span::over_floor`), so that a top exactly a step
+/// up is one from the air as it is from the floor; and so is whether it is
+/// under something, so that a head stopped at an underside is not in it by a
+/// rounding.
+pub const OVER_SLACK: f32 = 0.0005;
 /// A piece of a step that ends further than this from where it aimed was
 /// deflected.
 pub const DEFLECT_EPS: f32 = 0.0001;
@@ -180,6 +194,20 @@ impl Span {
         Span {
             feet,
             up: 0.0,
+            past_doors: false,
+        }
+    }
+
+    /// A body in the air with its feet at `feet` over a floor at `floor`: what
+    /// it would step over standing there is no wall to it on its way up from
+    /// there or down to it. Asked as `in_air`, the treads beside a body that
+    /// jumped on a stair became walls as its feet passed them, and closed it in
+    /// between two steps (2026-12-23).
+    pub fn over_floor(feet: f32, floor: f32) -> Self {
+        let up = floor + STEP_UP - feet;
+        Span {
+            feet,
+            up: if up > 0.0 { up + OVER_SLACK } else { 0.0 },
             past_doors: false,
         }
     }
@@ -335,6 +363,9 @@ pub struct Obstacles {
     first: Vec<usize>,
     count: Vec<usize>,
     pts: Vec<P2>,
+    /// The box round prism i's outline: its lowest and its highest x and z.
+    lo: Vec<P2>,
+    hi: Vec<P2>,
     /// The corners drawn in towards the outline's middle by the prism's sight
     /// scale: what a line of sight is tested against.
     sight_pts: Vec<P2>,
@@ -532,6 +563,8 @@ impl Obstacles {
             hi = P2::new(hi.x.max(c.x), hi.z.max(c.z));
             mid = P2::new(mid.x + c.x, mid.z + c.z);
         }
+        self.lo.push(lo);
+        self.hi.push(hi);
         mid = P2::new(mid.x / n as f32, mid.z / n as f32);
         for c in &p.corners {
             self.pts.push(*c);
@@ -698,7 +731,7 @@ impl Obstacles {
         if self.doors.is_empty() || !(a.is_finite() && b.is_finite()) {
             return None;
         }
-        Self::gather(
+        self.gather(
             &self.walk_cells,
             a.x.min(b.x) - radius,
             a.z.min(b.z) - radius,
@@ -722,7 +755,10 @@ impl Obstacles {
         &self.sight_pts[self.first[i]..self.first[i] + self.count[i]]
     }
 
+    /// The prisms of `cells` whose outline's box touches the box from (x0, z0)
+    /// to (x1, z1), lowest index first, each once.
     fn gather(
+        &self,
         cells: &HashMap<(i32, i32), Vec<u32>>,
         x0: f32,
         z0: f32,
@@ -733,7 +769,10 @@ impl Obstacles {
         for cz in cell(z0)..=cell(z1) {
             for cx in cell(x0)..=cell(x1) {
                 if let Some(held) = cells.get(&(cx, cz)) {
-                    found.extend_from_slice(held);
+                    found.extend(held.iter().filter(|&&i| {
+                        let (lo, hi) = (self.lo[i as usize], self.hi[i as usize]);
+                        hi.x >= x0 && hi.z >= z0 && lo.x <= x1 && lo.z <= z1
+                    }));
                 }
             }
         }
@@ -748,7 +787,7 @@ impl Obstacles {
         if self.walk_count == 0 {
             return Vec::new();
         }
-        Self::gather(
+        self.gather(
             &self.walk_cells,
             p.x - reach,
             p.z - reach,
@@ -783,7 +822,7 @@ impl Obstacles {
             return true;
         }
         let i = i as usize;
-        if self.base[i] >= span.feet + BODY_HEIGHT {
+        if self.base[i] >= span.feet + BODY_HEIGHT - OVER_SLACK {
             return false;
         }
         self.flags[i] & FLAG_STAND == 0 || self.top[i] > span.feet + span.up
@@ -817,8 +856,8 @@ impl Obstacles {
     /// The lowest underside of a walk prism over any part of a body of
     /// `radius` at `p`, whose underside is above `above`: the ceiling over
     /// the body (a jump stops under it, and a head never comes up into the
-    /// edge of a deck). An underside exactly at `above` counts. `None` where
-    /// nothing hangs over the body.
+    /// edge of a deck). An underside exactly at `above` counts, or the hair
+    /// under it that `meets` allows. `None` where nothing hangs over the body.
     pub fn ceiling(&self, p: P2, radius: f32, above: f32) -> Option<f32> {
         if !(p.is_finite() && above.is_finite() && radius.is_finite()) {
             return None;
@@ -826,7 +865,10 @@ impl Obstacles {
         let mut best: Option<f32> = None;
         for i in self.walk_near(p, radius) {
             let k = i as usize;
-            if self.base[k] < above || !self.blocks(i, p, radius) || self.is_open_leaf(i) {
+            if self.base[k] < above - OVER_SLACK
+                || !self.blocks(i, p, radius)
+                || self.is_open_leaf(i)
+            {
                 continue;
             }
             if best.is_none_or(|b| self.base[k] < b) {
@@ -985,14 +1027,15 @@ impl Obstacles {
             return stay(false);
         }
         if self.walk_count == 0
-            || Self::gather(
-                &self.walk_cells,
-                from.x.min(to.x) - radius,
-                from.z.min(to.z) - radius,
-                from.x.max(to.x) + radius,
-                from.z.max(to.z) + radius,
-            )
-            .is_empty()
+            || self
+                .gather(
+                    &self.walk_cells,
+                    from.x.min(to.x) - radius,
+                    from.z.min(to.z) - radius,
+                    from.x.max(to.x) + radius,
+                    from.z.max(to.z) + radius,
+                )
+                .is_empty()
         {
             return Resolved {
                 x: to.x,
@@ -1002,15 +1045,20 @@ impl Obstacles {
         }
         if !self.is_free_at(from, radius, span) {
             // Overlapping something: the step is spent getting out. By a
-            // graze, the way it came in; buried (a scenery change since the
-            // body was put here), to the nearest place a body can be put.
+            // graze, the way it came in; wedged, to the nearest room beside
+            // it. One with neither stays, and whoever moves it decides what
+            // becomes of it: a body on foot is let out (`way_out`), one in the
+            // air falls on.
             let out = self
                 .off_a_graze(from, radius, span)
-                .unwrap_or_else(|| self.clear_of_at(from, radius, span));
-            return Resolved {
-                x: out.x,
-                z: out.z,
-                deflected: true,
+                .or_else(|| self.off_a_wedge(from, radius, span, WEDGE_REACH));
+            return match out {
+                Some(out) => Resolved {
+                    x: out.x,
+                    z: out.z,
+                    deflected: true,
+                },
+                None => stay(true),
             };
         }
         let whole = to.sub(from);
@@ -1070,6 +1118,97 @@ impl Obstacles {
         }
         let q = self.settle(p, radius, PASSES, span);
         (q.dist2(p) <= radius * radius && self.is_free_at(q, radius, span)).then_some(q)
+    }
+
+    /// The nearest place to `p` a body wedged between solids has room, within
+    /// `reach` of it and a radius more: points on widening rings, each pushed
+    /// clear of what it grazes. The straight line there goes through nothing the
+    /// body is wedged against but a solid its middle is already in, and keeps
+    /// the body's width from everything else: a way its own feet could take.
+    /// The placement search (`clear_of_at`) looks for ground to walk away over,
+    /// wherever that is: it put a body wedged on a stair out in the street,
+    /// through the wall of the house (2026-12-23).
+    fn off_a_wedge(&self, p: P2, radius: f32, span: Span, reach: f32) -> Option<P2> {
+        let near = self.walk_near_span(p, reach + 2.0 * radius, span);
+        let furthest = (reach + radius) * (reach + radius);
+        let mut r = 0.0f32;
+        while r < reach {
+            r += WEDGE_RING_STEP.max(r * WEDGE_RING_GROWTH);
+            for (sx, sz) in CLEAR_SPOKES {
+                let on_it = P2::new(p.x + sx * r, p.z + sz * r);
+                let c = self.settle(on_it, radius, PASSES, span);
+                if c.dist2(p) <= furthest
+                    && self.is_free_at(c, radius, span)
+                    && near.iter().all(|&i| {
+                        let gap = self.segment_gap(i, p, c);
+                        if self.blocks(i, p, radius - FREE_SLACK) {
+                            gap > 0.0 || self.holds(i, p)
+                        } else {
+                            gap >= radius - FREE_SLACK
+                        }
+                    })
+                {
+                    return Some(c);
+                }
+            }
+        }
+        None
+    }
+
+    /// Where a body on foot at `pos` that no step frees is let go: the nearest
+    /// room a straight way leads to (`off_a_wedge`, looking further), on ground
+    /// no more than a step up, else where a body can be put (`place`).
+    pub fn way_out(&self, terrain: &super::terrain::Terrain, pos: Vec3f) -> Vec3f {
+        let span = Span::on_foot(pos.y);
+        self.off_a_wedge(P2::of(pos), BODY_RADIUS, span, WAY_OUT_REACH)
+            .map(|q| Vec3f {
+                x: q.x,
+                y: terrain.support(q.x, q.z, pos.y, STEP_UP),
+                z: q.z,
+            })
+            .filter(|q| q.y <= pos.y + STEP_UP && !terrain.leaves_plate(pos, q.x, q.z))
+            .unwrap_or_else(|| {
+                let put = self.place(terrain, pos);
+                if terrain.leaves_plate(pos, put.x, put.z) {
+                    let (x, z) = terrain.hold_to_plate(pos, put.x, put.z);
+                    return terrain.support_vec(Vec3f { x, z, ..pos }, STEP_UP);
+                }
+                put
+            })
+    }
+
+    /// Where a body at `p` filling `span` has room: there, or at the end of a
+    /// push off what it only grazes. `None` where it does not fit.
+    pub fn room_at(&self, p: P2, radius: f32, span: Span) -> Option<P2> {
+        if self.is_free_at(p, radius, span) {
+            return Some(p);
+        }
+        self.off_a_graze(p, radius, span)
+    }
+
+    /// The tops under a body of `radius` at `p`, its rim counted, that a body can
+    /// stand on: those higher than `over` and no higher than `highest`, the
+    /// highest first (`Terrain::body_floor` asks which of them holds it up).
+    pub fn rim_tops(&self, p: P2, radius: f32, over: f32, highest: f32) -> Vec<f32> {
+        if !(p.is_finite() && over.is_finite() && highest.is_finite()) {
+            return Vec::new();
+        }
+        let mut tops: Vec<f32> = self
+            .walk_near(p, radius)
+            .into_iter()
+            .filter(|&i| {
+                let k = i as usize;
+                self.flags[k] & FLAG_STAND != 0
+                    && self.top[k] > over
+                    && self.top[k] <= highest
+                    && !self.is_open_leaf(i)
+                    && self.blocks(i, p, radius - FREE_SLACK)
+            })
+            .map(|i| self.top[i as usize])
+            .collect();
+        tops.sort_unstable_by(|a, b| b.total_cmp(a));
+        tops.dedup();
+        tops
     }
 
     /// Whether a body standing free at `p` can walk away from it: a walk of
@@ -1233,9 +1372,14 @@ impl Obstacles {
         // And ground a body's feet could take it to from where it was asked,
         // on the bare ground (`Terrain::walks_to`): the nearest free floor to a
         // crag at the mountains' foot can be the top of the cliff behind it,
-        // outside the zone (the measurement of 2026-12-10).
-        let good =
-            |p: P2| self.stands_at(p, BODY_RADIUS, span(p)) && floor(p) && terrain.walks_to(at, p);
+        // outside the zone (the measurement of 2026-12-10). Nor past the edge
+        // of the plate, where the floor is lower and every step down to it.
+        let good = |p: P2| {
+            self.stands_at(p, BODY_RADIUS, span(p))
+                && floor(p)
+                && terrain.walks_to(at, p)
+                && !terrain.leaves_plate(pos, p.x, p.z)
+        };
         let out = if !at.is_finite() || self.stands_at(at, BODY_RADIUS, span(at)) {
             at
         } else {
@@ -1282,7 +1426,7 @@ impl Obstacles {
             return true;
         }
         let reach = radius - FREE_SLACK;
-        Self::gather(
+        self.gather(
             &self.walk_cells,
             a.x.min(b.x) - radius,
             a.z.min(b.z) - radius,
@@ -1352,7 +1496,7 @@ impl Obstacles {
                 .iter()
                 .any(|&i| !self.is_open_leaf(i) && self.line_meets(i, a, b));
         }
-        Self::gather(&self.sight_cells, x0, z0, x1, z1)
+        self.gather(&self.sight_cells, x0, z0, x1, z1)
             .into_iter()
             .any(|i| !self.is_open_leaf(i) && self.line_meets(i, a, b))
     }
@@ -1978,6 +2122,34 @@ mod tests {
         assert_eq!(o.clear_of(p(-3.0, -3.0), BODY_RADIUS), p(-3.0, -3.0));
     }
 
+    /// A body wedged between two blocks at the foot of a wall. The nearest free
+    /// ground is past the wall; it is let out the way it could have come in, and
+    /// not at all by a step where that is too far for one (2026-12-23).
+    #[test]
+    fn a_wedged_body_is_never_let_out_through_a_wall() {
+        let o = Obstacles::from_prisms(&[
+            Prism::rect(-2.0, -2.0, -0.25, 0.4, 0.0, 2.0),
+            Prism::rect(0.25, -2.0, 2.0, 0.4, 0.0, 2.0),
+            Prism::rect(-5.0, 0.4, 5.0, 0.5, 0.0, 3.0),
+        ])
+        .unwrap();
+        let deep = p(0.0, -0.2);
+        assert!(o.clear_of(deep, BODY_RADIUS).z > 0.5, "the search's answer");
+        let stays = o.resolve(deep, p(0.1, -0.2), BODY_RADIUS);
+        assert_eq!((stays.x, stays.z, stays.deflected), (0.0, -0.2, true));
+        let t = crate::world::terrain::Terrain::flat(4, 10.0, 0.0)
+            .with_obstacles(std::sync::Arc::new(o.clone()));
+        let at = |z: f32| Vec3f { x: 0.0, y: 0.0, z };
+        let out = o.way_out(&t, at(-0.2));
+        assert!(out.z < -2.3 && out.x.abs() < 0.8, "{out:?}");
+        // Nearer the open end a step does it.
+        let near = o.resolve(p(0.0, -1.6), p(0.1, -1.6), BODY_RADIUS);
+        assert!(
+            near.z < -2.3 && o.is_free(p(near.x, near.z), BODY_RADIUS),
+            "{near:?}"
+        );
+    }
+
     #[test]
     fn a_body_wedged_between_solids_is_found_a_free_place() {
         // A cross of two long thin walls: the push-out from its middle
@@ -2364,7 +2536,51 @@ mod tests {
             prisms.push(Prism::rect(x0, z0, x1, z1, 0.0, 3.0));
         }
         prisms.push(Prism::door(-0.55, 44.0, 0.55, 44.3, 0.0, 2.3));
+        // North of the house, what a body comes down between: blocks with
+        // gaps it does not fit in, before a wall, and a flight of stairs
+        // between two walls.
+        let block = |x0: f32, z0: f32, x1: f32, z1: f32, top: f32| Prism {
+            flags: FLAG_WALK | FLAG_SIGHT | FLAG_STAND,
+            ..Prism::rect(x0, z0, x1, z1, 0.0, top)
+        };
+        for (x0, z0, x1, z1, top) in [
+            (-6.0, 60.0, -4.5, 62.0, 0.6),
+            (-4.2, 60.0, -2.9, 61.4, 0.9),
+            (-4.2, 61.9, -2.9, 64.0, 1.1),
+            (-2.4, 60.0, -1.0, 63.0, 0.45),
+            (-6.0, 62.6, -4.6, 64.0, 0.8),
+            (-0.3, 60.0, 0.6, 63.0, 1.2),
+        ] {
+            prisms.push(block(x0, z0, x1, z1, top));
+        }
+        prisms.push(Prism::rect(-6.5, 64.5, 1.5, 64.8, 0.0, 3.0));
+        for k in 0..9 {
+            let (x, top) = (4.0 + 0.205 * k as f32, 0.166 * (k + 1) as f32);
+            prisms.push(block(snap3(x), 61.0, snap3(x + 0.205), 61.9, snap3(top)));
+        }
+        prisms.push(Prism::rect(3.5, 60.7, 6.6, 61.0, 0.0, 4.5));
+        prisms.push(Prism::rect(3.5, 61.9, 6.6, 62.2, 0.0, 4.5));
         prisms
+    }
+
+    /// Somewhere among the fixtures' blocks or on their stair, a body in the
+    /// air with its feet at a height over the floor there.
+    fn between_blocks(rng: &mut rand::rngs::StdRng, o: &Obstacles) -> (P2, Span) {
+        let at = if rng.gen_bool(0.7) {
+            p(rng.gen_range(-7.0..1.5), rng.gen_range(59.0..65.5))
+        } else {
+            p(rng.gen_range(3.4..6.4), rng.gen_range(61.2..61.7))
+        };
+        let feet = snap3(rng.gen_range(0.0..1.6));
+        let floor = o.stand_top(at, feet).unwrap_or(0.0);
+        let up = snap3(Span::over_floor(feet, floor).up);
+        (
+            at,
+            Span {
+                up,
+                ..Span::in_air(feet)
+            },
+        )
     }
 
     /// Every other door of the fixtures' scenery stands open.
@@ -2398,7 +2614,10 @@ mod tests {
              # stepat from_x from_z to_x to_z radius feet up -> x z deflected\n\
              # top x z max_y -> top (none: no floor)\n\
              # ceiling x z radius above -> underside (none: nothing over)\n\
-             # leave x z radius feet up -> whether a body put there can walk away\n",
+             # leave x z radius feet up -> whether a body put there can walk away\n\
+             # room x z radius feet up -> where a body there has room (none: nowhere)\n\
+             # rim x z radius over highest -> the tops under its rim, highest first (none)\n\
+             # floor x z feet up -> the floor of a body there, on flat ground at 0\n",
         );
         for q in &prisms {
             write!(
@@ -2611,6 +2830,142 @@ mod tests {
             )
             .unwrap();
             spanned += 1;
+        }
+
+        // Among blocks and on a stair (`between_blocks`): the step of a body
+        // wedged there, whether one has room, and the tops under its rim.
+        let lower = |s: Span, by: f32| Span {
+            feet: s.feet + by,
+            ..s
+        };
+        let near = |a: Option<P2>, b: Option<P2>| match (a, b) {
+            (Some(a), Some(b)) => close(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let point = |v: Option<P2>| v.map_or("none".into(), |v| format!("{:?} {:?}", v.x, v.z));
+        let mut wedged = 0;
+        while wedged < 150 {
+            let (at, span) = between_blocks(&mut rng, &o);
+            let ask = |at: P2, span: Span| o.resolve_at(at, p(at.x + 0.2, at.z), BODY_RADIUS, span);
+            let r = ask(at, span);
+            let same = |n: Resolved| n.deflected == r.deflected && close(p(n.x, n.z), p(r.x, r.z));
+            let steady = nudges
+                .iter()
+                .all(|(nx, nz)| same(ask(p(at.x + nx, at.z + nz), span)))
+                && [-0.01f32, 0.01]
+                    .iter()
+                    .all(|&by| same(ask(at, lower(span, by))));
+            // Nor one let out to a place it only just has room in: whether the
+            // pushes come to it hangs on the last bit.
+            let snug = BODY_RADIUS + 0.95 * FREE_SLACK;
+            let just = p(r.x, r.z) != at && !o.is_free_at(p(r.x, r.z), snug, span);
+            if !steady || just || o.is_free_at(at, BODY_RADIUS, span) {
+                continue;
+            }
+            writeln!(
+                out,
+                "stepat {:?} {:?} {:?} {:?} {:?} {:?} {:?} -> {:?} {:?} {}",
+                at.x,
+                at.z,
+                at.x + 0.2,
+                at.z,
+                BODY_RADIUS,
+                span.feet,
+                span.up,
+                r.x,
+                r.z,
+                u8::from(r.deflected)
+            )
+            .unwrap();
+            wedged += 1;
+        }
+        let mut rooms = 0;
+        while rooms < 150 {
+            let (at, span) = between_blocks(&mut rng, &o);
+            let r = o.room_at(at, BODY_RADIUS, span);
+            let steady = nudges
+                .iter()
+                .all(|(nx, nz)| near(o.room_at(p(at.x + nx, at.z + nz), BODY_RADIUS, span), r))
+                && [-0.01f32, 0.01]
+                    .iter()
+                    .all(|&by| near(o.room_at(at, BODY_RADIUS, lower(span, by)), r));
+            if !steady || (r == Some(at) && rooms % 4 != 0) {
+                continue;
+            }
+            writeln!(
+                out,
+                "room {:?} {:?} {:?} {:?} {:?} -> {}",
+                at.x,
+                at.z,
+                BODY_RADIUS,
+                span.feet,
+                span.up,
+                point(r)
+            )
+            .unwrap();
+            rooms += 1;
+        }
+        let mut rims = 0;
+        while rims < 150 {
+            let (at, span) = between_blocks(&mut rng, &o);
+            let over = snap3(span.feet - rng.gen_range(0.0..1.0));
+            let highest = snap3(span.feet + rng.gen_range(0.0..0.8));
+            let ask =
+                |at: P2, by: f32| o.rim_tops(at, BODY_RADIUS, over + 0.0005 + by, highest + by);
+            let tops = ask(at, 0.0);
+            let steady = nudges
+                .iter()
+                .all(|(nx, nz)| ask(p(at.x + nx, at.z + nz), 0.0) == tops)
+                && [-0.01f32, 0.01].iter().all(|&by| ask(at, by) == tops);
+            if !steady || (tops.is_empty() && rims % 4 != 0) {
+                continue;
+            }
+            let listed: Vec<String> = tops.iter().map(|t| format!("{t:?}")).collect();
+            let listed = if tops.is_empty() {
+                "none".to_string()
+            } else {
+                listed.join(" ")
+            };
+            writeln!(
+                out,
+                "rim {:?} {:?} {:?} {:?} {:?} -> {listed}",
+                at.x,
+                at.z,
+                BODY_RADIUS,
+                over + 0.0005,
+                highest
+            )
+            .unwrap();
+            rims += 1;
+        }
+
+        // The floor of a player's body, its width counted, on flat ground: half of
+        // them held up by a top their rim is over and not their middle.
+        let flat = crate::world::terrain::Terrain::flat(100, 10.0, 0.0)
+            .with_obstacles(std::sync::Arc::new(o.clone()));
+        let (mut floors, mut held) = (0, 0);
+        while floors < 200 {
+            let (at, _) = between_blocks(&mut rng, &o);
+            let feet = snap3(rng.gen_range(0.0..1.6));
+            let up = if rng.gen_bool(0.5) { STEP_UP } else { 0.0 };
+            let ask = |at: P2, by: f32| flat.body_floor(at.x, at.z, feet + by, up);
+            let on = ask(at, 0.0);
+            let steady = nudges
+                .iter()
+                .all(|(nx, nz)| ask(p(at.x + nx, at.z + nz), 0.0) == on)
+                && [-0.01f32, 0.01].iter().all(|&by| ask(at, by) == on);
+            let by_its_rim = on > flat.support(at.x, at.z, feet, up);
+            if !steady || (!by_its_rim && floors >= 2 * held.max(1)) {
+                continue;
+            }
+            writeln!(
+                out,
+                "floor {:?} {:?} {:?} {:?} -> {:?}",
+                at.x, at.z, feet, up, on
+            )
+            .unwrap();
+            floors += 1;
+            held += usize::from(by_its_rim);
         }
 
         let show = |v: Option<f32>| v.map_or("none".to_string(), |v| format!("{v:?}"));

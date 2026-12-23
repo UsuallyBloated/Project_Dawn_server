@@ -686,10 +686,7 @@ fn the_abstention_is_boarded_from_the_quay_and_left_again() {
     let keel = P2::new(-819.495, 832.0);
     let bed = t.ground(keel.x, keel.z);
     let o = t.obstacles();
-    let held = |feet: f32| {
-        let got = o.resolve_at(keel, keel, BODY_RADIUS, Span::in_air(feet));
-        (got.x - keel.x).hypot(got.z - keel.z) > 0.01
-    };
+    let held = |feet: f32| !o.is_free_at(keel, BODY_RADIUS, Span::in_air(feet));
     assert!(!held(bed), "a diver on the bed ({bed}) passes under her");
     assert!(held(-1.3), "her hull stops a swimmer at the surface");
 }

@@ -121,6 +121,8 @@ pub fn next_height(v: &Vertical, y: f32, dt: f32) -> f32 {
 /// left the ground at, so the cost does not depend on where in a tick the
 /// ground was met. Ground it reaches that is no floor it rests against
 /// instead, the fall still open: the movement step slides it clear next tick.
+/// A body still going up that comes over a step higher than it has risen is
+/// lifted onto it and goes on up from there (a jump up a stair).
 pub fn vertical_step(
     v: &mut Vertical,
     y: f32,
@@ -149,6 +151,9 @@ pub fn vertical_step(
     if next <= ground_y {
         if !floor {
             v.vy = 0.0;
+            return (ground_y, None);
+        }
+        if vy > 0.0 {
             return (ground_y, None);
         }
         return (ground_y, Some(touch_down(v, ground_y)));
@@ -465,5 +470,27 @@ mod tests {
         let mut v = Vertical::default();
         let (_, _) = vertical_step(&mut v, 10.0, 0.0, true, STEP, DT);
         assert!(v.airborne && !v.harmless, "{v:?}");
+    }
+
+    /// A jump up a stair: the body comes over a tread higher than it has risen.
+    /// It is lifted onto it and goes on up; stopped there, a jump up a flight
+    /// was a jump no higher than the next tread. Coming down it lands.
+    #[test]
+    fn a_rising_body_is_lifted_onto_a_step_it_comes_over_and_goes_on_up() {
+        let mut v = jump(0.0);
+        let (y, landing) = vertical_step(&mut v, 0.0, 0.498, true, STEP, DT);
+        assert_eq!((y, landing), (0.498, None));
+        assert!(v.airborne && v.vy > 0.0);
+        let (y, landing) = vertical_step(&mut v, y, 0.498, true, STEP, DT);
+        assert!(y > 0.7 && landing.is_none(), "{y}");
+        let mut y = y;
+        for _ in 0..20 {
+            let (next, landing) = vertical_step(&mut v, y, 0.498, true, STEP, DT);
+            y = next;
+            if landing.is_some() {
+                break;
+            }
+        }
+        assert_eq!((y, v), (0.498, Vertical::default()));
     }
 }

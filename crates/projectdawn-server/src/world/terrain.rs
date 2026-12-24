@@ -461,7 +461,10 @@ impl Terrain {
     /// between two crates half a body apart there is no floor for it, so it runs
     /// from one to the other, and a jump comes down on them. `has_room` is asked
     /// from each height where a top near it comes into its way to the next, and a
-    /// top within a step of the floor asked for is in nobody's way there. Where the
+    /// top within a step of the floor asked for is in nobody's way there. And it
+    /// has room standing there, asked as the next tick will ask it (`Span::on_foot`):
+    /// on its way down a top a hair more than a step over the floor is no wall
+    /// to it (`Span::over_floor`'s slack), on its feet there it is one. Where the
     /// body has room to come down to none of them, the highest.
     ///
     /// So a body has room wherever a tick brings it. Let down into a place with
@@ -481,7 +484,8 @@ impl Terrain {
             .obstacles
             .rim_tops(p, 2.0 * BODY_RADIUS, over, y + OVER_SLACK);
         let comes_down_to = |to: f32| {
-            // From its own height, then from just past each top, as far as the next.
+            // From its own height, then from just past each top, as far as the
+            // next; and on its feet at the end of it.
             let mut from = y.max(to);
             in_its_way
                 .iter()
@@ -489,10 +493,11 @@ impl Terrain {
                 .take_while(|&top| top > to + STEP_UP)
                 .chain(std::iter::once(to))
                 .all(|next| {
-                    let room = self.has_room(p, from, next, to);
+                    let room = self.has_room(p, Span::over_floor(from, to), next, to);
                     from = next - PAST_A_TOP;
                     room
                 })
+                && self.has_room(p, Span::on_foot(to), to, to)
         };
         std::iter::once(floor)
             .chain(rim.iter().rev().copied())
@@ -500,12 +505,11 @@ impl Terrain {
             .unwrap_or(highest)
     }
 
-    /// Whether a body over `p` with its feet at `feet`, on its way to `floor`, has
-    /// room as far down as `next` among what stands there, or a push off what its
-    /// rim is over makes it some: on the plate, over ground no higher than that or
-    /// a step over the floor, and with room for its head there.
-    fn has_room(&self, p: P2, feet: f32, next: f32, floor: f32) -> bool {
-        let span = Span::over_floor(feet, floor);
+    /// Whether a body over `p` filling `span`, on its way to `floor`, has room as
+    /// far down as `next` among what stands there, or a push off what its rim is
+    /// over makes it some: on the plate, over ground no higher than that or a
+    /// step over the floor, and with room for its head there.
+    fn has_room(&self, p: P2, span: Span, next: f32, floor: f32) -> bool {
         let room = self.obstacles.room_at(p, BODY_RADIUS, span);
         room.is_some_and(|q| {
             let at = |p: P2, y: f32| Vec3f { x: p.x, y, z: p.z };
@@ -1730,5 +1734,46 @@ mod tests {
         ]);
         assert_eq!(t.body_floor(0.03, 0.0, 1.0, STEP_UP), 1.0);
         assert_eq!(t.body_floor(-0.25, 0.0, 1.0, STEP_UP), 0.0);
+    }
+
+    /// The walk fuzzer's find (2026-12-23): a body walking down a slope with its
+    /// rim over a top it could step onto, a wall close on its other side. Where
+    /// the top came to stand a hair more than a step over the ground (less than
+    /// `OVER_SLACK` more), it was no wall to the body on its way down and one to
+    /// the body standing there, which then had no room. It is held up on the top.
+    #[test]
+    fn a_top_a_hair_over_a_step_holds_up_a_body_that_has_no_room_beside_it() {
+        use crate::world::obstacles::BODY_RADIUS;
+        let hair = STEP_UP + 0.0003;
+        let slot = with_blocks(&[
+            [-2.0, 0.0, -2.0, 2.0, -1.0, hair],
+            [0.7, 5.0, -2.0, 2.0, -1.0, 0.65],
+        ]);
+        // Its feet a centimetre over the ground, as a step down a slope leaves
+        // them: there the top is within a step, and the body is free.
+        let at = P2::new(0.3, 0.0);
+        assert!(slot
+            .obstacles()
+            .is_free_at(at, BODY_RADIUS, Span::on_foot(0.01)));
+        let floor = slot.body_floor(at.x, at.z, 0.01, STEP_UP);
+        assert_eq!(floor, hair);
+        let stands = |t: &Terrain, floor: f32| {
+            t.obstacles()
+                .room_at(at, BODY_RADIUS, Span::on_foot(floor))
+                .is_some()
+        };
+        assert!(stands(&slot, floor));
+        assert!(!stands(&slot, 0.0), "the slot is one it does not fit in");
+        // With nothing on its other side a push makes it room: it comes down.
+        let open = with_blocks(&[[-2.0, 0.0, -2.0, 2.0, -1.0, hair]]);
+        assert_eq!(open.body_floor(at.x, at.z, 0.01, STEP_UP), 0.0);
+        assert!(stands(&open, 0.0));
+        // And a top no more than a step over the ground is in nobody's way.
+        let step = with_blocks(&[
+            [-2.0, 0.0, -2.0, 2.0, -1.0, STEP_UP],
+            [0.7, 5.0, -2.0, 2.0, -1.0, 0.65],
+        ]);
+        assert_eq!(step.body_floor(at.x, at.z, 0.01, STEP_UP), 0.0);
+        assert!(stands(&step, 0.0));
     }
 }

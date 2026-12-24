@@ -2659,6 +2659,19 @@ mod tests {
         }
         prisms.push(Prism::rect(3.5, 60.7, 6.6, 61.0, 0.0, 4.5));
         prisms.push(Prism::rect(3.5, 61.9, 6.6, 62.2, 0.0, 4.5));
+        // East of those, two slots a body does not fit in. One side of the
+        // first stands a hair more than a step over the ground: no wall to a
+        // body on its way down (`Span::over_floor`'s slack), one to a body on
+        // its feet there. One side of the second stands a step exactly, and is
+        // in nobody's way.
+        for (x0, x1, top) in [
+            (20.0, 22.0, 0.5003),
+            (22.6, 24.6, 0.65),
+            (26.0, 28.0, STEP_UP),
+            (28.6, 30.6, 0.65),
+        ] {
+            prisms.push(block(x0, 60.0, x1, 63.0, top));
+        }
         prisms
     }
 
@@ -3042,19 +3055,26 @@ mod tests {
         // them held up by a top their rim is over and not their middle.
         let flat = crate::world::terrain::Terrain::flat(100, 10.0, 0.0)
             .with_obstacles(std::sync::Arc::new(o.clone()));
-        let (mut floors, mut held) = (0, 0);
-        while floors < 200 {
-            let (at, _) = between_blocks(&mut rng, &o);
-            let feet = snap3(rng.gen_range(0.0..1.6));
-            let up = if rng.gen_bool(0.5) { STEP_UP } else { 0.0 };
+        // The floor there, where a nudge does not change it.
+        let steady_floor = |at: P2, feet: f32, up: f32| {
             let ask = |at: P2, by: f32| flat.body_floor(at.x, at.z, feet + by, up);
             let on = ask(at, 0.0);
             let steady = nudges
                 .iter()
                 .all(|(nx, nz)| ask(p(at.x + nx, at.z + nz), 0.0) == on)
                 && [-0.01f32, 0.01].iter().all(|&by| ask(at, by) == on);
+            steady.then_some(on)
+        };
+        let (mut floors, mut held) = (0, 0);
+        while floors < 200 {
+            let (at, _) = between_blocks(&mut rng, &o);
+            let feet = snap3(rng.gen_range(0.0..1.6));
+            let up = if rng.gen_bool(0.5) { STEP_UP } else { 0.0 };
+            let Some(on) = steady_floor(at, feet, up) else {
+                continue;
+            };
             let by_its_rim = on > flat.support(at.x, at.z, feet, up);
-            if !steady || (!by_its_rim && floors >= 2 * held.max(1)) {
+            if !by_its_rim && floors >= 2 * held.max(1) {
                 continue;
             }
             writeln!(
@@ -3065,6 +3085,23 @@ mod tests {
             .unwrap();
             floors += 1;
             held += usize::from(by_its_rim);
+        }
+        // And in the two slots east of the blocks, asked by hand, since no dice
+        // find half a millimetre: beside the top a hair over a step a body is
+        // held up by it, on foot or coming down, unless the other side is open;
+        // beside the top a step high it comes down.
+        for (x, z, feet, up, want) in [
+            (22.3, 61.5, 0.05, STEP_UP, 0.5003),
+            (22.3, 61.5, 0.3, STEP_UP, 0.5003),
+            (22.3, 61.5, 0.6, 0.0, 0.5003),
+            (22.25, 61.0, 0.05, STEP_UP, 0.5003),
+            (19.7, 61.5, 0.05, STEP_UP, 0.0),
+            (28.3, 61.5, 0.05, STEP_UP, 0.0),
+            (28.3, 61.5, 0.6, 0.0, 0.0),
+        ] {
+            let on = steady_floor(p(x, z), feet, up);
+            assert_eq!(on, Some(want), "the floor at ({x}, {z}) from {feet}");
+            writeln!(out, "floor {x:?} {z:?} {feet:?} {up:?} -> {want:?}").unwrap();
         }
 
         let show = |v: Option<f32>| v.map_or("none".to_string(), |v| format!("{v:?}"));

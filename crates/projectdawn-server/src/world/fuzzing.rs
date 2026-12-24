@@ -816,7 +816,9 @@ fn floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
 /// The floor for a body's whole width: the lowest it fits all the way down to, of
 /// `floor_at` under its middle and the higher tops its rim is over; the highest of
 /// those where it fits down to none. (A top no more than a step over a floor is no
-/// wall to a body there.)
+/// wall to a body there.) Down to a floor it fits on standing, too: a top a hair
+/// more than a step over that floor is a wall to the body on its feet there, and
+/// none to it on its way down (the fuzzer's find of 2026-12-23).
 fn body_floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
     let floor = floor_at(terrain, x, z, feet, up);
     let tops_within = |reach: f32| -> Vec<f32> {
@@ -841,10 +843,22 @@ fn body_floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
         let mut heights = vec![feet.max(to)];
         heights.extend(levels.iter().copied().filter(|h| *h > to + STEP));
         heights.push(to);
+        let on_the_way = |feet: f32| Span {
+            up: if to + STEP > feet {
+                to + STEP + STEP_SLACK - feet
+            } else {
+                0.0
+            },
+            ..Span::in_air(feet)
+        };
+        let standing = Span {
+            up: STEP,
+            ..Span::in_air(to)
+        };
         heights.windows(2).enumerate().all(|(i, pair)| {
             let from = if i == 0 { pair[0] } else { pair[0] - 0.001 };
-            fits(terrain, x, z, from, pair[1], to)
-        })
+            fits(terrain, x, z, on_the_way(from), pair[1], to)
+        }) && fits(terrain, x, z, standing, to, to)
     };
     if open_down_to(floor) {
         return floor;
@@ -853,18 +867,10 @@ fn body_floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
     lowest.unwrap_or(highest)
 }
 
-/// Whether a body at `feet` over `(x, z)`, on its way to `floor`, fits as far down
-/// as `next`, or does after a push that leaves it on the plate and over ground no
-/// higher than that or a step from `floor`, with its head under nothing.
-fn fits(terrain: &Terrain, x: f32, z: f32, feet: f32, next: f32, floor: f32) -> bool {
-    let span = Span {
-        up: if floor + STEP > feet {
-            floor + STEP + STEP_SLACK - feet
-        } else {
-            0.0
-        },
-        ..Span::in_air(feet)
-    };
+/// Whether a body filling `span` over `(x, z)`, on its way to `floor`, fits as far
+/// down as `next`, or does after a push that leaves it on the plate and over ground
+/// no higher than that or a step from `floor`, with its head under nothing.
+fn fits(terrain: &Terrain, x: f32, z: f32, span: Span, next: f32, floor: f32) -> bool {
     let room = terrain
         .obstacles()
         .room_at(P2::new(x, z), BODY_RADIUS, span);
@@ -2865,6 +2871,35 @@ mod tests {
             crossings > 5_000,
             "only {crossings} stacks crossed into or out of a vault"
         );
+    }
+
+    /// Walks the coverage-guided fuzzer found breaking a rule, each played
+    /// again in every `cargo test` once its fault was fixed.
+    #[test]
+    fn the_walks_the_fuzzer_found_keep_the_rules() {
+        // Down a slope with its rim over a block it could step onto, another
+        // close on its other side: where the first came to stand less than a
+        // millimetre more than a step over the ground, the body was let down
+        // beside it and had no room there (2026-12-23).
+        const FOUND: [&[u8]; 1] = [&[
+            0xc6, 0xc6, 0x7e, 0x10, 0xf2, 0x00, 0x99, 0x21, 0x00, 0x9b, 0x89, 0x00, 0x00, 0x00,
+            0x31, 0xff, 0x21, 0x9d, 0xb1, 0xb1, 0x67, 0x69, 0x76, 0x65, 0x20, 0xce, 0x45, 0x2b,
+            0xc6, 0x7d, 0xfe, 0x3d, 0x36, 0xe9, 0xe9, 0xe9, 0xe9, 0xe9, 0xb1, 0xb1, 0xb1, 0xb1,
+            0xe9, 0xe9, 0xe9, 0xe9, 0xe9, 0x9d, 0x9d, 0x63, 0x62, 0x62, 0x62, 0x9d, 0x9d, 0x9d,
+            0x9d, 0x9d, 0x9d, 0x9d, 0x9d, 0x9d, 0xed, 0xed, 0x46, 0x23, 0xc5, 0xe3, 0x21, 0x84,
+            0x23, 0xa5, 0x4d, 0x00, 0x00, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+            0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+            0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+            0x00, 0x00, 0x00, 0x5a, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0xed, 0x08, 0x08,
+            0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+            0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+            0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+            0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x00, 0x00, 0x08, 0x9d, 0x9d,
+            0x9d, 0x9d, 0xb1, 0xb1, 0x67, 0x69, 0x76, 0x65, 0x20, 0xce, 0x45, 0x4b,
+        ]];
+        for bytes in FOUND {
+            super::walk(bytes);
+        }
     }
 
     /// The walk soak: four thousand random walks through the real movement

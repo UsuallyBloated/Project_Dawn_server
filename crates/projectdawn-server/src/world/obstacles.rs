@@ -3697,6 +3697,39 @@ mod tests {
             past, 40,
             "beside the fixtures' stair a body in the air falls on past the tread it first comes down to"
         );
+        // And as a body on foot takes its footing there (`Terrain::body_footing`):
+        // a whole step for what it may come onto.
+        let mut footings = 0;
+        for _ in 0..20_000 {
+            if footings == 30 {
+                break;
+            }
+            let at = p(
+                snap3(rng.gen_range(42.9..43.2)),
+                snap3(rng.gen_range(61.75..62.09)),
+            );
+            let feet = snap3(rng.gen_range(1.0..1.4));
+            let (Some(on), Some(first)) = (
+                steady_landing(at, feet, STEP_UP),
+                steady_floor(at, feet, STEP_UP),
+            ) else {
+                continue;
+            };
+            if !(on < first) || !o.is_free_at(at, BODY_RADIUS, Span::on_foot(feet)) {
+                continue;
+            }
+            writeln!(
+                out,
+                "landing {:?} {:?} {:?} {:?} -> {:?}",
+                at.x, at.z, feet, STEP_UP, on
+            )
+            .unwrap();
+            footings += 1;
+        }
+        assert_eq!(
+            footings, 30,
+            "beside the fixtures' stair a body on foot goes on past the tread it first comes down to"
+        );
         out
     }
 

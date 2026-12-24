@@ -2104,6 +2104,111 @@ mod tests {
         }
     }
 
+    /// A stair of nine treads rising east, with a wall hard by the corner where
+    /// its south side meets the ground (the shared fixtures' own scene,
+    /// obstacles.rs `fixture_prisms`).
+    fn stair_by_a_wall() -> Terrain {
+        let snap = |v: f32| (v * 1000.0).round() / 1000.0;
+        let mut prisms: Vec<Prism> = (0..9)
+            .map(|k| {
+                let (x, top) = (41.74 + 0.205 * k as f32, 0.166 * (k + 1) as f32);
+                stand(Prism::rect(
+                    snap(x),
+                    62.1,
+                    snap(x + 0.205),
+                    63.0,
+                    0.0,
+                    snap(top),
+                ))
+            })
+            .collect();
+        prisms.push(Prism::rect(40.598, 60.2, 42.598, 62.05, 0.0, 3.0));
+        Terrain::flat(20, 10.0, 0.0)
+            .with_obstacles(Arc::new(Obstacles::from_prisms(&prisms).unwrap()))
+    }
+
+    /// A step takes only a footing the body rests on (`Terrain::body_footing`).
+    /// Off the seventh tread by the stair's south side, close by the wall, a
+    /// step that carries the body a hand's breadth clear of the stair: headed
+    /// for the ground it is pushed off the corner of the tread over its feet
+    /// into the wall, and has no room; a tread under its rim a foot lower
+    /// would take it, and let it down in the next tick, when the treads
+    /// straight ahead push it clear. It was set down there for that tick (the
+    /// fuzzer's find of 2026-12-24, at a stack of crates). It leaves the
+    /// ground where it steps off, and its one fall is from there.
+    #[test]
+    fn a_step_off_the_side_of_a_stair_by_a_wall_is_one_fall_from_where_it_was_taken() {
+        let terrain = stair_by_a_wall();
+        const TREAD: f32 = 1.162;
+        let (mut server, mut conn) = walker(43.02);
+        conn.pos = Vec3f {
+            x: 43.02,
+            y: TREAD,
+            z: 62.16,
+        };
+        let hp = conn.hp;
+        let mut now = Instant::now();
+        let mut fell = false;
+        for n in 0..30 {
+            (now, _) = walk_for(&mut server, &mut conn, &terrain, SOUTH, 1, false, now);
+            let at_rest = !conn.vertical.airborne;
+            assert!(
+                !at_rest || conn.pos.y == TREAD || conn.pos.y == 0.0,
+                "tick {n}: at rest at {:?}, neither on its tread nor on the ground",
+                conn.pos
+            );
+            if conn.vertical.airborne {
+                fell = true;
+                assert_eq!(
+                    conn.vertical.from_y, TREAD,
+                    "tick {n}: its fall began where it stepped off"
+                );
+            }
+        }
+        assert!(
+            fell && !conn.vertical.airborne && conn.pos.y == 0.0 && conn.pos.z < 61.5,
+            "it ends on the ground south of the stair: {:?}",
+            conn.pos
+        );
+        assert_eq!(conn.hp, hp, "a fall of a metre costs nothing");
+    }
+
+    /// And a fall takes only a landing the body rests on
+    /// (`Terrain::landing_floor`): past the side of the same stair, from
+    /// several heights (so that one of them has its feet over the upper treads
+    /// in the tick that carries them to the lower one), it comes down once, on
+    /// the ground, and pays for the whole fall.
+    #[test]
+    fn a_fall_past_the_side_of_a_stair_by_a_wall_is_one_fall_to_the_ground() {
+        let terrain = stair_by_a_wall();
+        for tenths in 0..12u32 {
+            let from_y = 5.0 + 0.1 * tenths as f32;
+            let over = Vec3f {
+                x: 43.02,
+                y: from_y,
+                z: 61.92,
+            };
+            let (mut server, mut conn) = faller(over, 0.0, from_y);
+            let hp = conn.hp;
+            let now = Instant::now();
+            for n in 0..40u32 {
+                tick(&mut server, &mut conn, &terrain, now + TICK_DT * n);
+                assert!(
+                    conn.vertical.airborne || conn.pos.y == 0.0,
+                    "from {from_y}, tick {n}: at rest at {:?}",
+                    conn.pos
+                );
+            }
+            let cost = fall::damage(from_y);
+            assert!(
+                !conn.vertical.airborne && cost > 0.0 && conn.hp == hp - cost,
+                "from {from_y}: {:?}, {} of {hp} left for a fall that costs {cost}",
+                conn.pos,
+                conn.hp
+            );
+        }
+    }
+
     /// A body that jumped on a stair came down wedged between two treads, and
     /// the search for a buried body put it 2.5 m away, through the wall of the
     /// house (2026-12-23). A flight between two walls 0.9 m apart, a jump eight

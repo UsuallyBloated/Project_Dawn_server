@@ -509,20 +509,22 @@ impl Terrain {
             .unwrap_or(highest)
     }
 
-    /// The floor a body in the air over `(x, z)` with its feet at `y` comes down
-    /// onto (`body_floor`), which is one it rests on: a top the standing rule
-    /// would let it down from in its next tick (`body_floor`, asked from that
-    /// top) is no landing, and it falls on past it to where it would be let
-    /// down to.
+    /// The floor a body over `(x, z)` with its feet at `y` comes to, in the air
+    /// or by a step (`body_floor`), which is one it rests on: a top the standing
+    /// rule would let it down from in its next tick (`body_floor`, asked from
+    /// that top) is no landing and no footing, and it goes on past it to where
+    /// it would be let down to.
     ///
     /// The two can differ: on its way down a body headed for the ground is
     /// stopped by the side of a top that one headed for a tread just under it
-    /// steps over, so the tread is where it lands; standing on the tread it has
-    /// that top a step over its feet, no wall, and room to come down. (Falling
-    /// past the side of a stair, hard against a block, a body landed on the
-    /// edge of a tread for one tick and dropped the last metre in the next:
-    /// one fall counted as two, and a body at rest where nothing rests. The
-    /// fuzzer, 2026-12-24.)
+    /// steps over, so the tread is where it comes to; standing on the tread it
+    /// has that top a step over its feet, no wall, and room to come down.
+    /// (Falling past the side of a stair, hard against a block, a body landed
+    /// on the edge of a tread for one tick and dropped the last metre in the
+    /// next: one fall counted as two, and a body at rest where nothing rests.
+    /// And stepping off a stack of crates, one was set down a hand lower on a
+    /// top under its rim, to be let down from it a tick later. The fuzzer,
+    /// 2026-12-24, twice.)
     pub fn landing_floor(&self, x: f32, z: f32, y: f32, up: f32) -> f32 {
         let mut floor = self.body_floor(x, z, y, up);
         // (Lower every time, and there are only so many tops under a rim.)
@@ -958,11 +960,13 @@ impl Terrain {
         }
     }
 
-    /// `footing` for a player's body, its width counted (`body_floor`).
+    /// `footing` for a player's body: its width counted (`body_floor`), and a
+    /// floor it rests on (`landing_floor`). A step takes its footing as a fall
+    /// takes its landing.
     pub fn body_footing(&self, from: Vec3f, at: Vec3f) -> Vec3f {
         Vec3f {
             x: at.x,
-            y: self.body_floor(at.x, at.z, from.y, STEP_UP),
+            y: self.landing_floor(at.x, at.z, from.y, STEP_UP),
             z: at.z,
         }
     }

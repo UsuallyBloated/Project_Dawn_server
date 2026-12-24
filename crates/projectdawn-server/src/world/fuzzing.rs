@@ -906,13 +906,13 @@ fn body_floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
     lowest.unwrap_or(highest)
 }
 
-/// The floor a body in the air comes down onto: `body_floor_at`, asked from its
-/// feet, and then from each floor that gives, for as long as a body standing on
-/// that floor would be let down from it. A body comes to rest only where it
-/// rests. (Headed for the ground it can be stopped by the side of a top that one
-/// headed for a tread under it steps over; on that tread the top is no wall to
-/// it, and it has room to go on down. It landed on the tread for one tick: the
-/// fuzzer's find of 2026-12-24.)
+/// The floor a body comes to, in the air or by a step: `body_floor_at`, asked
+/// from its feet, and then from each floor that gives, for as long as a body
+/// standing on that floor would be let down from it. A body comes to rest only
+/// where it rests. (Headed for the ground it can be stopped by the side of a
+/// top that one headed for a tread under it steps over; on that tread the top
+/// is no wall to it, and it has room to go on down. It landed on the tread for
+/// one tick, and a step set it down on one: the fuzzer's finds of 2026-12-24.)
 fn landing_floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
     let mut floor = body_floor_at(terrain, x, z, feet, up);
     loop {
@@ -2438,11 +2438,13 @@ on {terrain:?}"
                 self.report.waded_in += 1;
             } else {
                 // It stands on its footing there: the ground, or a top no
-                // more than a step over its feet.
+                // more than a step over its feet, and one it rests on (a
+                // footing it would be let down from in the next tick is none:
+                // the body has left the ground instead, above).
                 // (One with no room for its head up there keeps to the floor it
                 // stood on; one that had no room at all was put somewhere, on
                 // some footing.)
-                let footing = body_floor_at(terrain, after.x, after.z, before.y, STEP);
+                let footing = landing_floor_at(terrain, after.x, after.z, before.y, STEP);
                 let head_held = moved == 0.0
                     && (after.y - floor_before).abs() <= WALK_EPS
                     && bases_over_its_rim(terrain, after.x, after.z)
@@ -2978,7 +2980,13 @@ mod tests {
         // millimetre short of free, and the body, told it had no room to go
         // on down, landed on the edge of a tread it could not rest on
         // (2026-12-24).
-        const FOUND: [&[u8]; 4] = [
+        // The fifth is the same on foot: off the edge of a stack of crates at
+        // the plate's edge, where the push off the one top over its feet led
+        // off the plate. No room on the way to the ground, so its footing was
+        // a top a hand lower, under its rim; from there the tops beside it
+        // pushed it clear along the edge, and the next tick let it down
+        // (2026-12-24).
+        const FOUND: [&[u8]; 5] = [
             &[
                 0xc6, 0xc6, 0x7e, 0x10, 0xf2, 0x00, 0x99, 0x21, 0x00, 0x9b, 0x89, 0x00, 0x00, 0x00,
                 0x31, 0xff, 0x21, 0x9d, 0xb1, 0xb1, 0x67, 0x69, 0x76, 0x65, 0x20, 0xce, 0x45, 0x2b,
@@ -3040,6 +3048,19 @@ mod tests {
                 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xff, 0xff, 0xff, 0xff, 0xc5, 0xc5, 0xc5,
                 0xc5, 0xc5, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xff,
                 0x5d, 0x01, 0xd0, 0x03, 0x00, 0xff, 0x6c, 0xff, 0xff, 0x7a, 0x6c, 0x6c,
+            ],
+            &[
+                0x00, 0x25, 0xd5, 0x26, 0x8a, 0x00, 0x00, 0x00, 0xd7, 0x00, 0xa5, 0xd5, 0x26, 0x8a,
+                0x00, 0x7e, 0x00, 0x00, 0xd7, 0x00, 0x2b, 0x7f, 0x00, 0x3a, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0x04, 0x67, 0x65, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x93, 0xfb, 0x00,
+                0x67, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xfb, 0x01, 0x88, 0x00, 0x2b, 0x36, 0xed,
+                0x13, 0x10, 0xec, 0x5b, 0x12, 0x12, 0x12, 0xf7, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93,
+                0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0xff, 0xff, 0x93, 0x93, 0xff,
+                0x76, 0x69, 0xff, 0x12, 0x21, 0x00, 0x0c, 0x27, 0x21, 0x64, 0xb5, 0xe0, 0x9b, 0x6c,
+                0xff, 0x0c, 0x0c, 0x8c, 0x0c, 0x0c, 0x0c, 0xdf, 0xff, 0x4a, 0xfb, 0x04, 0xff, 0x98,
+                0x00, 0x65, 0xca, 0xca, 0xc0, 0xc0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x00, 0xca,
+                0x6f, 0x07, 0x66, 0x65, 0xc2, 0xf5, 0xc2, 0xc2, 0xc2,
             ],
         ];
         for bytes in FOUND {

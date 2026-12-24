@@ -3447,6 +3447,30 @@ mod tests {
         }
     }
 
+    /// One asked for inside a block a later build stood there, with a top a body stands
+    /// on over head height, is put beside it on the ground it stood on: a body is put
+    /// back within a step of its feet, never up on what stands over it.
+    #[test]
+    fn a_body_found_inside_a_block_is_not_put_up_on_it() {
+        let solids = [deck(-1.5, -1.5, 1.5, 1.5, 0.0, 2.5)];
+        let ground = super::super::terrain::Terrain::flat(8, 10.0, 0.0).with_obstacles(
+            std::sync::Arc::new(Obstacles::from_prisms(&solids).unwrap()),
+        );
+        let asked = Vec3f {
+            x: 0.2,
+            y: 0.0,
+            z: 0.0,
+        };
+        let o = ground.obstacles();
+        for put in [o.place(&ground, asked), o.place_player(&ground, asked)] {
+            assert!(put.y < 0.5, "put up on it: {put:?}");
+            assert!(
+                o.is_free_at(P2::of(put), BODY_RADIUS, Span::on_foot(put.y)),
+                "inside it yet: {put:?}"
+            );
+        }
+    }
+
     /// A player's body has room in a pocket a later build has closed round it, and is
     /// put out of it: it could neither walk nor jump away.
     #[test]

@@ -3224,19 +3224,23 @@ impl Feet {
                     );
                     obstacles.shut_door_between(from, ahead, BODY_RADIUS, span)
                 })
-                .filter(|_| from.dist_to(direct) < enough || way_on_is_clear())
+                .filter(|_| from.dist_to(direct) < enough)
                 .or_else(|| turned_by_door(aim, direct))
             {
-                // Held at a shut door it can open; or slid along by one its way
-                // leads through. (Met at a slant a wide door only turned it
-                // aside, and it went by, came back along the wall and went by
-                // again until it gave up.) Or turned aside by one that, open,
-                // would have let the step go where the walk in its head goes:
-                // along the wall beside a door and in at it. It stands where
-                // it is until the door is opened for it, the next tick: held,
-                // so a door that does not open is one more thing that keeps it
-                // out. (Whether its way leads on from there to whoever it is
-                // after is its owner's to weigh: `Entity::step_on`.)
+                // Held at a shut door it can open, lined up with the doorway
+                // or not (open, the door might hold it as well, a little to
+                // one side: the walk in its head slides in from there, and
+                // feet that asked for no door set off along the wall, 7 of
+                // 39,165 ways). Or turned aside by one that, open, would have
+                // let the step go where the walk in its head goes: slid along
+                // it at a slant, or along the wall beside it and in at it.
+                // (Met at a slant a wide door only turned it aside, and it
+                // went by, came back along the wall and went by again until
+                // it gave up.) It stands where it is until the door is opened
+                // for it, the next tick: held, so a door that does not open is
+                // one more thing that keeps it out. (Whether its way leads on
+                // from there to whoever it is after is its owner's to weigh:
+                // `Entity::step_on`.)
                 return asks_for(door);
             } else if from.dist_to(direct) >= enough {
                 stride = Stride::Glance;

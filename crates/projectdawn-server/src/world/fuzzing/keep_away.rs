@@ -1840,8 +1840,11 @@ mod tests {
         /// And grounds with doors on which a mob that opens them said it had
         /// a way and did not take it: the walk in its head went in at a door
         /// that its feet were turned aside by, along a wall or at a slant,
-        /// and went on past.
-        const ALSO_DOORS: [usize; 6] = [1931, 3451, 4563, 7851, 14131, 15419];
+        /// and went on past. (The last three: held at a door it was not
+        /// lined up with, so that open it would have held it as well, it
+        /// asked for none when only a door that changes a step was asked
+        /// for, and set off along the wall.)
+        const ALSO_DOORS: [usize; 9] = [1931, 3451, 4563, 7851, 14131, 15419, 10419, 14627, 16691];
         let grounds = std::env::var("PD_SOAK_WAYS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -1856,7 +1859,12 @@ mod tests {
         // same of those that open doors, on grounds with doors on them.
         let mut fared = [[0u32; 3]; 2];
         let mut by_doors = [[0u32; 3]; 2];
-        for i in 0..grounds.max(ALSO[4] + 1) {
+        let also = ALSO
+            .iter()
+            .chain(&ALSO_DOORS)
+            .max()
+            .map_or(0, |last| last + 1);
+        for i in 0..grounds.max(also) {
             let mut buf = vec![0u8; 900];
             rng.fill_bytes(&mut buf);
             if i >= grounds && !ALSO.contains(&i) && !ALSO_DOORS.contains(&i) {

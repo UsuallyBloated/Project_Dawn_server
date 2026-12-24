@@ -1221,3 +1221,86 @@ async fn a_panic_undoes_only_its_own_tick_and_drops_the_sender_as_cut() {
         "the reap saved the body where it died: {back:?} vs {died_at:?}"
     );
 }
+
+/// Leaving is no way to a fresh set of cooldowns: a skill and a spell used
+/// before a quit are still on cooldown after the login, by way of the lobby
+/// or not (`tick/cooldown_ledger.rs`). Fails on the server before the ledger,
+/// where a quit and a login were a fresh Evade and a fresh Gate (the review of
+/// 2026-12-23; the user: "def needs to be fixed").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relog_keeps_what_was_on_cooldown() {
+    let h = start_both().await;
+
+    // A skill: a Rogue's Evade, twelve seconds.
+    let (r_session, r_id, r_token) =
+        provision_client(&h.auth_url, "cdrogue", "Dodga", "Human", "Rogue").await;
+    let mut r = WorldClient::start(r_token, &r_session, r_id).await;
+    r.send_use_skill("Evade", None);
+    let window = r.collect_for(Duration::from_millis(600)).await;
+    assert!(
+        snapshot_names(&window, r_id as u64, "Evade"),
+        "the first Evade is taken"
+    );
+    r.send_disconnect();
+    r.pump_for(Duration::from_millis(300)).await;
+    drop(r);
+    // By way of the lobby once, and out of it again: the login takes the
+    // entry out of the ledger, and the quit from there has to put it back.
+    let token = request_world_token(&h.auth_url, &r_session, r_id).await;
+    let mut lobby = WorldClient::start_in_the_lobby(token, &r_session, r_id).await;
+    lobby.send_disconnect();
+    lobby.pump_for(Duration::from_millis(300)).await;
+    drop(lobby);
+    let token = request_world_token(&h.auth_url, &r_session, r_id).await;
+    let mut r = WorldClient::start(token, &r_session, r_id).await;
+    r.send_use_skill("Evade", None);
+    let window = r.collect_for(Duration::from_millis(800)).await;
+    assert!(
+        window
+            .iter()
+            .any(|m| matches!(m, ServerWorldMsg::SkillFail { reason, .. }
+            if reason == "You cannot use that yet.")),
+        "an Evade a few seconds after the first is refused, relog or not"
+    );
+    assert!(
+        !snapshot_names(&window, r_id as u64, "Evade"),
+        "and no second Evade is given"
+    );
+
+    // A spell: Gate, five minutes.
+    let (g_session, g_id, _stale) =
+        provision_client(&h.auth_url, "cdgate", "Gata", "Human", "Enchanter").await;
+    set_char_level(&h.db_url, g_id, 8).await;
+    let token = request_world_token(&h.auth_url, &g_session, g_id).await;
+    let mut g = WorldClient::start(token, &g_session, g_id).await;
+    g.send_cast_start("Gate", 5.0);
+    g.pump_for(Duration::from_millis(5_200)).await;
+    g.send_cast_spell("Gate", None);
+    g.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+        matches!(m, ServerWorldMsg::Teleport { .. })
+    })
+    .await
+    .expect("the first Gate goes off");
+    g.send_disconnect();
+    g.pump_for(Duration::from_millis(300)).await;
+    drop(g);
+    let token = request_world_token(&h.auth_url, &g_session, g_id).await;
+    let mut g = WorldClient::start(token, &g_session, g_id).await;
+    // Past the global cooldown, which came back too, so the refusal is the
+    // spell's own.
+    g.pump_for(Duration::from_millis(2_100)).await;
+    g.send_cast_start("Gate", 5.0);
+    g.pump_for(Duration::from_millis(5_200)).await;
+    g.send_cast_spell("Gate", None);
+    let refused = g
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::CastFail { caster, reason }
+                if *caster == g_id as u64 && reason.contains("cooldown"))
+                || matches!(m, ServerWorldMsg::Teleport { .. })
+        })
+        .await;
+    assert!(
+        matches!(refused, Some(ServerWorldMsg::CastFail { .. })),
+        "a second Gate inside its five minutes is refused after a relog, got {refused:?}"
+    );
+}

@@ -99,6 +99,7 @@ pub(super) async fn reap_connection(
     now: std::time::Instant,
     pending_saves: &mut Vec<PendingSave>,
     air_ledger: &mut super::breath::AirLedger,
+    cooldown_ledger: &mut super::cooldown_ledger::CooldownLedger,
 ) {
     // Track 7: remove the leaver from the AOI grid BEFORE computing recipients
     // so entities_visible_from gives the correct set of peers who could see
@@ -163,6 +164,9 @@ pub(super) async fn reap_connection(
         // a login, a quit from the lobby and a login; the review of
         // 2026-12-23.)
         super::breath::note_departure(air_ledger, &conn);
+        // And what it still has on cooldown: a relog was a fresh set of
+        // cooldowns (the review of 2026-12-23).
+        super::cooldown_ledger::note_departure(cooldown_ledger, &conn, now);
         // Whatever the audit queue still holds goes out with the connection.
         // The per-tick flush runs before the reaps, so this is normally
         // empty; it is here so a dev command handled in the same pass as a
@@ -332,6 +336,7 @@ pub(super) async fn handle_transport_events(
         group_manager,
         terrain,
         air_ledger,
+        cooldown_ledger,
         ..
     } = world;
     // 2. Drain transport-level events (Connected/Disconnected).
@@ -548,6 +553,7 @@ pub(super) async fn handle_transport_events(
                             }
                         }
                         super::breath::note_return(air_ledger, &mut fresh);
+                        super::cooldown_ledger::note_return(cooldown_ledger, &mut fresh, now);
                         fresh.fizzles = cfg.fizzles;
                         fresh.panic_probe = cfg.panic_probe.clone();
                         connections.insert(client_id, fresh);
@@ -727,6 +733,7 @@ pub(super) async fn handle_transport_events(
                         now,
                         &mut *pending_saves,
                         &mut *air_ledger,
+                        &mut *cooldown_ledger,
                     )
                     .await;
                 } else {
@@ -912,6 +919,7 @@ pub(super) async fn reap_linkdead(world: &mut WorldState, _q: &mut Intents, now:
         enemies,
         group_manager,
         air_ledger,
+        cooldown_ledger,
         ..
     } = world;
     // 4-bis. Linkdead reaper. A connection marked linkdead on an unclean
@@ -937,6 +945,7 @@ pub(super) async fn reap_linkdead(world: &mut WorldState, _q: &mut Intents, now:
             now,
             &mut *pending_saves,
             &mut *air_ledger,
+            &mut *cooldown_ledger,
         )
         .await;
     }

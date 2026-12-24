@@ -132,6 +132,9 @@ pub(super) struct WorldState {
     /// The air each departed character left with (tick/breath.rs): leaving
     /// is no way to a fresh breath.
     pub(super) air_ledger: super::breath::AirLedger,
+    /// What each departed character still had on cooldown
+    /// (tick/cooldown_ledger.rs): leaving is no way to a fresh set.
+    pub(super) cooldown_ledger: super::cooldown_ledger::CooldownLedger,
 }
 
 // Track 6 sub-task 5 — group intents buffered for the

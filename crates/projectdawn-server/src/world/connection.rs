@@ -564,14 +564,15 @@ pub struct PerConnection {
     /// Track 17.2 — per-spell cooldown map. CastSpell rejects a cast
     /// whose entry is in the future; a successful cast writes the
     /// next-ready instant from `spells.toml::cooldown`. Spell-name
-    /// keyed (matches `cast_spell_name`); cleared on disconnect via
-    /// `connections.remove(&cid)`.
+    /// keyed (matches `cast_spell_name`). What is still running when the
+    /// character leaves is kept for its return (`tick/cooldown_ledger.rs`):
+    /// a relog is no fresh set of cooldowns.
     pub spell_cooldowns: HashMap<String, Instant>,
 
     /// Active skills (client-authority audit item 6): the instant each used
     /// skill is ready again, by name. A `UseSkill` inside it (less
-    /// `active_skills::COOLDOWN_GRACE`) is refused at no cost. Cleared on
-    /// disconnect with the connection, as the spell cooldowns are.
+    /// `active_skills::COOLDOWN_GRACE`) is refused at no cost. Kept across
+    /// a relog as the spell cooldowns are (`tick/cooldown_ledger.rs`).
     pub skill_cooldowns: HashMap<String, Instant>,
 
     /// Bard songs (the rework of 2026-10-20): the one song being sung, if

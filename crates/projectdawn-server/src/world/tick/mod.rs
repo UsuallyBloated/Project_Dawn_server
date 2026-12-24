@@ -47,6 +47,7 @@ mod breath;
 mod buff_tick;
 mod camp;
 mod casting;
+mod cooldown_ledger;
 mod death_sweep;
 mod enemy_ai;
 mod fanout;
@@ -326,6 +327,7 @@ pub async fn run(
         terrain,
         roam_map,
         air_ledger: breath::AirLedger::new(),
+        cooldown_ledger: cooldown_ledger::CooldownLedger::new(),
     };
 
     loop {

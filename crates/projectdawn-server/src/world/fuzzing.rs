@@ -906,6 +906,24 @@ fn body_floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
     lowest.unwrap_or(highest)
 }
 
+/// The floor a body in the air comes down onto: `body_floor_at`, asked from its
+/// feet, and then from each floor that gives, for as long as a body standing on
+/// that floor would be let down from it. A body comes to rest only where it
+/// rests. (Headed for the ground it can be stopped by the side of a top that one
+/// headed for a tread under it steps over; on that tread the top is no wall to
+/// it, and it has room to go on down. It landed on the tread for one tick: the
+/// fuzzer's find of 2026-12-24.)
+fn landing_floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
+    let mut floor = body_floor_at(terrain, x, z, feet, up);
+    loop {
+        let rests_on = body_floor_at(terrain, x, z, floor, ON_TOP);
+        if rests_on >= floor - ON_TOP {
+            return floor;
+        }
+        floor = rests_on;
+    }
+}
+
 /// Whether a body filling `span` over `(x, z)`, on its way to `floor`, fits as far
 /// down as `next`, or does after a push that leaves it on the plate and over ground
 /// no higher than that or a step from `floor`, with its head under nothing.
@@ -1606,6 +1624,9 @@ struct Walk {
     /// Whether a door has moved since the last tick: what held a body up by its
     /// rim beside the leaf may not any more.
     door_moved: bool,
+    /// Where the last tick's step looked for a way out of a solid from
+    /// (`Obstacles::way_out`), and how many times a door had moved by then.
+    looked_from: Option<(f32, f32, f32, u32)>,
     report: WalkReport,
 }
 
@@ -1921,7 +1942,22 @@ on {:?}",
         let trained_before = self.conn.swim_train_secs;
         let (current_x, current_z) = current_here(terrain, before.x, before.z);
         let drift = (current_x * current_x + current_z * current_z).sqrt() * dt;
+        let looked = crate::world::obstacles::ways_out_looked_for();
         let refused = run_body_step(&mut self.server, CLIENT, &mut self.conn, terrain, now, dt);
+        let looked = crate::world::obstacles::ways_out_looked_for() != looked;
+        // A way out of a solid is looked for at a cost (up to the search's
+        // allowance). From a spot it was looked for from in the tick before,
+        // with no door moved since, it is not looked for again: the search
+        // gave the body back that spot, and finds the same until something
+        // changes. (It was made on every tick for as long as the body stood
+        // there, 3 ms of each on a ground of the fuzzer's, 2026-12-24.)
+        let from = (before.x, before.y, before.z, obstacles.door_moves());
+        assert!(
+            !(looked && self.looked_from == Some(from)),
+            "tick {n}: a way out of a solid was looked for twice from {before:?}, \
+             which nothing has moved and no door has moved by"
+        );
+        self.looked_from = looked.then_some(from);
         let after = self.conn.pos;
         let hp = self.conn.hp;
         let vertical = self.conn.vertical;
@@ -2059,7 +2095,7 @@ on {terrain:?}"
             let apex = book.map_or(before.y, |b| b.from_y.max(before.y));
             // The floor it could come down on there: the ground, or a top that
             // was no wall to it; never one it is already under.
-            let floor_y = body_floor_at(terrain, after.x, after.z, before.y, air_up);
+            let floor_y = landing_floor_at(terrain, after.x, after.z, before.y, air_up);
             // Up by its own speed, or onto a step it came over.
             assert!(
                 after.y <= before.y + vy.max(0.0) * dt + WALK_EPS
@@ -2773,6 +2809,7 @@ pub fn walk(data: &[u8]) -> WalkReport {
         had_room: false,
         told: std::env::var_os("PD_SOAK_WALK_HEX").is_some(),
         door_moved: false,
+        looked_from: None,
         report: WalkReport::default(),
     };
     let hopped = match on_it {
@@ -2929,7 +2966,19 @@ mod tests {
         // body on the top, the last digit of a number lower than the top (its
         // head stopped at the lintel), and the soak took it for a body left
         // under the block. The fault was the soak's (2026-12-24).
-        const FOUND: [&[u8]; 2] = [
+        // The third broke no rule there was: a GM's flight ended on a stair
+        // in a doorway, inside a block's column, where the only place to put
+        // the body lay off the plate, so it was held where it stood. The
+        // server looked for a way out again on every tick it stood there,
+        // 3 ms of each, and the fuzzer wrote the walk down as a slow one
+        // (2026-12-24).
+        // The fourth: falling past the side of a stair, hard against a block
+        // on its other side. The push off the tread it grazed went a little
+        // into the block, four rounds of pushing ended a third of a
+        // millimetre short of free, and the body, told it had no room to go
+        // on down, landed on the edge of a tread it could not rest on
+        // (2026-12-24).
+        const FOUND: [&[u8]; 4] = [
             &[
                 0xc6, 0xc6, 0x7e, 0x10, 0xf2, 0x00, 0x99, 0x21, 0x00, 0x9b, 0x89, 0x00, 0x00, 0x00,
                 0x31, 0xff, 0x21, 0x9d, 0xb1, 0xb1, 0x67, 0x69, 0x76, 0x65, 0x20, 0xce, 0x45, 0x2b,
@@ -2960,6 +3009,37 @@ mod tests {
                 0x00, 0x00, 0x1b, 0xff, 0xff, 0x1a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
                 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x66, 0x6c, 0x79, 0x20, 0x20, 0xff, 0xff,
                 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x21, 0x55, 0x0a, 0x00, 0x20, 0xfe,
+            ],
+            &[
+                0x00, 0x2b, 0x4a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0xff, 0xff, 0x19, 0x19,
+                0x19, 0x19, 0xfb, 0xfb, 0xfb, 0xfb, 0x04, 0x00, 0x30, 0x24, 0xff, 0x01, 0x00, 0x4d,
+                0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x00, 0x66, 0xf6, 0x7b, 0x00, 0x04, 0x01,
+                0x08, 0x2a, 0x0b, 0x66, 0x6c, 0x79, 0x20, 0x30, 0x55, 0x0a, 0xff, 0xbf, 0xff, 0x00,
+                0x00, 0x60, 0xad, 0x00, 0xff, 0x4a, 0x08, 0x2a, 0x0b, 0xff, 0xcf, 0x68, 0xaa, 0xae,
+                0xbf, 0x55, 0xff, 0xff, 0xff, 0x68, 0x99, 0x99, 0x99, 0x99, 0x99, 0xb1, 0xb1, 0xb1,
+                0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x02, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0x31, 0xb1, 0xb1, 0xb1, 0xb1,
+                0xb1, 0xb1, 0xb1, 0xb1, 0xe4, 0xbf, 0xff, 0x00, 0xb0, 0xb0, 0xb0, 0x30, 0x23, 0x19,
+                0x92, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0x32, 0xff, 0x21, 0x95, 0x23, 0x7a,
+                0x05, 0x9a, 0x18, 0x99, 0x99, 0x89, 0xad, 0x00, 0xff, 0x95, 0x9a, 0x23, 0x7a, 0x05,
+                0x9a, 0x18, 0x99, 0x99, 0x09, 0x00, 0xff, 0xb9, 0xfc, 0xca, 0x07, 0x6f, 0x32, 0x32,
+                0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0xca, 0x00, 0x27, 0x09, 0xbf,
+                0xee, 0x14, 0xf7, 0xe2, 0x7f, 0x00, 0x02, 0x01, 0x00, 0x00, 0x06, 0xff, 0xfd, 0xfd,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x05, 0x85, 0x85,
+                0x00, 0x74, 0x74, 0xff, 0xff, 0xff, 0x52, 0x3a, 0x68, 0x68, 0x68, 0x2a, 0x68, 0xc6,
+                0xc6,
+            ],
+            &[
+                0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0x00, 0x80, 0xee, 0x00, 0x00, 0x1b, 0xff, 0xff,
+                0x1a, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0xd4, 0xff, 0x3f, 0x31, 0xb2, 0xb1,
+                0xe9, 0xe9, 0xff, 0x00, 0x42, 0x23, 0x6c, 0x6c, 0x30, 0x00, 0x00, 0x00, 0x97, 0x49,
+                0xc8, 0x49, 0x3a, 0x49, 0x49, 0x5d, 0xb1, 0x49, 0x49, 0x49, 0xec, 0x49, 0xfc, 0x49,
+                0x00, 0x00, 0x00, 0x80, 0x49, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+                0xc5, 0xc4, 0xc5, 0xc5, 0x00, 0x00, 0x00, 0x80, 0x49, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+                0xaa, 0xaa, 0xaa, 0xaa, 0xc5, 0xc4, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5,
+                0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xff, 0xff, 0xff, 0xff, 0xc5, 0xc5, 0xc5,
+                0xc5, 0xc5, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xff,
+                0x5d, 0x01, 0xd0, 0x03, 0x00, 0xff, 0x6c, 0xff, 0xff, 0x7a, 0x6c, 0x6c,
             ],
         ];
         for bytes in FOUND {
@@ -2995,8 +3075,9 @@ mod tests {
             return;
         }
         // A share of them at a time, each share from a seed of its own, over
-        // the machine's cores.
+        // the machine's cores (one such test at a time).
         const SHARE: usize = 100;
+        let _one_at_a_time = crate::world::every_core();
         let next = AtomicUsize::new(0);
         let total = Mutex::new(super::WalkReport::default());
         let cores = std::thread::available_parallelism().map_or(4, |c| c.get());

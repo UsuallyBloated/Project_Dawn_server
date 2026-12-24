@@ -393,6 +393,14 @@ pub struct PerConnection {
     /// (`take_jump_relay`), so peers are cued only for a jump the server
     /// made, never for one it turned down.
     pub jump_taken: bool,
+    /// Where the movement step last looked for a way out of a solid for this
+    /// body and was given the place it stood at (`Obstacles::way_out`), and
+    /// how many times a door had moved by then (`Obstacles::door_moves`).
+    /// From there, until a door moves, the same search finds the same
+    /// nothing, and the step does not make it again: the search costs up to
+    /// its allowance, and a body nothing frees would pay it on every tick
+    /// for as long as it stood there.
+    pub no_way_out: Option<(f32, f32, f32, u32)>,
     /// When this player's last jump was relayed (`JUMP_RELAY_MIN_INTERVAL`).
     pub last_jump_relayed_at: Option<Instant>,
     /// When this player last worked a door (`may_use_door`).
@@ -823,6 +831,7 @@ impl PerConnection {
             last_move_jumping: false,
             jump_wanted: false,
             jump_taken: false,
+            no_way_out: None,
             last_jump_relayed_at: None,
             last_door_use: None,
             crouching: false,

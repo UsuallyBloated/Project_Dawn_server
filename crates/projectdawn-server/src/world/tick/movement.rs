@@ -72,10 +72,11 @@ fn aloft(
     // The floor it comes down onto: the ground, or a standable top no higher
     // than its feet now, or than it could step from the floor it was over (it
     // lands on a deck it falls onto, never on one above it), and one its rim is
-    // over where it does not fit past it (`Terrain::body_floor`). A top over the
+    // over where it does not fit past it (`Terrain::body_floor`), and never
+    // one it would not rest on (`Terrain::landing_floor`). A top over the
     // water catches it before the water does: a body falling onto a bridge
     // lands on the bridge.
-    let floor_y = terrain.body_floor(x, z, before.y, up);
+    let floor_y = terrain.landing_floor(x, z, before.y, up);
     let on_a_top = floor_y > ground;
     if terrain.head_meets_underside(before, Vec3f { x, y: floor_y, z }) {
         return None;
@@ -532,7 +533,22 @@ fn move_body(
             to = if free && (off_the_plate || !terrain.foot_step_ok(before, aside)) {
                 standing(terrain, before)
             } else if !free && (still || terrain.ground(ax, az) > before.y + STEP_UP) {
-                obstacles.way_out(terrain, before)
+                // The search for a way out costs up to its allowance
+                // (`CLIMB_WALK`). Where it gave the body back the place it
+                // stood at, the same search from there finds the same until
+                // a door moves, and is not made again: a body nothing freed
+                // was searched for on every tick for as long as it stood
+                // there, 3 ms of each for a GM who had ended a flight in a
+                // rock at the plate's edge (the fuzzer, 2026-12-24).
+                let asked = (before.x, before.y, before.z, obstacles.door_moves());
+                if conn.no_way_out == Some(asked) {
+                    before
+                } else {
+                    let out = obstacles.way_out(terrain, before);
+                    let stays = (out.x, out.y, out.z) == (before.x, before.y, before.z);
+                    conn.no_way_out = stays.then_some(asked);
+                    out
+                }
             } else {
                 terrain.body_footing(before, aside)
             };
@@ -1562,6 +1578,53 @@ mod tests {
         conn.in_world = true;
         conn.pos = Vec3f { x, y: 0.0, z: 0.0 };
         (server, conn)
+    }
+
+    /// A body nothing frees is looked for a way out once, and again only when
+    /// a door has moved. A plate 20 m across under one block that covers all
+    /// of it and more, as a GM's flight ended in a rock at the plate's edge:
+    /// the only free ground lies off the plate, where nobody is put, so the
+    /// body is held at the edge. The search costs up to its allowance and
+    /// finds the same nothing from the same spot, so the step makes it once
+    /// from there, not on every tick the body stands there (it did: 3 ms of
+    /// every tick, on a ground of the fuzzer's). A door that moves may have
+    /// made a way, and the step looks again.
+    #[test]
+    fn a_body_nothing_frees_is_looked_for_once_until_a_door_moves() {
+        use crate::world::obstacles::ways_out_looked_for;
+        let obstacles = Obstacles::from_prisms(&[
+            stand(Prism::rect(-30.0, -30.0, 30.0, 30.0, -1.0, 3.0)),
+            Prism::door(40.0, 0.0, 41.1, 0.3, 0.0, 2.3),
+        ])
+        .unwrap();
+        let terrain = Terrain::flat(2, 10.0, 0.0).with_obstacles(Arc::new(obstacles));
+        let (mut server, mut conn) = walker(1.0);
+        let mut now = Instant::now();
+        let mut looked_in = Vec::new();
+        for n in 0..30u32 {
+            if n == 20 {
+                assert!(terrain.obstacles().set_open(0, true), "the door opens");
+            }
+            now += TICK_DT;
+            let before = ways_out_looked_for();
+            tick(&mut server, &mut conn, &terrain, now);
+            if ways_out_looked_for() != before {
+                looked_in.push(n);
+            }
+        }
+        // Held at the plate's edge, inside the block, from the first tick on.
+        assert_eq!(
+            (conn.pos.x, conn.pos.y, conn.pos.z),
+            (10.0, 0.0, 0.0),
+            "it is held at the plate's edge"
+        );
+        // From where it began, from the edge it was put at, and once more
+        // when the door had moved.
+        assert_eq!(
+            looked_in,
+            [0, 1, 20],
+            "the ticks a way out was looked for in"
+        );
     }
 
     /// A root, a stun and a mez hold a body from the tick they land, not from

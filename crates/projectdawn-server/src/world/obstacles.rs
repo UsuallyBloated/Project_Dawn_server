@@ -43,7 +43,7 @@ use super::terrain::DECK_EPS;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 const OBSTACLES_BIN: &[u8] = include_bytes!("../../data/obstacles.bin");
@@ -176,6 +176,20 @@ thread_local! {
     /// allowance they drew on: the steps walked (`climbs_away`) and the spots
     /// tried by straight walks. The tests of the allowance read them.
     static SPENT: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+thread_local! {
+    /// How many times a way out of a solid has been looked for on this thread
+    /// (`Obstacles::way_out`). The walk soak reads it: a body nothing has
+    /// moved is not looked for twice.
+    static WAYS_OUT: Cell<u32> = const { Cell::new(0) };
+}
+
+/// How many times a way out of a solid has been looked for on this thread.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn ways_out_looked_for() -> u32 {
+    WAYS_OUT.with(Cell::get)
 }
 
 /// What is left of a placement's allowance (`CLIMB_WALK`, `STRAIGHT_TRIES`).
@@ -462,9 +476,10 @@ pub struct Resolved {
 /// part of the obstacles that changes while a world runs, so each world has
 /// its own (`tick::run` copies the obstacles it is given); only the tick's
 /// door step writes them, on the same task that reads them, so no ordering is
-/// needed between them.
+/// needed between them. The second number counts every time one of them has
+/// moved (`Obstacles::door_moves`).
 #[derive(Debug, Default)]
-struct DoorSwitches(Vec<AtomicBool>);
+struct DoorSwitches(Vec<AtomicBool>, AtomicU32);
 
 impl Clone for DoorSwitches {
     fn clone(&self) -> Self {
@@ -473,6 +488,7 @@ impl Clone for DoorSwitches {
                 .iter()
                 .map(|open| AtomicBool::new(open.load(Ordering::Relaxed)))
                 .collect(),
+            AtomicU32::new(self.1.load(Ordering::Relaxed)),
         )
     }
 }
@@ -855,10 +871,23 @@ impl Obstacles {
     /// Open or shut door `id`; true when that changed it. The rules for when
     /// a door may move are the door step's (`tick/doors.rs`), never here.
     pub fn set_open(&self, id: u16, open: bool) -> bool {
-        self.open
+        let moved = self
+            .open
             .0
             .get(usize::from(id))
-            .is_some_and(|switch| switch.swap(open, Ordering::Relaxed) != open)
+            .is_some_and(|switch| switch.swap(open, Ordering::Relaxed) != open);
+        if moved {
+            self.open.1.fetch_add(1, Ordering::Relaxed);
+        }
+        moved
+    }
+
+    /// How many times a door has opened or shut since this world began: what
+    /// stands in a body's way is the same for as long as this number is.
+    /// (It wraps after four thousand million moves, harmlessly: whoever
+    /// keeps it only asks whether it is the number it was.)
+    pub fn door_moves(&self) -> u32 {
+        self.open.1.load(Ordering::Relaxed)
     }
 
     /// The doors standing open, by id.
@@ -1350,6 +1379,8 @@ impl Obstacles {
     /// room a straight way leads to (`off_a_wedge`, looking further), on ground
     /// no more than a step up, else where a body can be put (`place`).
     pub fn way_out(&self, terrain: &super::terrain::Terrain, pos: Vec3f) -> Vec3f {
+        #[cfg(any(test, feature = "fuzzing"))]
+        WAYS_OUT.with(|n| n.set(n.get().wrapping_add(1)));
         let span = Span::on_foot(pos.y);
         self.off_a_wedge(P2::of(pos), BODY_RADIUS, span, WAY_OUT_REACH)
             .map(|q| Vec3f {
@@ -2125,8 +2156,13 @@ mod tests {
             Some(0)
         );
         assert_eq!(o.stand_top(p(0.0, 0.15), 2.5), Some(2.3));
+        assert_eq!(o.door_moves(), 0, "no door has moved yet");
 
         assert!(o.set_open(0, true));
+        // Its move is counted, once: told to stand as it stands, it has not
+        // moved, and neither has a door there is none of.
+        assert!(!o.set_open(0, true) && !o.set_open(7, true));
+        assert_eq!(o.door_moves(), 1);
         assert!(through(&o).z > 2.0, "open, it is walked through");
         assert!(!o.sight_blocked(at(0.0, 1.2, -2.0), at(0.0, 1.2, 2.0)));
         assert!(o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, foot));
@@ -2141,6 +2177,7 @@ mod tests {
         assert_eq!(o.ceiling(p(0.0, 0.15), BODY_RADIUS, 2.0), Some(2.3));
 
         assert!(o.set_open(0, false));
+        assert_eq!((o.door_moves(), o.clone().door_moves()), (2, 2));
         assert!((through(&o).z + BODY_RADIUS).abs() < 1e-3, "shut again");
     }
 
@@ -3060,6 +3097,18 @@ mod tests {
         ] {
             prisms.push(block(x0, 60.0, x1, 63.0, top));
         }
+        // East again, what the landing rule is about (`Terrain::landing_floor`):
+        // a stair with a wall hard by the corner where a body comes down past
+        // its side. Headed for the ground from beside the upper treads, the
+        // body is pushed off the corner of the one just over its feet into the
+        // wall and back, and has no room; headed for a lower tread it steps
+        // over that one, so the lower tread is its floor; and standing there
+        // the treads straight ahead of it push it clear, and it comes down.
+        for k in 0..9 {
+            let (x, top) = (41.74 + 0.205 * k as f32, 0.166 * (k + 1) as f32);
+            prisms.push(block(snap3(x), 62.1, snap3(x + 0.205), 63.0, snap3(top)));
+        }
+        prisms.push(Prism::rect(40.598, 60.2, 42.598, 62.05, 0.0, 3.0));
         prisms
     }
 
@@ -3117,7 +3166,8 @@ mod tests {
              # leave x z radius feet up -> whether a body put there can walk away\n\
              # room x z radius feet up -> where a body there has room (none: nowhere)\n\
              # rim x z radius over highest -> the tops under its rim, highest first (none)\n\
-             # floor x z feet up -> the floor of a body there, on flat ground at 0\n",
+             # floor x z feet up -> the floor of a body there, on flat ground at 0\n\
+             # landing x z feet up -> the floor a body in the air there lands on\n",
         );
         for q in &prisms {
             write!(
@@ -3574,6 +3624,70 @@ mod tests {
             .unwrap();
             leaves += 1;
         }
+
+        // Where a body in the air lands (`Terrain::landing_floor`): the floor
+        // it comes down onto that it would rest on, where a nudge does not
+        // change it. Among the blocks, where that is the floor it first comes
+        // down to; and beside the stair with the wall at its corner, where it
+        // is not, and the body falls on past a tread to the ground.
+        let steady_landing = |at: P2, feet: f32, up: f32| {
+            let ask = |at: P2, by: f32| flat.landing_floor(at.x, at.z, feet + by, up);
+            let on = ask(at, 0.0);
+            let steady = nudges
+                .iter()
+                .all(|(nx, nz)| ask(p(at.x + nx, at.z + nz), 0.0) == on)
+                && [-0.01f32, 0.01].iter().all(|&by| ask(at, by) == on);
+            steady.then_some(on)
+        };
+        let mut landings = 0;
+        while landings < 100 {
+            let (at, _) = between_blocks(&mut rng, &o);
+            let feet = snap3(rng.gen_range(0.0..3.0));
+            let up = if rng.gen_bool(0.5) {
+                snap3(rng.gen_range(0.0..STEP_UP))
+            } else {
+                0.0
+            };
+            let Some(on) = steady_landing(at, feet, up) else {
+                continue;
+            };
+            writeln!(
+                out,
+                "landing {:?} {:?} {:?} {:?} -> {:?}",
+                at.x, at.z, feet, up, on
+            )
+            .unwrap();
+            landings += 1;
+        }
+        let mut past = 0;
+        while past < 40 {
+            let at = p(
+                snap3(rng.gen_range(42.9..43.2)),
+                snap3(rng.gen_range(61.75..62.05)),
+            );
+            let feet = snap3(rng.gen_range(1.0..1.5));
+            let up = snap3(rng.gen_range(0.05..STEP_UP));
+            let (Some(on), Some(first)) =
+                (steady_landing(at, feet, up), steady_floor(at, feet, up))
+            else {
+                continue;
+            };
+            // A body beside the wall, not in it, that falls on past its floor.
+            let air = Span {
+                up,
+                ..Span::in_air(feet)
+            };
+            if !(on < first) || !o.is_free_at(at, BODY_RADIUS, air) {
+                continue;
+            }
+            writeln!(
+                out,
+                "landing {:?} {:?} {:?} {:?} -> {:?}",
+                at.x, at.z, feet, up, on
+            )
+            .unwrap();
+            past += 1;
+        }
         out
     }
 
@@ -3764,6 +3878,52 @@ mod tests {
             assert!(
                 put.x.abs().max(put.z.abs()) >= 1.7 + BODY_RADIUS - 0.01,
                 "left in the room: {put:?}"
+            );
+            assert!(
+                o.is_free_at(P2::of(put), BODY_RADIUS, Span::on_foot(put.y)),
+                "in a wall: {put:?}"
+            );
+        }
+    }
+
+    /// A body in a shut room, hard against its thin wall from the inside. No
+    /// straight way leads out through that wall (its middle is not in it), so
+    /// the first look, at the spots a straight way leads to, finds only the room
+    /// it cannot leave. The second look, at every spot, puts it just outside the
+    /// wall: the nearest spots there are, which the first look never weighed.
+    /// (Left out of the second look, it is put a ring further off.)
+    #[test]
+    fn a_body_against_the_wall_of_a_shut_room_is_put_just_outside_it() {
+        let solids = [
+            Prism::rect(-1.7, -1.7, 1.7, -1.4, 0.0, 4.0),
+            Prism::rect(-1.7, 1.4, 1.7, 1.45, 0.0, 4.0),
+            Prism::rect(-1.7, -1.4, -1.4, 1.45, 0.0, 4.0),
+            Prism::rect(1.4, -1.4, 1.7, 1.45, 0.0, 4.0),
+        ];
+        let ground = super::super::terrain::Terrain::flat(8, 10.0, 0.0).with_obstacles(
+            std::sync::Arc::new(Obstacles::from_prisms(&solids).unwrap()),
+        );
+        let o = ground.obstacles();
+        let asked = Vec3f {
+            x: 0.0,
+            y: 0.0,
+            z: 1.2,
+        };
+        for player in [false, true] {
+            let put = if player {
+                o.place_player(&ground, asked)
+            } else {
+                o.place(&ground, asked)
+            };
+            assert!(
+                put.z >= 1.45 + BODY_RADIUS - 0.01,
+                "left in the room: {put:?} (a player: {player})"
+            );
+            // The third ring is the first with room past the wall, and only
+            // on the wall's side of it.
+            assert!(
+                put.xz_distance_to(asked) <= 3.0 * CLEAR_RING_STEP + 0.01,
+                "put further off than the nearest spot outside: {put:?} (a player: {player})"
             );
             assert!(
                 o.is_free_at(P2::of(put), BODY_RADIUS, Span::on_foot(put.y)),

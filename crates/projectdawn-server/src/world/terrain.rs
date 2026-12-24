@@ -509,6 +509,33 @@ impl Terrain {
             .unwrap_or(highest)
     }
 
+    /// The floor a body in the air over `(x, z)` with its feet at `y` comes down
+    /// onto (`body_floor`), which is one it rests on: a top the standing rule
+    /// would let it down from in its next tick (`body_floor`, asked from that
+    /// top) is no landing, and it falls on past it to where it would be let
+    /// down to.
+    ///
+    /// The two can differ: on its way down a body headed for the ground is
+    /// stopped by the side of a top that one headed for a tread just under it
+    /// steps over, so the tread is where it lands; standing on the tread it has
+    /// that top a step over its feet, no wall, and room to come down. (Falling
+    /// past the side of a stair, hard against a block, a body landed on the
+    /// edge of a tread for one tick and dropped the last metre in the next:
+    /// one fall counted as two, and a body at rest where nothing rests. The
+    /// fuzzer, 2026-12-24.)
+    pub fn landing_floor(&self, x: f32, z: f32, y: f32, up: f32) -> f32 {
+        let mut floor = self.body_floor(x, z, y, up);
+        // (Lower every time, and there are only so many tops under a rim.)
+        for _ in 0..crate::world::obstacles::PLACE_STEPS {
+            let rests_on = self.body_floor(x, z, floor, DECK_EPS);
+            if !(rests_on < floor - DECK_EPS) {
+                break;
+            }
+            floor = rests_on;
+        }
+        floor
+    }
+
     /// Whether a body over `p` filling `span`, on its way to `floor`, has room as
     /// far down as `next` among what stands there, or a push off what its rim is
     /// over makes it some: on the plate, over ground no higher than that or a

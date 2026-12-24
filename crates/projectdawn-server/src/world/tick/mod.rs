@@ -500,9 +500,16 @@ mod clock_tests {
 
     /// Twenty ticks a second, whatever the machine's timers round to: forty
     /// ticks take two seconds. (Counted from each late wake-up, they took two
-    /// and a half on Windows.)
+    /// and a half on Windows.) Timed while no test works every core
+    /// (`world::every_core`): the clock skips the ticks a late wake-up ran
+    /// past, as it should, and a test starved of its core is woken late.
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the lock keeps other tests' threads off the cores; nothing else runs on this test's runtime"
+    )]
     async fn the_world_ticks_twenty_times_a_second() {
+        let _quiet = crate::world::every_core();
         let mut clock = world_clock();
         clock.tick().await;
         let started = std::time::Instant::now();

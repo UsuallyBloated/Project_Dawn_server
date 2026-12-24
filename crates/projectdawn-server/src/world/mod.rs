@@ -271,6 +271,21 @@ pub const DETOUR_LOOKAHEAD: f32 = 3.0;
 /// before `MOB_STUCK_SECS` ends the attempt anyway. A knob.
 pub const DETOUR_SCOUT_M: f32 = 24.0;
 
+/// One at a time, for the tests that work every core of the machine (the
+/// zone's proofs, the walk soak) and the one that keeps time by the wall
+/// clock. Side by side the first only take turns at the cores, and the last
+/// is woken late and skips ticks: forty ticks took 2.4 s of their 2.0, in two
+/// runs of the suite, once a fifth proof ran beside the other four
+/// (2026-12-24). A test that fails with it held leaves it poisoned; the rest
+/// go on.
+#[cfg(test)]
+pub(crate) fn every_core() -> std::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// How far whoever a mob is after may move, metres, before the doors it has
 /// found lead it nowhere are doors to it again (`Entity::shuns`). Less than
 /// it is from one side of a wall to the other.

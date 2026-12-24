@@ -1072,3 +1072,91 @@ fn the_search_for_a_way_out_reaches_every_nook_a_body_can_leave() {
     assert!(bad.is_empty(), "{} {bad:#?}", bad.len());
     assert!(nooks > 500 && left > 500, "the search went nowhere");
 }
+
+/// How long a placement takes, measured: every 1.5 m over Coldrun and round
+/// it, on the ground and one and three storeys up, as a creature and as a
+/// player, and every spot a camp's respawn can ask for. A time is no fact on
+/// a busy machine, so `cargo test` does not run it; run it alone after any
+/// change to the search (`Obstacles::place`, `place_player` and what they
+/// ask):
+///
+/// `cargo test --lib how_long_a_placement_takes -- --ignored --nocapture`
+///
+/// It prints the mean, the worst and where. The steps a search walks are held
+/// by the tests of its allowance; this is what found that it needed one (the
+/// worst was 2.08 s and is about 65 ms on a quiet machine; half a second is
+/// far too long on any).
+#[test]
+#[ignore = "a measurement: run it alone, by name"]
+fn how_long_a_placement_takes() {
+    use std::time::Instant;
+    let t = terrain::compiled()
+        .clone()
+        .with_obstacles(std::sync::Arc::clone(compiled()));
+    let o = t.obstacles();
+    let measure = |what: &str, asked: Vec<(bool, Vec3f)>| {
+        let mut took: Vec<(u128, bool, Vec3f, Vec3f)> = asked
+            .into_iter()
+            .map(|(player, at)| {
+                let t0 = Instant::now();
+                let to = if player {
+                    o.place_player(&t, at)
+                } else {
+                    o.place(&t, at)
+                };
+                (t0.elapsed().as_micros(), player, at, to)
+            })
+            .collect();
+        took.sort_by_key(|k| std::cmp::Reverse(k.0));
+        let total: u128 = took.iter().map(|k| k.0).sum();
+        println!(
+            "{what}: {} placements, {} us on average, {} over 1 ms, {} over 10 ms",
+            took.len(),
+            total / took.len() as u128,
+            took.iter().filter(|k| k.0 > 1_000).count(),
+            took.iter().filter(|k| k.0 > 10_000).count()
+        );
+        for (us, player, at, to) in took.iter().take(6) {
+            println!(
+                "  {us} us, a {} at ({:.2} {:.2} {:.2}) put at ({:.2} {:.2} {:.2})",
+                if *player { "player" } else { "creature" },
+                at.x,
+                at.y,
+                at.z,
+                to.x,
+                to.y,
+                to.z
+            );
+        }
+        took[0].0
+    };
+    let (cx, cz) = (super::STARTER_SPAWN.x, super::STARTER_SPAWN.z);
+    let mut town = Vec::new();
+    for i in 0..=226 {
+        for j in 0..=226 {
+            let (x, z) = (cx - 170.0 + 1.5 * i as f32, cz - 170.0 + 1.5 * j as f32);
+            for up in [0.0f32, 3.2, 10.0] {
+                let y = t.ground(x, z) + up;
+                town.push((false, Vec3f { x, y, z }));
+                town.push((true, Vec3f { x, y, z }));
+            }
+        }
+    }
+    let worst_in_town = measure("Coldrun", town);
+    let mut camps = Vec::new();
+    for spawn in zones::load_camps() {
+        let r = spawn.radius;
+        for i in 0..=24 {
+            for j in 0..=24 {
+                let x = spawn.pos[0] - r + 2.0 * r * i as f32 / 24.0;
+                let z = spawn.pos[2] - r + 2.0 * r * j as f32 / 24.0;
+                camps.push((false, Vec3f { x, y: 0.0, z }));
+            }
+        }
+    }
+    let worst_at_a_camp = measure("the camps' respawns", camps);
+    assert!(
+        worst_in_town.max(worst_at_a_camp) < 500_000,
+        "a placement took half a second"
+    );
+}

@@ -340,7 +340,8 @@ pub struct Entity {
 
     /// The doors it has found lead it nowhere, or has gone through, and where
     /// whoever it is after stood then (`step_on`): wall to it, open or shut,
-    /// while they stay there (`DOOR_SHUN_M`).
+    /// while they stay there (`DOOR_SHUN_M`), and forgotten at its first step
+    /// after they have left.
     pub shuns: Option<(ShutDoors, Vec3f)>,
 
     /// The doorway it is making for, and where whoever it is after stood when
@@ -1042,6 +1043,21 @@ impl Entity {
         goal: Vec3f,
         step: f32,
     ) -> Stride {
+        // Whoever it is after has left where they stood when it found those
+        // doors led it nowhere, or went through them: they are doors again,
+        // and stay doors if its target comes back there. (They were only left
+        // out while the target was away, and were wall again the moment it
+        // stood there again. A mob that had followed its target back through
+        // such a door, standing open, was in the doorway when the leaf became
+        // wall to it, and its next step put it out of the leaf as out of any
+        // solid: half a metre in a tick, and 0.9 m up a steep bank. The
+        // fuzzer, 2026-12-24.)
+        if self
+            .shuns
+            .is_some_and(|(_, at)| at.distance_to(goal) >= crate::world::DOOR_SHUN_M)
+        {
+            self.shuns = None;
+        }
         self.cut_off = false;
         // (A creature on a bridge over the water is not in it.)
         if !self.is_pet()
@@ -1461,6 +1477,22 @@ impl Entity {
         (self.shuns, self.through, self.came_through) = (None, None, false);
         let _ = self.step_on(terrain, goal, step);
         self.pos
+    }
+
+    /// Whether a door that is wall to its steps toward somebody at `goal`
+    /// (`shuns`) stands open with this entity in its doorway: free as the
+    /// doors stand, and inside a solid as its own steps are taken. Never (the
+    /// soaks hold it): such a leaf puts it out of the doorway in one step.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn walled_in_a_doorway(
+        &self,
+        terrain: &crate::world::terrain::Terrain,
+        goal: Vec3f,
+    ) -> bool {
+        let obstacles = terrain.obstacles();
+        let (here, as_they_stand) = (P2::of(self.pos), Span::on_foot(self.pos.y));
+        obstacles.is_free_at(here, BODY_RADIUS, as_they_stand)
+            && !obstacles.is_free_at(here, BODY_RADIUS, self.doors(goal).walked(as_they_stand))
     }
 
     /// Where a land creature found in swimming depth at `from` is set down:

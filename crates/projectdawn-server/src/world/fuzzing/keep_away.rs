@@ -1179,6 +1179,18 @@ fn fight_from(
             }
         }
         let (was_at, was_in, was_after) = (mob.pos, mob.state, mob.target);
+        // No door is wall to a mob that stands in its doorway, whichever of
+        // them it turns to in this tick: its next step would put it out of
+        // the leaf as out of any solid, further than it steps.
+        assert!(
+            !matches!(was_in, EnemyState::Chase | EnemyState::Attack)
+                || !targets
+                    .iter()
+                    .any(|(_, at)| mob.walled_in_a_doorway(&terrain, *at)),
+            "tick {tick}: a door is wall to a mob standing in its doorway at {was_at:?} \
+             (shunning {:?}), after {targets:?}\non {terrain:?}",
+            mob.shuns
+        );
         let events = mob.tick_ai(&targets, &[], &[], TICK_DT.as_secs_f32(), now, &terrain);
         report.ticks += 1;
         // (A tick beside somebody who is gone again in the next is no end to a

@@ -280,6 +280,19 @@ impl Chase {
                 .obstacles()
                 .is_free_at(P2::of(before), BODY_RADIUS, Span::on_foot(before.y));
         let now = self.now();
+        // No door is wall to a mob that stands in its doorway, wherever the
+        // player has just gone: its next step would put it out of the leaf
+        // as out of any solid, further than it steps.
+        assert!(
+            !matches!(state_before, EnemyState::Chase | EnemyState::Attack)
+                || !self.mob.walled_in_a_doorway(terrain, self.player),
+            "tick {}: a door is wall to a mob standing in its doorway at {before:?} \
+             ({state_before:?}, shunning {:?}), the player at {:?}\non {:?}",
+            self.tick,
+            self.mob.shuns,
+            self.player,
+            self.terrain
+        );
         // How long the mob's stuck clock had run: a walk home held for
         // MOB_STUCK_SECS warps it home (`tick_leash`).
         let stuck_for = self
@@ -593,7 +606,12 @@ mod tests {
         //
         // Held along a wall, a metre closer, back out and held again, a lap
         // of five seconds that cleared the stuck clock every time.
-        const FOUND: [&[u8]; 3] = [
+        //
+        // Through a door to somebody, who leaves; back through it after them,
+        // standing open; and they are back where they stood with the mob in
+        // the doorway: the door it had gone through was wall to it again, and
+        // one step put it out of the leaf, 0.9 m up a steep bank (2026-12-24).
+        const FOUND: [&[u8]; 4] = [
             &[
                 0x00, 0x52, 0x09, 0x00, 0x00, 0x01, 0x29, 0x00, 0xc9, 0xfe, 0xff, 0xff, 0xff, 0x09,
                 0x7c, 0x50, 0x21,
@@ -605,6 +623,14 @@ mod tests {
             &[
                 0xcb, 0xda, 0x25, 0x25, 0xb5, 0xb5, 0xb5, 0xb5, 0xbd, 0x5b, 0x09, 0x00, 0x00, 0xff,
                 0x17, 0xff, 0x27, 0x61, 0xe4, 0x01, 0xc2, 0xff,
+            ],
+            &[
+                0x5a, 0x41, 0xbe, 0xc9, 0x04, 0x04, 0xc9, 0x5a, 0x09, 0x3a, 0x00, 0x50, 0xf6, 0xff,
+                0xf5, 0xf6, 0x00, 0x5a, 0x09, 0x3a, 0x00, 0x00, 0x09, 0x3a, 0x00, 0x40, 0xf6, 0xff,
+                0xff, 0xff, 0xf6, 0xf5, 0x00, 0x28, 0xff, 0xff, 0xff, 0xff, 0xaf, 0xff, 0x00, 0x03,
+                0x09, 0x4e, 0xff, 0xff, 0xff, 0xff, 0x3a, 0x00, 0x40, 0xf6, 0x00, 0x00, 0x09, 0x6e,
+                0xff, 0xff, 0xff, 0x43, 0x09, 0x00, 0x00, 0xf6, 0xff, 0x40, 0xf6, 0xff, 0xff, 0xff,
+                0xf5, 0xf6, 0x03,
             ],
         ];
         for bytes in FOUND {

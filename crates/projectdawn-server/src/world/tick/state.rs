@@ -136,6 +136,9 @@ pub(super) struct WorldState {
     /// docs/design/vehicles.md). Not in the AOI grid: each carries its cell,
     /// and there is at most one per player.
     pub(super) vehicles: HashMap<EntityId, crate::world::vehicles::Vehicle>,
+    /// What each departed character still had on cooldown
+    /// (tick/cooldown_ledger.rs): leaving is no way to a fresh set.
+    pub(super) cooldown_ledger: super::cooldown_ledger::CooldownLedger,
 }
 
 // Track 6 sub-task 5 — group intents buffered for the

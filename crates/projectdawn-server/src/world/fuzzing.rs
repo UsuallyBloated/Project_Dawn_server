@@ -1625,7 +1625,8 @@ struct Walk {
     /// rim beside the leaf may not any more.
     door_moved: bool,
     /// Where the last tick's step looked for a way out of a solid from
-    /// (`Obstacles::way_out`), and how many times a door had moved by then.
+    /// (`Obstacles::way_out`) and was left by it, and how many times a door
+    /// had moved by then.
     looked_from: Option<(f32, f32, f32, u32)>,
     report: WalkReport,
 }
@@ -1946,19 +1947,22 @@ on {:?}",
         let refused = run_body_step(&mut self.server, CLIENT, &mut self.conn, terrain, now, dt);
         let looked = crate::world::obstacles::ways_out_looked_for() != looked;
         // A way out of a solid is looked for at a cost (up to the search's
-        // allowance). From a spot it was looked for from in the tick before,
-        // with no door moved since, it is not looked for again: the search
-        // gave the body back that spot, and finds the same until something
-        // changes. (It was made on every tick for as long as the body stood
-        // there, 3 ms of each on a ground of the fuzzer's, 2026-12-24.)
+        // allowance). Where the search gave the body back the spot it stood
+        // on, it is not made again from there until a door moves: it finds
+        // the same until something changes. (It was made on every tick for as
+        // long as the body stood there, 3 ms of each on a ground of the
+        // fuzzer's, 2026-12-24.) A search that found a way out is another
+        // matter: it moved the body, and one put down on that spot again (a
+        // respawn) is rightly found its way out again.
         let from = (before.x, before.y, before.z, obstacles.door_moves());
         assert!(
             !(looked && self.looked_from == Some(from)),
             "tick {n}: a way out of a solid was looked for twice from {before:?}, \
-             which nothing has moved and no door has moved by"
+             where the first search left the body, and no door has moved since"
         );
-        self.looked_from = looked.then_some(from);
         let after = self.conn.pos;
+        let left_there = (after.x, after.y, after.z) == (before.x, before.y, before.z);
+        self.looked_from = (looked && left_there).then_some(from);
         let hp = self.conn.hp;
         let vertical = self.conn.vertical;
         let moved = before.xz_distance_to(after);
@@ -2986,7 +2990,13 @@ mod tests {
         // a top a hand lower, under its rim; from there the tops beside it
         // pushed it clear along the edge, and the next tick let it down
         // (2026-12-24).
-        const FOUND: [&[u8]; 5] = [
+        // The sixth broke the soak's own rule and none of the game's: a body
+        // put down inside a block (nowhere near would do for a placement) was
+        // found a way out by its first step, a pace and a half off; it died,
+        // was put down on the same spot, and was found the same way out
+        // again, as it should be. The soak took the second search for one
+        // made twice from a spot the first had left the body on (2026-12-24).
+        const FOUND: [&[u8]; 6] = [
             &[
                 0xc6, 0xc6, 0x7e, 0x10, 0xf2, 0x00, 0x99, 0x21, 0x00, 0x9b, 0x89, 0x00, 0x00, 0x00,
                 0x31, 0xff, 0x21, 0x9d, 0xb1, 0xb1, 0x67, 0x69, 0x76, 0x65, 0x20, 0xce, 0x45, 0x2b,
@@ -3061,6 +3071,21 @@ mod tests {
                 0xff, 0x0c, 0x0c, 0x8c, 0x0c, 0x0c, 0x0c, 0xdf, 0xff, 0x4a, 0xfb, 0x04, 0xff, 0x98,
                 0x00, 0x65, 0xca, 0xca, 0xc0, 0xc0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x00, 0xca,
                 0x6f, 0x07, 0x66, 0x65, 0xc2, 0xf5, 0xc2, 0xc2, 0xc2,
+            ],
+            &[
+                0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0x00, 0x80, 0xc5, 0x00, 0x16, 0x99, 0x76, 0x65,
+                0x93, 0x20, 0x00, 0x16, 0x00, 0x28, 0x20, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0x00, 0x1b, 0xff, 0xff, 0x1a, 0xff, 0xff, 0xff, 0xa5, 0xff, 0xff, 0xff, 0xd4, 0x31,
+                0xff, 0xe9, 0xb1, 0x3f, 0xb2, 0xe9, 0xff, 0x00, 0x42, 0x23, 0x6c, 0x6c, 0x6c, 0x7a,
+                0x6c, 0x6c, 0x6c, 0x74, 0x7a, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x28, 0x20, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x1b, 0xff, 0xff, 0x1a, 0xff, 0xff, 0xff, 0xa5,
+                0xff, 0xff, 0xff, 0xd4, 0x31, 0xff, 0xe9, 0xb1, 0x3f, 0xb2, 0xe9, 0xff, 0x00, 0x42,
+                0x23, 0x6c, 0x6c, 0x6c, 0x7a, 0x6c, 0x6c, 0x6c, 0x74, 0x7a, 0x00, 0x00, 0x00, 0x2c,
+                0x00, 0x41, 0x01, 0x05, 0xe8, 0x00, 0x3f, 0xff, 0xed, 0xff, 0x00, 0x00, 0x00, 0x00,
+                0xab, 0x09, 0x67, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21,
+                0x21, 0x00, 0x00, 0x10, 0x2c, 0x21, 0x21,
             ],
         ];
         for bytes in FOUND {

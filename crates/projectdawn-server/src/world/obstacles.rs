@@ -3659,8 +3659,13 @@ mod tests {
             .unwrap();
             landings += 1;
         }
+        // (So many tries and no more: with the landing rule broken there is no
+        // such landing to find, and the test says so and does not run on.)
         let mut past = 0;
-        while past < 40 {
+        for _ in 0..20_000 {
+            if past == 40 {
+                break;
+            }
             let at = p(
                 snap3(rng.gen_range(42.9..43.2)),
                 snap3(rng.gen_range(61.75..62.05)),
@@ -3688,6 +3693,10 @@ mod tests {
             .unwrap();
             past += 1;
         }
+        assert_eq!(
+            past, 40,
+            "beside the fixtures' stair a body in the air falls on past the tread it first comes down to"
+        );
         out
     }
 

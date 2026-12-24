@@ -962,7 +962,8 @@ const NOOK_SQUARE: f32 = 8.0;
 /// are boxed in (among cargo, between a deck's rails, half way up a stair). A
 /// player who logged out in one would be moved at every login, through a wall
 /// if nothing nearer would do. Every spot of a half-metre grid on the ground
-/// and on every top, wherever enough stands near to box one in: where a search
+/// and on every top (and held up by the rims of what stands about it, where a
+/// body does not fit down between), wherever enough stands near to box one in: where a search
 /// with twice the allowance leaves a player, the real one leaves them too, and
 /// it found the way out in no more than two thirds of the allowance. Scenery
 /// that makes a costlier nook fails here, before the allowance is all that
@@ -1013,6 +1014,7 @@ fn the_search_for_a_way_out_reaches_every_nook_a_body_can_leave() {
                     floors.push(top);
                     under = top - 0.01;
                 }
+                let mut judged: Vec<f32> = Vec::new();
                 for f in floors {
                     let span = Span::on_foot(f);
                     let open = [(run, 0.0), (-run, 0.0), (0.0, run), (0.0, -run)]
@@ -1023,11 +1025,13 @@ fn the_search_for_a_way_out_reaches_every_nook_a_body_can_leave() {
                     if open {
                         continue;
                     }
-                    // Where a body's width finds its floor there, as a login does.
+                    // Where a body's width finds its floor there, as a login does:
+                    // this one, or the rims of what stands about the spot.
                     let y = t.body_floor(x, z, f, terrain::DECK_EPS);
-                    if (y - f).abs() > 0.05 {
+                    if judged.iter().any(|&was| (was - y).abs() < 0.05) {
                         continue;
                     }
+                    judged.push(y);
                     let span = Span::on_foot(y);
                     let boxed_in = o.room_at(q, BODY_RADIUS, span).is_some_and(|p| {
                         o.is_free_at(p, BODY_RADIUS, span) && !o.can_leave_at(p, BODY_RADIUS, span)

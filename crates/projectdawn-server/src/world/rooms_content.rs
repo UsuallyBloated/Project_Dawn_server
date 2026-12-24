@@ -315,7 +315,7 @@ impl Reach {
 
 /// Runs `job` for each of 0..n over the machine's cores and gathers what they
 /// find wrong.
-fn over_cores(n: usize, job: impl Fn(usize) -> Vec<String> + Sync) -> Vec<String> {
+pub(super) fn over_cores(n: usize, job: impl Fn(usize) -> Vec<String> + Sync) -> Vec<String> {
     let next = AtomicUsize::new(0);
     let bad = Mutex::new(Vec::new());
     let cores = std::thread::available_parallelism().map_or(4, |c| c.get());

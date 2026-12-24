@@ -41,6 +41,7 @@
 use super::connection::Vec3f;
 use super::terrain::DECK_EPS;
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -131,9 +132,75 @@ pub const ESCAPE_NEED: f32 = 3.0;
 pub const ESCAPE_CELL: f32 = 0.25;
 /// The strides tried where the level leads nowhere (`climbs_away`): long ones, then
 /// short ones, which find the way out of a tight corner. A player's are hops too,
-/// onto and over the things about it.
+/// onto and over the things about it, and for a player the long strides of both
+/// kinds come before the short ones of either (`player_stands_on`).
 const WALKS: [&[f32]; 2] = [&[ESCAPE_CELL], &[SUBSTEP]];
 const HOPS: [&[f32]; 2] = [&[ESCAPE_CELL, 0.5, 1.0], &[SUBSTEP, 0.5, 1.0]];
+/// What one placement may spend finding out whether a body can leave a spot
+/// (`Effort`): for the spot asked for, and for all the spots near it together.
+///
+/// `CLIMB_WALK`: how far it may walk, in steps of `SUBSTEP`, looking for a way
+/// out by a stair or a hop (`climbs_away`). A way that is there is found soon:
+/// of the 4,400 nooks in the zone a player can stand in and leave (a spot every
+/// half metre where the searches on the level are boxed in; most are on
+/// Coldrun's stairs and among its cargo and stalls), half take under 600
+/// steps, four take more than 6,000 and the longest 8,612 (measured
+/// 2026-12-24). A spot with no way out is searched to its last corner by every
+/// kind of stride, and the search for somewhere near to put the body then
+/// asked the same of every spot in the same pocket: before there was an
+/// allowance, one login on the town's worst spot held the whole world up for
+/// two seconds. With nothing left to walk a spot has no way out by climbing,
+/// and the body is put near by; a search that runs to the allowance's end
+/// takes a sixteenth of a second, once. `obstacles_content.rs` holds the
+/// number to the zone
+/// (`the_search_for_a_way_out_reaches_every_nook_a_body_can_leave`): scenery
+/// that makes a nook needing more than two thirds of it fails there, before a
+/// player who could have left is moved.
+///
+/// `CLIMB_WALK_NEAR`: the same for the spots near together, where the body is
+/// put when the spot asked for will not do: enough to find the stair a spot
+/// near stands on (all but one in a hundred are found in 2,000 steps), and
+/// never the search of one pocket over and over.
+///
+/// `STRAIGHT_TRIES`: how many spots the winding search finds no way out of may
+/// still be tried by sixteen straight walks (`can_leave_at`'s other half, a
+/// millisecond a spot among the town's clutter). The spots near a spot that
+/// is boxed in are mostly boxed in with it.
+pub const CLIMB_WALK: u32 = 16_000;
+pub const CLIMB_WALK_NEAR: u32 = 2_000;
+pub const STRAIGHT_TRIES: u32 = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// What the searches for a way out have spent on this thread, whatever
+    /// allowance they drew on: the steps walked (`climbs_away`) and the spots
+    /// tried by straight walks. The tests of the allowance read them.
+    static SPENT: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// What is left of a placement's allowance (`CLIMB_WALK`, `STRAIGHT_TRIES`).
+struct Effort {
+    walk: Cell<u32>,
+    straight: Cell<u32>,
+}
+
+impl Effort {
+    /// For the spot asked for.
+    fn for_the_spot() -> Self {
+        Self {
+            walk: Cell::new(CLIMB_WALK),
+            straight: Cell::new(STRAIGHT_TRIES),
+        }
+    }
+
+    /// For all the spots near it together.
+    fn for_spots_near() -> Self {
+        Self {
+            walk: Cell::new(CLIMB_WALK_NEAR),
+            straight: Cell::new(STRAIGHT_TRIES),
+        }
+    }
+}
 /// A body pushed out to exactly its radius counts as free: this much overlap
 /// is allowed when asking whether a point is free.
 pub const FREE_SLACK: f32 = 0.001;
@@ -1353,11 +1420,39 @@ impl Obstacles {
         {
             return true;
         }
+        // The winding search first: it is the cheaper of the two by far, and
+        // most places that are left are left by it too.
+        self.winds_away(p, radius, span) || self.walks_straight_away(p, radius, span)
+    }
+
+    /// `can_leave_at` for a placement, which weighs many spots: the straight
+    /// walks are tried only while `effort` has tries left.
+    fn can_leave_within(&self, p: P2, radius: f32, span: Span, effort: &Effort) -> bool {
+        let span = span.past_doors();
+        if self
+            .walk_near_span(p, radius + ESCAPE_REACH, span)
+            .is_empty()
+            || self.winds_away(p, radius, span)
+        {
+            return true;
+        }
+        let Some(rest) = effort.straight.get().checked_sub(1) else {
+            return false;
+        };
+        effort.straight.set(rest);
+        #[cfg(test)]
+        SPENT.with(|s| s.set((s.get().0, s.get().1 + 1)));
+        self.walks_straight_away(p, radius, span)
+    }
+
+    /// Whether a walk of `ESCAPE_REACH` in one of the ring directions ends
+    /// `ESCAPE_NEED` or more from `p` (`span` already past the doors).
+    fn walks_straight_away(&self, p: P2, radius: f32, span: Span) -> bool {
         CLEAR_SPOKES.iter().any(|(sx, sz)| {
             let to = P2::new(p.x + sx * ESCAPE_REACH, p.z + sz * ESCAPE_REACH);
             let r = self.resolve_at(p, to, radius, span);
             P2::new(r.x, r.z).dist2(p) >= ESCAPE_NEED * ESCAPE_NEED
-        }) || self.winds_away(p, radius, span)
+        })
     }
 
     /// Whether some walk, however winding, takes a body from `p` to a place
@@ -1389,7 +1484,7 @@ impl Obstacles {
         let slot = |c: (i32, i32)| (c.0 + REACH) as usize * SIDE + (c.1 + REACH) as usize;
         let clear = |a: P2, b: P2| {
             near.iter()
-                .all(|&i| self.segment_gap(i, a, b) >= radius - FREE_SLACK)
+                .all(|&i| self.keeps_off(i, a, b, radius - FREE_SLACK))
         };
         let mut seen = vec![false; SIDE * SIDE];
         seen[slot((0, 0))] = true;
@@ -1419,16 +1514,19 @@ impl Obstacles {
     /// or lost counted. On a stair the searches on the level are boxed in: a tread is
     /// all there is of a level there. A stride slides along what it meets, as a walk
     /// does, so a stair is followed however it lies; every door counts as open, as
-    /// in `can_leave`.
+    /// in `can_leave`. It takes what it walks out of `effort`, and with nothing
+    /// left it has found no way.
     fn climbs_away(
         &self,
         terrain: &super::terrain::Terrain,
         p: P2,
         y: f32,
         up: f32,
-        strides: [&[f32]; 2],
+        strides: &[&[f32]],
+        effort: &Effort,
     ) -> bool {
-        strides.into_iter().any(|lengths| {
+        let left = &effort.walk;
+        strides.iter().any(|lengths| {
             let key = |q: P2, feet: f32| {
                 let cells = |d: f32| (d / lengths[0]).round() as i32;
                 (cells(q.x - p.x), cells(q.z - p.z), cells(feet - y))
@@ -1440,8 +1538,16 @@ impl Obstacles {
                     up,
                     ..Span::on_foot(feet).past_doors()
                 };
-                for length in lengths {
+                for length in lengths.iter() {
                     for (sx, sz) in CLEAR_SPOKES.into_iter().step_by(2) {
+                        // Each stride is paid for by its length (`CLIMB_WALK`).
+                        let cost = (length / SUBSTEP).ceil() as u32;
+                        let Some(rest) = left.get().checked_sub(cost) else {
+                            return false;
+                        };
+                        left.set(rest);
+                        #[cfg(test)]
+                        SPENT.with(|s| s.set((s.get().0 + u64::from(cost), s.get().1)));
                         let to = P2::new(at.x + sx * length, at.z + sz * length);
                         let r = self.resolve_at(at, to, BODY_RADIUS, on);
                         let q = P2::new(r.x, r.z);
@@ -1469,11 +1575,36 @@ impl Obstacles {
 
     /// Whether a body may be put at `p` with its feet at `y`: with room there, and a
     /// way to leave, on the level or by a stair.
-    fn stands_on(&self, terrain: &super::terrain::Terrain, p: P2, y: f32) -> bool {
+    fn stands_on(&self, terrain: &super::terrain::Terrain, p: P2, y: f32, effort: &Effort) -> bool {
         let span = Span::on_foot(y);
         self.is_free_at(p, BODY_RADIUS, span)
-            && (self.can_leave_at(p, BODY_RADIUS, span)
-                || self.climbs_away(terrain, p, y, STEP_UP, WALKS))
+            && (self.can_leave_within(p, BODY_RADIUS, span, effort)
+                || self.climbs_away(terrain, p, y, STEP_UP, &WALKS, effort))
+    }
+
+    /// Whether a player's body may be put at `p` with its feet at `y`: with room
+    /// there and a way to leave on the level or by a stair, or with a way to leave
+    /// by jumping onto and over the things about it. The long strides come first,
+    /// on foot and then with a jump, and the short ones after: over the same floor
+    /// the short ones walk several times as far, and most nooks that are left are
+    /// left by a long stride (a deck boxed in by rails and left by a hop cost
+    /// twice as much the other way round, measured 2026-12-24).
+    fn player_stands_on(
+        &self,
+        terrain: &super::terrain::Terrain,
+        p: P2,
+        y: f32,
+        effort: &Effort,
+    ) -> bool {
+        let span = Span::on_foot(y);
+        let jump = super::fall::JUMP_LIFT;
+        let free = self.is_free_at(p, BODY_RADIUS, span);
+        (free
+            && (self.can_leave_within(p, BODY_RADIUS, span, effort)
+                || self.climbs_away(terrain, p, y, STEP_UP, &WALKS[..1], effort)))
+            || self.climbs_away(terrain, p, y, jump, &HOPS[..1], effort)
+            || (free && self.climbs_away(terrain, p, y, STEP_UP, &WALKS[1..], effort))
+            || self.climbs_away(terrain, p, y, jump, &HOPS[1..], effort)
     }
 
     /// Whether a body may be put at `p`: free of every solid, and able to
@@ -1525,17 +1656,46 @@ impl Obstacles {
     /// rims of two things with nothing under its middle), and first the one at its
     /// feet: a step up from there may have no room for its head.
     pub fn place_player(&self, terrain: &super::terrain::Terrain, pos: Vec3f) -> Vec3f {
+        self.place_player_with(terrain, pos, &Effort::for_the_spot())
+    }
+
+    /// `place_player`, with one `effort` for the spot asked for, here and in
+    /// `place_with`.
+    fn place_player_with(
+        &self,
+        terrain: &super::terrain::Terrain,
+        pos: Vec3f,
+        effort: &Effort,
+    ) -> Vec3f {
         [DECK_EPS, STEP_UP]
             .into_iter()
             .map(|up| terrain.body_floor(pos.x, pos.z, pos.y, up))
             .find(|&y| {
                 self.room_at(P2::of(pos), BODY_RADIUS, Span::on_foot(y))
-                    .is_some_and(|p| {
-                        self.stands_on(terrain, p, y)
-                            || self.climbs_away(terrain, p, y, super::fall::JUMP_LIFT, HOPS)
-                    })
+                    .is_some_and(|p| self.player_stands_on(terrain, p, y, effort))
             })
-            .map_or_else(|| self.place(terrain, pos), |y| Vec3f { y, ..pos })
+            .map_or_else(
+                || self.place_with(terrain, pos, effort),
+                |y| Vec3f { y, ..pos },
+            )
+    }
+
+    /// Where `place_player` puts a body with `walk` steps for the spot asked for
+    /// in place of `CLIMB_WALK`, and how many of them it walked: the zone's proof
+    /// asks what a longer search would have found.
+    #[cfg(test)]
+    pub(crate) fn place_player_spending(
+        &self,
+        terrain: &super::terrain::Terrain,
+        pos: Vec3f,
+        walk: u32,
+    ) -> (Vec3f, u32) {
+        let effort = Effort {
+            walk: Cell::new(walk),
+            straight: Cell::new(STRAIGHT_TRIES),
+        };
+        let put = self.place_player_with(terrain, pos, &effort);
+        (put, walk - effort.walk.get())
     }
 
     /// Where a body put at `pos` stands: `pos` itself when a body can be put
@@ -1551,7 +1711,14 @@ impl Obstacles {
     /// bridge, one saved under it under it). A point that is already good is never
     /// moved, whatever its ground: that is the terrain's business, as it was.
     pub fn place(&self, terrain: &super::terrain::Terrain, pos: Vec3f) -> Vec3f {
+        self.place_with(terrain, pos, &Effort::for_the_spot())
+    }
+
+    /// `place`, with what is left of the `effort` the spot asked for may cost;
+    /// the spots near it have an allowance between them (`Effort`).
+    fn place_with(&self, terrain: &super::terrain::Terrain, pos: Vec3f, effort: &Effort) -> Vec3f {
         let at = P2::of(pos);
+        let near_effort = Effort::for_spots_near();
         // The floor a body put here comes to rest on: from the height asked,
         // it steps onto a top within a step of its feet, and from that one
         // onto the next (the movement step lifts a standing body so, a top a
@@ -1570,7 +1737,7 @@ impl Obstacles {
             }
             y
         };
-        let stands = |p: P2| self.stands_on(terrain, p, footing(p));
+        let stands = |p: P2, effort: &Effort| self.stands_on(terrain, p, footing(p), effort);
         let floor = |p: P2| {
             terrain.deck_at(p.x, p.z, footing(p)).is_some()
                 || super::fall::is_floor(terrain.gradient(p.x, p.z))
@@ -1581,9 +1748,12 @@ impl Obstacles {
         // outside the zone (the measurement of 2026-12-10). Nor past the edge
         // of the plate, where the floor is lower and every step down to it.
         let good = |p: P2| {
-            stands(p) && floor(p) && terrain.walks_to(at, p) && !terrain.leaves_plate(pos, p.x, p.z)
+            stands(p, &near_effort)
+                && floor(p)
+                && terrain.walks_to(at, p)
+                && !terrain.leaves_plate(pos, p.x, p.z)
         };
-        let out = if !at.is_finite() || stands(at) {
+        let out = if !at.is_finite() || stands(at, effort) {
             at
         } else {
             let span = Span::on_foot(footing(at));
@@ -1597,15 +1767,29 @@ impl Obstacles {
                     .map(|(dx, dz)| P2::new(at.x + dx, at.z + dz))
             };
             let straight = |c: &P2| self.straight_way(&near, at, *c, BODY_RADIUS);
+            // The spots a straight way leads to that would not do: the second
+            // look, at every spot, does not weigh them again.
+            let mut would_not_do: Vec<usize> = Vec::new();
             Some(settled)
                 .into_iter()
                 .chain(rings(WAY_OUT_REACH))
-                .filter(straight)
-                .find(|&c| good(c))
+                .enumerate()
+                .filter(|(_, c)| straight(c))
+                .find(|&(k, c)| {
+                    let does = good(c);
+                    if !does {
+                        would_not_do.push(k);
+                    }
+                    does
+                })
+                .map(|(_, c)| c)
                 .or_else(|| {
                     Some(settled)
                         .into_iter()
                         .chain(rings(f32::INFINITY))
+                        .enumerate()
+                        .filter(|(k, _)| would_not_do.binary_search(k).is_err())
+                        .map(|(_, c)| c)
                         .find(|&c| good(c))
                 })
                 // No floor in reach (it never happens on the zone's ground): the
@@ -1646,6 +1830,27 @@ impl Obstacles {
         .into_iter()
         .filter(|&i| self.meets(i, span))
         .all(|i| self.segment_gap(i, a, b) >= reach)
+    }
+
+    /// Whether the segment `a` to `b` keeps `reach` or more from prism `i`'s
+    /// outline (`segment_gap`). Its bounds are asked first: most of what stands
+    /// near a body is nowhere near one short step of it, and the search for a
+    /// winding way out asks this of every solid near for every step it tries
+    /// (1.3 ms a search in Coldrun before, measured 2026-12-24). Bounds that
+    /// clear the step by a millimetre more than `reach` are enough; nearer, the
+    /// outline itself is measured, so the answer is the same.
+    fn keeps_off(&self, i: u32, a: P2, b: P2, reach: f32) -> bool {
+        const SURE: f32 = 0.001;
+        let (lo, hi) = (self.lo[i as usize], self.hi[i as usize]);
+        let apart = reach + SURE;
+        if a.x.min(b.x) - hi.x >= apart
+            || lo.x - a.x.max(b.x) >= apart
+            || a.z.min(b.z) - hi.z >= apart
+            || lo.z - a.z.max(b.z) >= apart
+        {
+            return true;
+        }
+        self.segment_gap(i, a, b) >= reach
     }
 
     /// How near the segment `a` to `b` comes to prism `i`'s outline: 0 when
@@ -2140,6 +2345,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A solid's bounds only ever spare the measuring of its outline: whether a
+    /// step keeps a body's width off a solid comes out the same with them and
+    /// without, for steps beside solids, across them and far from them.
+    #[test]
+    fn a_solids_bounds_never_change_whether_a_step_keeps_off_it() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(20261224);
+        let mut prisms = Vec::new();
+        for _ in 0..40 {
+            let (x, z) = (rng.gen_range(-10.0..10.0), rng.gen_range(-10.0..10.0f32));
+            if rng.gen_bool(0.5) {
+                let sides = rng.gen_range(3..9);
+                prisms.push(Prism::round(x, z, rng.gen_range(0.1..1.5), sides, 0.0, 3.0));
+            } else {
+                let (w, d) = (rng.gen_range(0.05..4.0), rng.gen_range(0.05..4.0f32));
+                prisms.push(Prism::rect(x, z, x + w, z + d, 0.0, 3.0));
+            }
+        }
+        let o = Obstacles::from_prisms(&prisms).unwrap();
+        let (mut near, mut far) = (0, 0);
+        for _ in 0..20_000 {
+            let a = p(rng.gen_range(-12.0..12.0), rng.gen_range(-12.0..12.0));
+            let b = p(
+                a.x + rng.gen_range(-0.5..0.5f32),
+                a.z + rng.gen_range(-0.5..0.5f32),
+            );
+            let reach = rng.gen_range(0.2..0.6f32);
+            for i in 0..prisms.len() as u32 {
+                let keeps = o.segment_gap(i, a, b) >= reach;
+                assert_eq!(
+                    o.keeps_off(i, a, b, reach),
+                    keeps,
+                    "{a:?} to {b:?}, solid {i}, a reach of {reach}"
+                );
+                if keeps {
+                    far += 1;
+                } else {
+                    near += 1;
+                }
+            }
+        }
+        assert!(near > 1_000 && far > 1_000, "{near} near, {far} far");
     }
 
     /// A body whose edge is in a wall is pushed off it on its own side, by no
@@ -3467,6 +3715,59 @@ mod tests {
             assert!(
                 o.is_free_at(P2::of(put), BODY_RADIUS, Span::on_foot(put.y)),
                 "inside it yet: {put:?}"
+            );
+        }
+    }
+
+    /// The search for a way out of a spot costs no more than its allowance, however
+    /// much there is to search. A closed room 2.8 m across is too small to walk
+    /// about in and far too big to search to its last corner in a tick: a body
+    /// asked for in the middle of it is put outside, and all the searches of that
+    /// placement together walked no further than the spot's allowance and its
+    /// neighbours', and tried no more spots by straight walks than they may.
+    /// Before there was an allowance this one placement walked 800,000 steps.
+    #[test]
+    fn a_search_for_a_way_out_costs_no_more_than_its_allowance() {
+        let solids = [
+            Prism::rect(-1.7, -1.7, 1.7, -1.4, 0.0, 4.0),
+            Prism::rect(-1.7, 1.4, 1.7, 1.7, 0.0, 4.0),
+            Prism::rect(-1.7, -1.4, -1.4, 1.4, 0.0, 4.0),
+            Prism::rect(1.4, -1.4, 1.7, 1.4, 0.0, 4.0),
+        ];
+        let ground = super::super::terrain::Terrain::flat(8, 10.0, 0.0).with_obstacles(
+            std::sync::Arc::new(Obstacles::from_prisms(&solids).unwrap()),
+        );
+        let o = ground.obstacles();
+        let asked = Vec3f {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        for player in [false, true] {
+            SPENT.with(|s| s.set((0, 0)));
+            let put = if player {
+                o.place_player(&ground, asked)
+            } else {
+                o.place(&ground, asked)
+            };
+            let (walked, straight) = SPENT.with(Cell::get);
+            assert!(
+                walked <= u64::from(CLIMB_WALK + CLIMB_WALK_NEAR),
+                "walked {walked} steps (a player: {player})"
+            );
+            assert!(
+                straight <= u64::from(2 * STRAIGHT_TRIES),
+                "{straight} spots tried by straight walks (a player: {player})"
+            );
+            // It did look: the room is not known to be closed for less.
+            assert!(walked > 4_000, "walked only {walked} steps");
+            assert!(
+                put.x.abs().max(put.z.abs()) >= 1.7 + BODY_RADIUS - 0.01,
+                "left in the room: {put:?}"
+            );
+            assert!(
+                o.is_free_at(P2::of(put), BODY_RADIUS, Span::on_foot(put.y)),
+                "in a wall: {put:?}"
             );
         }
     }

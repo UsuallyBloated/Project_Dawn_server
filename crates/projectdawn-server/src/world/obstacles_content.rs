@@ -10,11 +10,13 @@
 
 use super::connection::Vec3f;
 use super::obstacles::{
-    compiled, compiled_doors_open, Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_DOOR,
-    FLAG_STAND, FLAG_WALK, P2, STEP_UP,
+    compiled, compiled_doors_open, Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, CLIMB_WALK,
+    ESCAPE_CELL, ESCAPE_NEED, ESCAPE_REACH, FLAG_DOOR, FLAG_STAND, FLAG_WALK, P2, STEP_UP,
 };
+use super::rooms_content::over_cores;
 use super::{npcs, safe_areas, terrain, zones};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// How far a camp's spawn may be moved to stand clear of its own camp's
 /// scenery (`Obstacles::clear_of` at spawn): past this the camp and its set
@@ -947,4 +949,126 @@ fn the_pocket_search_finds_a_closed_yard_and_passes_an_open_one() {
             .collect();
         assert_eq!(pockets.len(), held, "a lintel {underside} m up");
     }
+}
+
+/// How fine the search for nooks looks, and the squares it looks through.
+const NOOK_GRID: f32 = 0.5;
+const NOOK_SQUARE: f32 = 8.0;
+
+/// The search for a way out of a spot has an allowance (`CLIMB_WALK`), and a
+/// body whose search runs out is put somewhere near, as one shut in is. So
+/// nothing in the zone may make a nook that a player can leave and the allowance
+/// does not reach: a spot with room for a body where the searches on the level
+/// are boxed in (among cargo, between a deck's rails, half way up a stair). A
+/// player who logged out in one would be moved at every login, through a wall
+/// if nothing nearer would do. Every spot of a half-metre grid on the ground
+/// and on every top, wherever enough stands near to box one in: where a search
+/// with twice the allowance leaves a player, the real one leaves them too, and
+/// it found the way out in no more than two thirds of the allowance. Scenery
+/// that makes a costlier nook fails here, before the allowance is all that
+/// holds it.
+#[test]
+fn the_search_for_a_way_out_reaches_every_nook_a_body_can_leave() {
+    let t = terrain::compiled()
+        .clone()
+        .with_obstacles(std::sync::Arc::clone(compiled()));
+    let o = t.obstacles();
+    // The squares with enough standing in them, or near enough, to box a spot
+    // in: three solids at the least, since every one is convex and two leave a
+    // way out between them.
+    let reach = BODY_RADIUS + ESCAPE_REACH;
+    let square = |v: f32| (v / NOOK_SQUARE).floor() as i32;
+    let mut crowd: HashMap<(i32, i32), u32> = HashMap::new();
+    for p in walk_prisms(o) {
+        let b = bounds(&p);
+        for sx in square(b.0 - reach)..=square(b.2 + reach) {
+            for sz in square(b.1 - reach)..=square(b.3 + reach) {
+                *crowd.entry((sx, sz)).or_default() += 1;
+            }
+        }
+    }
+    let mut squares: Vec<(i32, i32)> = crowd
+        .into_iter()
+        .filter(|&(_, solids)| solids >= 3)
+        .map(|(at, _)| at)
+        .collect();
+    squares.sort_unstable();
+    let per = (NOOK_SQUARE / NOOK_GRID) as i32;
+    // A straight run this long, clear of everything, is a way out at a glance.
+    let run = ESCAPE_NEED + ESCAPE_CELL;
+    let (nooks, left) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let longest = AtomicU32::new(0);
+    let bad = over_cores(squares.len(), |n| {
+        let (sx, sz) = squares[n];
+        let mut bad = Vec::new();
+        for ix in 0..per {
+            for iz in 0..per {
+                let x = sx as f32 * NOOK_SQUARE + (ix as f32 + 0.5) * NOOK_GRID;
+                let z = sz as f32 * NOOK_SQUARE + (iz as f32 + 0.5) * NOOK_GRID;
+                let q = P2::new(x, z);
+                // The ground, and every top under the spot.
+                let mut floors = vec![t.ground(x, z)];
+                let mut under = f32::MAX;
+                while let Some(top) = o.stand_top(q, under) {
+                    floors.push(top);
+                    under = top - 0.01;
+                }
+                for f in floors {
+                    let span = Span::on_foot(f);
+                    let open = [(run, 0.0), (-run, 0.0), (0.0, run), (0.0, -run)]
+                        .into_iter()
+                        .any(|(dx, dz)| {
+                            o.run_clear_at(q, P2::new(x + dx, z + dz), BODY_RADIUS, span)
+                        });
+                    if open {
+                        continue;
+                    }
+                    // Where a body's width finds its floor there, as a login does.
+                    let y = t.body_floor(x, z, f, terrain::DECK_EPS);
+                    if (y - f).abs() > 0.05 {
+                        continue;
+                    }
+                    let span = Span::on_foot(y);
+                    let boxed_in = o.room_at(q, BODY_RADIUS, span).is_some_and(|p| {
+                        o.is_free_at(p, BODY_RADIUS, span) && !o.can_leave_at(p, BODY_RADIUS, span)
+                    });
+                    if !boxed_in {
+                        continue;
+                    }
+                    nooks.fetch_add(1, Ordering::Relaxed);
+                    let at = Vec3f { x, y, z };
+                    let stays = |put: Vec3f| put.xz_distance_to(at) < 0.01;
+                    let (long, walked) = o.place_player_spending(&t, at, 2 * CLIMB_WALK);
+                    if !stays(long) {
+                        continue;
+                    }
+                    left.fetch_add(1, Ordering::Relaxed);
+                    longest.fetch_max(walked, Ordering::Relaxed);
+                    let put = o.place_player(&t, at);
+                    if !stays(put) {
+                        bad.push(format!(
+                            "a player at ({x:.2} {y:.2} {z:.2}) has a way out and is put at \
+                             ({:.2} {:.2} {:.2}): the search for it walks {walked} steps",
+                            put.x, put.y, put.z
+                        ));
+                    } else if walked * 3 > CLIMB_WALK * 2 {
+                        bad.push(format!(
+                            "a player at ({x:.2} {y:.2} {z:.2}): the search for the way out \
+                             walks {walked} steps, over two thirds of {CLIMB_WALK}"
+                        ));
+                    }
+                }
+            }
+        }
+        bad
+    });
+    let (nooks, left) = (nooks.into_inner(), left.into_inner());
+    println!(
+        "{nooks} nooks in {} squares; a player leaves {left} of them, and the longest \
+         search for the way walks {} steps of {CLIMB_WALK}",
+        squares.len(),
+        longest.into_inner()
+    );
+    assert!(bad.is_empty(), "{} {bad:#?}", bad.len());
+    assert!(nooks > 500 && left > 500, "the search went nowhere");
 }

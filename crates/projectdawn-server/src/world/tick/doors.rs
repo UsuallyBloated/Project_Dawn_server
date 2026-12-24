@@ -10,19 +10,18 @@ use crate::world::doors::{
 use crate::world::obstacles::P2;
 
 /// A player's body as a closing door sees it, with the way it goes in the next
-/// `DOORWAY_LEAD_SECS` at the pace it has now (none for a body that stands still or
-/// whose player has gone).
+/// `DOORWAY_LEAD_SECS` at the pace it has now: the direction the movement step
+/// takes this tick (`PerConnection::acting_direction`), so none for a body that
+/// stands still, is held or dead, or whose player has gone.
 fn passer(c: &PerConnection, now: Instant) -> Passer {
-    let moving = c.linkdead_since.is_none()
-        && c.last_move_received
-            .is_some_and(|t| now.duration_since(t) < STALE_MOVE_THRESHOLD);
-    if !moving {
+    let dir = c.acting_direction(now);
+    if dir.x == 0.0 && dir.z == 0.0 {
         return Passer::standing(c.pos);
     }
     let reach = run_speed(c) * DOORWAY_LEAD_SECS;
     Passer {
         at: c.pos,
-        lead: P2::new(c.latest_direction.x * reach, c.latest_direction.z * reach),
+        lead: P2::new(dir.x * reach, dir.z * reach),
     }
 }
 

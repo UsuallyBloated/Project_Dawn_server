@@ -171,12 +171,55 @@ const SIGHT_CELL_LIMIT: i64 = 1024;
 ///
 /// `past_doors` asks a question as if every door stood open: whether a body
 /// could leave a room it is put in, and which way a mob that opens doors would
-/// go. No step is ever taken with it.
+/// go, also on the walk it takes in its head (`Entity::own_walk`). No step that
+/// moves a body is ever taken with it.
+///
+/// The doors in `but` are wall to it whatever else it asks, and whether they
+/// stand open or shut: the ones a mob that opens doors has found lead it
+/// nowhere, or has gone through and does not turn back to. No player's span
+/// names any.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Span {
     pub feet: f32,
     pub up: f32,
     pub past_doors: bool,
+    pub but: ShutDoors,
+}
+
+/// A few doors, by id: the ones that are wall to a span (`Span::but`). The
+/// newest are kept when there is no more room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutDoors {
+    ids: [u16; ShutDoors::ROOM],
+    len: u8,
+}
+
+impl ShutDoors {
+    const ROOM: usize = 8;
+
+    pub const NONE: ShutDoors = ShutDoors {
+        ids: [0; ShutDoors::ROOM],
+        len: 0,
+    };
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn holds(&self, id: u16) -> bool {
+        self.ids[..usize::from(self.len)].contains(&id)
+    }
+
+    /// These and `id`, the oldest of them dropped where there is no room.
+    pub fn with(mut self, id: u16) -> Self {
+        if self.holds(id) {
+            return self;
+        }
+        self.ids.rotate_right(1);
+        self.ids[0] = id;
+        self.len = (self.len + 1).min(Self::ROOM as u8);
+        self
+    }
 }
 
 impl Span {
@@ -184,6 +227,7 @@ impl Span {
         feet: f32::NEG_INFINITY,
         up: 0.0,
         past_doors: false,
+        but: ShutDoors::NONE,
     };
 
     /// A body on foot standing at `feet`.
@@ -192,6 +236,7 @@ impl Span {
             feet,
             up: STEP_UP,
             past_doors: false,
+            but: ShutDoors::NONE,
         }
     }
 
@@ -201,6 +246,7 @@ impl Span {
             feet,
             up: 0.0,
             past_doors: false,
+            but: ShutDoors::NONE,
         }
     }
 
@@ -215,6 +261,7 @@ impl Span {
             feet,
             up: if up > 0.0 { up + OVER_SLACK } else { 0.0 },
             past_doors: false,
+            but: ShutDoors::NONE,
         }
     }
 
@@ -224,6 +271,21 @@ impl Span {
             past_doors: true,
             ..self
         }
+    }
+
+    /// The same body, asking as if every door stood open but the ones in
+    /// `but`, which are wall to it.
+    pub fn past_doors_but(self, but: ShutDoors) -> Self {
+        Span {
+            past_doors: true,
+            but,
+            ..self
+        }
+    }
+
+    /// The same body, to which the doors in `but` are wall, open or shut.
+    pub fn walled_by(self, but: ShutDoors) -> Self {
+        Span { but, ..self }
     }
 }
 
@@ -357,6 +419,8 @@ pub struct Door {
     pub top: f32,
     /// The way through it: a level unit step square to the shut leaf.
     pub through: P2,
+    /// Half the leaf's thickness, that way.
+    pub thick: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -382,6 +446,8 @@ pub struct Obstacles {
     /// The prism of each door, by door id: rising, so a prism's door is
     /// found by a search of it.
     doors: Vec<u32>,
+    /// Each door as its shut leaf stands, by door id (`door`).
+    door_at: Vec<Door>,
     open: DoorSwitches,
     hash_hex: String,
 }
@@ -598,6 +664,7 @@ impl Obstacles {
         if p.flags & FLAG_DOOR != 0 {
             self.doors.push(index);
             self.open.0.push(AtomicBool::new(false));
+            self.door_at.push(self.leaf_of(index));
         }
         Ok(())
     }
@@ -656,7 +723,25 @@ impl Obstacles {
 
     /// Door `id` as its shut leaf stands, or `None` for an id no door has.
     pub fn door(&self, id: u16) -> Option<Door> {
-        let i = *self.doors.get(usize::from(id))?;
+        self.door_at.get(usize::from(id)).copied()
+    }
+
+    /// The doors whose leaves' middles are within `reach` of `p` over the
+    /// ground, each with its id.
+    pub fn doors_near(&self, p: P2, reach: f32) -> impl Iterator<Item = (u16, &Door)> {
+        let within = reach * reach;
+        self.door_at
+            .iter()
+            .enumerate()
+            .filter(move |(_, door)| {
+                let (dx, dz) = (door.middle.x - p.x, door.middle.z - p.z);
+                dx * dx + dz * dz <= within
+            })
+            .map(|(id, door)| (id as u16, door))
+    }
+
+    /// The door whose leaf prism `i` is, as that leaf stands shut.
+    fn leaf_of(&self, i: u32) -> Door {
         let corners = self.corners(i);
         // The leaf is far wider than it is thick: square to its longest edge
         // is the way through it.
@@ -673,16 +758,23 @@ impl Obstacles {
         }
         let n = corners.len() as f32;
         let length = longest.dot(longest).sqrt();
+        let middle = P2::new(middle.x / n, middle.z / n);
+        let through = P2::new(longest.z / length, -longest.x / length);
+        let thick = corners
+            .iter()
+            .map(|c| c.sub(middle).dot(through).abs())
+            .fold(0.0, f32::max);
         let i = i as usize;
-        Some(Door {
+        Door {
             middle: Vec3f {
-                x: middle.x / n,
+                x: middle.x,
                 y: self.base[i],
-                z: middle.z / n,
+                z: middle.z,
             },
             top: self.top[i],
-            through: P2::new(longest.z / length, -longest.x / length),
-        })
+            through,
+            thick,
+        }
     }
 
     /// Whether door `id` stands open (never, for an id no door has).
@@ -719,6 +811,15 @@ impl Obstacles {
                 .is_ok_and(|id| self.is_open(id as u16))
     }
 
+    /// Whether prism `i` is the leaf of one of the doors in `but`.
+    fn left_shut(&self, i: u32, but: ShutDoors) -> bool {
+        !but.is_empty()
+            && self
+                .doors
+                .binary_search(&i)
+                .is_ok_and(|id| but.holds(id as u16))
+    }
+
     /// Whether door `id`'s leaf, shut, would touch a body of `radius` anywhere
     /// on its way from `a` to `b` with its feet at `feet`.
     pub fn leaf_meets(&self, id: u16, a: P2, b: P2, feet: f32, radius: f32) -> bool {
@@ -732,7 +833,9 @@ impl Obstacles {
     }
 
     /// The first shut door whose leaf stops a body filling `span` that goes
-    /// straight from `a` to `b`, if one does.
+    /// straight from `a` to `b`, if one does. None of those `span` leaves
+    /// shut whatever else it asks (`Span::but`): they are wall, and no door
+    /// to whoever asks.
     pub fn shut_door_between(&self, a: P2, b: P2, radius: f32, span: Span) -> Option<u16> {
         if self.doors.is_empty() || !(a.is_finite() && b.is_finite()) {
             return None;
@@ -745,7 +848,11 @@ impl Obstacles {
             a.z.max(b.z) + radius,
         )
         .into_iter()
-        .filter(|&i| self.flags[i as usize] & FLAG_DOOR != 0 && self.meets(i, span))
+        .filter(|&i| {
+            self.flags[i as usize] & FLAG_DOOR != 0
+                && self.meets(i, span)
+                && !self.left_shut(i, span.but)
+        })
         .find(|&i| self.segment_gap(i, a, b) < radius - FREE_SLACK)
         .and_then(|i| self.doors.binary_search(&i).ok())
         .map(|id| id as u16)
@@ -819,9 +926,13 @@ impl Obstacles {
     /// walked over that cannot be stood on. Every prism meets a `COLUMN`
     /// span (or one whose numbers are not numbers). The leaf of a door that
     /// stands open meets nothing, and no leaf meets a span that asks past the
-    /// doors.
+    /// doors; but the leaf of a door that is wall to the span (`Span::but`)
+    /// meets it as a wall does, open or shut.
     fn meets(&self, i: u32, span: Span) -> bool {
-        if self.flags[i as usize] & FLAG_DOOR != 0 && (span.past_doors || self.is_open_leaf(i)) {
+        if self.flags[i as usize] & FLAG_DOOR != 0
+            && !self.left_shut(i, span.but)
+            && (span.past_doors || self.is_open_leaf(i))
+        {
             return false;
         }
         if !(span.feet.is_finite() && span.up.is_finite()) {
@@ -1835,7 +1946,36 @@ mod tests {
         assert!(o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, foot.past_doors()));
         assert!(!o.run_clear_at(p(3.0, -2.0), p(3.0, 2.0), BODY_RADIUS, foot.past_doors()));
         assert!(!o.is_open(0));
+        // But one that is left shut: wall to that question too, and no other is.
+        let but = |id: u16| foot.past_doors_but(ShutDoors::NONE.with(id));
+        assert!(!o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, but(0)));
+        assert!(o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, but(7)));
         assert!(!o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, foot));
+        // Wall to a span, it is wall standing open too, asked past the doors or not.
+        assert!(o.set_open(0, true));
+        assert!(o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, foot));
+        assert!(!o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, but(0)));
+        let walled = foot.walled_by(ShutDoors::NONE.with(0));
+        assert!(!o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, walled));
+        assert!(o.run_clear_at(p(0.0, -2.0), p(0.0, 2.0), BODY_RADIUS, but(7)));
+    }
+
+    /// The doors left shut are a short list: the newest stay when it is full.
+    #[test]
+    fn the_doors_left_shut_are_the_newest_few() {
+        let mut shut = ShutDoors::NONE;
+        assert!(shut.is_empty() && !shut.holds(0));
+        for id in 0..12u16 {
+            shut = shut.with(id);
+            assert!(shut.holds(id) && !shut.is_empty());
+        }
+        assert_eq!(shut, shut.with(11), "one already in it changes nothing");
+        assert!((4..12).all(|id| shut.holds(id)), "the last eight");
+        assert!(!(0..4).any(|id| shut.holds(id)), "the first four are gone");
+        assert!(
+            !ShutDoors::NONE.with(3).holds(0),
+            "an empty place is no door"
+        );
     }
 
     #[test]
@@ -2886,6 +3026,7 @@ mod tests {
                 feet,
                 up,
                 past_doors: false,
+                but: ShutDoors::NONE,
             };
             let from = if rng.gen_bool(0.9) {
                 o.clear_of_at(start, BODY_RADIUS, span)

@@ -108,7 +108,7 @@ fn table() -> &'static Vec<Npc> {
 }
 
 /// Every NPC, for the tests that hold the zone's ground to them
-/// (`terrain_content.rs`) and the bank soak (`fuzzing.rs`).
+/// (`terrain_content.rs`) and the soaks, which are the fuzz targets too.
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn all() -> &'static [Npc] {
     table()

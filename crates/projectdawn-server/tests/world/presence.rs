@@ -109,7 +109,7 @@ async fn two_clients_see_each_other() {
         if b.transport.send_packets(&mut b.client).is_err() {
             break;
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     a.wait_for(
@@ -148,7 +148,7 @@ async fn two_clients_server_authoritative_resources() {
     // (this includes the resources from the DB).
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // A is a Human Warrior, so char_data::compute gives EQ's pools (the
@@ -219,7 +219,7 @@ async fn two_clients_cast_fanout() {
     a.send_cast_start("Ice Spear", 2.5);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let cast_at_b = b
@@ -244,7 +244,7 @@ async fn two_clients_cast_fanout() {
     a.send_cast_complete("Ice Spear");
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let complete_at_b = b
@@ -380,7 +380,7 @@ async fn two_clients_hit_fanout() {
     a.send_hit(b_char_id as u64, 42, true, DamageType::Fire);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let hit_at_b = b
@@ -431,7 +431,7 @@ async fn two_clients_death_fanout() {
     a.send_death();
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let died_at_b = b
@@ -483,13 +483,13 @@ async fn two_clients_buff_snapshot_fanout() {
     a.send_cast_start("Spirit of the Bear", 2.0);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(2100)).await;
     a.send_cast_spell("Spirit of the Bear", None);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Filter for the Spirit of the Bear entry so we don't latch onto the
@@ -654,7 +654,7 @@ async fn aoi_approaching_client_triggers_entity_spawn() {
         }
         tick_one(&mut b.client, &mut b.transport);
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // At this point B is at ~x = 210 (cell 1). EntitySpawn messages
@@ -739,7 +739,7 @@ async fn nan_move_direction_is_dropped() {
     for _ in 0..8 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // The forged packet must not have consumed its sequence number (it was
@@ -768,6 +768,145 @@ async fn nan_move_direction_is_dropped() {
             pos
         );
     }
+}
+
+/// Nobody walks the world before entering it. A client that has connected
+/// and holds its EnterWorld back is in nobody's sight (no mob finds it, no
+/// player is told of it), and until 2026-12-22 its Moves moved it all the
+/// same: across the zone unseen and unhurt, told at every cell it crossed who
+/// and what was there, to enter (or quit and be saved) where it liked. Its
+/// Moves ask for nothing now, and it enters where it was saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_walks_the_world_before_entering_it() {
+    let h = start_both().await;
+    let (session, char_id, token) =
+        provision_client(&h.auth_url, "lurker", "Lurker", "Human", "Warrior").await;
+    let (w_session, w_char_id, w_token) =
+        provision_client(&h.auth_url, "lurkwatch", "Lurkwatch", "Elf", "Cleric").await;
+    let mut watcher = WorldClient::start(w_token, &w_session, w_char_id).await;
+    let mut lurker = WorldClient::start_in_the_lobby(token, &session, char_id).await;
+
+    // Two seconds at a run toward +x, never having entered: ten metres, as
+    // the server used to take it.
+    for sequence in 1..=40 {
+        lurker.send_move(
+            sequence,
+            Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        );
+        tick_one(&mut lurker.client, &mut lurker.transport);
+        tick_one(&mut watcher.client, &mut watcher.transport);
+        next_tick().await;
+    }
+    lurker.send_move(
+        41,
+        Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+    );
+    lurker.enter_world().await;
+
+    // The watcher is told of the body where it came into the world: where
+    // every new character is put, not ten metres along from there.
+    let spawn = watcher
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::EntitySpawn { id, .. } if *id == char_id as u64),
+        )
+        .await
+        .expect("the watcher is told of the body when it enters");
+    let ServerWorldMsg::EntitySpawn { pos: entered, .. } = spawn else {
+        unreachable!()
+    };
+    let own = own_position_now(&mut watcher, w_char_id).await;
+    let apart = ((entered.x - own.x).powi(2) + (entered.z - own.z).powi(2)).sqrt();
+    assert!(
+        apart < 1.0,
+        "it entered {apart:.2} m from where a new character stands ({entered:?}, the \
+         watcher at {own:?}): it walked before it was in the world"
+    );
+    // And from there it walks as anyone does.
+    for sequence in 42..=61 {
+        lurker.send_move(
+            sequence,
+            Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        );
+        tick_one(&mut lurker.client, &mut lurker.transport);
+        tick_one(&mut watcher.client, &mut watcher.transport);
+        next_tick().await;
+    }
+    let after = own_position_now(&mut lurker, char_id).await;
+    assert!(
+        after.x - entered.x > 2.0,
+        "in the world it walks: from {entered:?} to {after:?}"
+    );
+}
+
+/// Nor does anybody rest or cast there. A client in its lobby could sit, rest
+/// at the seated rate, learn to meditate and run a cast bar where no mob could
+/// find it, and come into the world seated, with the cast ready to let go (the
+/// review of 2026-12-23).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_rests_or_casts_before_entering_the_world() {
+    let h = start_both().await;
+    let (session, char_id, token) =
+        provision_client(&h.auth_url, "rester", "Rester", "Human", "Cleric").await;
+    let (w_session, w_char_id, w_token) =
+        provision_client(&h.auth_url, "restwatch", "Restwatch", "Elf", "Warrior").await;
+    let mut watcher = WorldClient::start(w_token, &w_session, w_char_id).await;
+    let mut rester = WorldClient::start_in_the_lobby(token, &session, char_id).await;
+
+    rester.send_sit();
+    rester.send_cast_start("Healing Light", 1.2);
+    rester.pump_alive_for(Duration::from_millis(1_400)).await;
+    rester.enter_world().await;
+    rester.send_cast_spell("Healing Light", None);
+
+    // The cast is refused: its bar never ran.
+    let refused = rester
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::CastFail { caster, .. } if *caster == char_id as u64),
+        )
+        .await;
+    assert!(
+        refused.is_some(),
+        "a bar that ran in the lobby lets a cast go in the world"
+    );
+    // And whoever sees them come in sees them on their feet.
+    let seen = watcher.collect_for(Duration::from_secs(1)).await;
+    assert!(
+        seen.iter()
+            .any(|m| matches!(m, ServerWorldMsg::EntitySpawn { id, .. } if *id == char_id as u64)),
+        "the watcher is told of them"
+    );
+    let posed: Vec<_> = seen
+        .iter()
+        .filter(|m| matches!(m, ServerWorldMsg::PlayerPose { id, .. } if *id == char_id as u64))
+        .collect();
+    assert!(posed.is_empty(), "they came in posed: {posed:?}");
+    // Asked again in the world, they sit.
+    rester.send_sit();
+    rester.pump_alive_for(Duration::from_millis(300)).await;
+    let sat = watcher
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::PlayerPose { id, .. } if *id == char_id as u64),
+        )
+        .await;
+    assert!(sat.is_some(), "in the world they are seen to sit");
 }
 
 /// The player target broadcast (target-of-target) was dead on the client
@@ -806,7 +945,7 @@ async fn a_player_target_reaches_only_those_who_can_see_them_once_per_tick() {
     }
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // B (beside A) hears A's target exactly once, and it is the last one.
@@ -898,7 +1037,7 @@ async fn idle_enemy_position_fan_is_gated() {
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     eprintln!("idle statue Position messages in 2 s: {count}");
     assert!(
@@ -1150,7 +1289,7 @@ async fn owner_keeps_seeing_a_pet_parked_two_cells_away() {
         tick_one(&mut b.client, &mut b.transport);
         assert_both_connected(&a, &b, "the owner's walk west");
         drain_b(&mut b, &mut b_x, &mut pet_despawned, &mut last_pet_pos);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(
         !pet_despawned,
@@ -1170,7 +1309,7 @@ async fn owner_keeps_seeing_a_pet_parked_two_cells_away() {
         tick_one(&mut b.client, &mut b.transport);
         assert_both_connected(&a, &b, "the wait for a parked keepalive");
         drain_b(&mut b, &mut b_x, &mut pet_despawned, &mut last_pet_pos);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let parked = last_pet_pos
         .expect("the parked pet's Position must keep reaching its owner two cells away");
@@ -1207,7 +1346,7 @@ async fn owner_keeps_seeing_a_pet_parked_two_cells_away() {
             a.send_heartbeat();
             b.send_heartbeat();
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(
         came_back,
@@ -1505,7 +1644,7 @@ async fn a_jump_reaches_the_players_nearby_once_and_moves_nobody() {
     pump_both_for(&mut j, &mut w, Duration::from_millis(400)).await;
     j.send_move_jump(20, still, false);
     tick_one(&mut j.client, &mut j.transport);
-    tokio::time::sleep(TICK_DT).await;
+    next_tick().await;
     j.send_move_jump(21, still, true);
     let (w_msgs, _) = tokio::join!(
         collect_system(&mut w, Duration::from_millis(600)),

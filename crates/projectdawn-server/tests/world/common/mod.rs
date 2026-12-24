@@ -23,6 +23,19 @@ pub const CHANNEL_SYSTEM: u8 = 0;
 pub const CHANNEL_POSITION: u8 = 1;
 pub const TICK_DT: Duration = Duration::from_millis(50);
 
+/// Until the next twentieth of a second by one clock for every test: what a loop that sends
+/// a Move or reads a socket waits for between two rounds. A game client sends twenty Moves a
+/// second and the server ticks twenty times; a plain sleep of `TICK_DT` is up to 16 ms longer
+/// on Windows, so the tests' clients sent sixteen, and every distance walked in so many Moves
+/// was as long as the machine's timers made it.
+pub async fn next_tick() {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(Instant::now);
+    let gone = start.elapsed().as_nanos() / TICK_DT.as_nanos();
+    let next = start + TICK_DT * (gone as u32 + 1);
+    tokio::time::sleep_until(next.into()).await;
+}
+
 pub struct Harness {
     pub auth_url: String,
     pub db_url: String,
@@ -618,7 +631,7 @@ impl WorldClient {
             if Instant::now() > deadline {
                 panic!("renet handshake did not complete within 5 s");
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
 
         // App-layer Connect.
@@ -659,9 +672,37 @@ impl WorldClient {
         this.transport.disconnect();
         for _ in 0..4 {
             tick_one(&mut this.client, &mut this.transport);
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         answer
+    }
+
+    /// Connected and not yet in the world (the lobby): `enter_world` is the
+    /// rest of `start`.
+    pub async fn start_in_the_lobby(
+        token_bytes: Vec<u8>,
+        session_token_hex: &str,
+        char_id: i64,
+    ) -> Self {
+        let mut this = Self::handshake_and_connect(token_bytes, session_token_hex, char_id).await;
+        this.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::ConnectOk { .. })
+        })
+        .await
+        .expect("ConnectOk arrived");
+        this
+    }
+
+    pub async fn enter_world(&mut self) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::EnterWorld,
+        );
+        for _ in 0..4 {
+            tick_one(&mut self.client, &mut self.transport);
+            next_tick().await;
+        }
     }
 
     pub async fn start(token_bytes: Vec<u8>, session_token_hex: &str, char_id: i64) -> Self {
@@ -685,7 +726,7 @@ impl WorldClient {
         );
         for _ in 0..4 {
             tick_one(&mut this.client, &mut this.transport);
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         this
     }
@@ -1139,7 +1180,7 @@ impl WorldClient {
             }
             tick_one(&mut self.client, &mut self.transport);
             self.drain_positions();
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
     }
 
@@ -1172,7 +1213,7 @@ impl WorldClient {
                     out.push(msg);
                 }
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         out
     }
@@ -1355,7 +1396,7 @@ impl WorldClient {
         let end = Instant::now() + d;
         while Instant::now() < end {
             tick_one(&mut self.client, &mut self.transport);
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
     }
 
@@ -1388,7 +1429,7 @@ impl WorldClient {
                     }
                 }
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         None
     }
@@ -1472,7 +1513,7 @@ pub async fn walk_dir(c: &mut WorldClient, seq: &mut u32, dir: Vec3, metres: f32
         c.send_move(*seq, dir);
         *seq += 1;
         tick_one(&mut c.client, &mut c.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     c.pump_for(Duration::from_millis(600)).await;
 }
@@ -1568,7 +1609,7 @@ pub async fn walk_until_within_for(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     // Park. A zero direction is held like any other, so one Move would do;
     // the position channel is unreliable, so send a few.
@@ -1583,7 +1624,7 @@ pub async fn walk_until_within_for(
         );
         *seq += 1;
         tick_one(&mut c.client, &mut c.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     own
 }
@@ -1843,7 +1884,7 @@ pub async fn wait_on_a_pumping_b(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     None
 }
@@ -1858,7 +1899,7 @@ pub async fn pump_both_for(a: &mut WorldClient, b: &mut WorldClient, d: Duration
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
         assert_both_connected(a, b, "pump_both_for");
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -1874,7 +1915,7 @@ pub async fn pump_all_for(clients: &mut [&mut WorldClient], d: Duration) {
         for c in clients.iter_mut() {
             tick_one(&mut c.client, &mut c.transport);
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -1889,6 +1930,19 @@ pub async fn seed_position(db_url: &str, char_id: i64, x: f32, z: f32) {
         .execute(&pool)
         .await
         .expect("seed the position");
+}
+
+/// The height a character was saved at, set before it enters the world: over
+/// water a login holds it between the bed and the floating height
+/// (tick/session.rs), so a diver is put part of the way up without a stroke.
+pub async fn seed_height(db_url: &str, char_id: i64, y: f32) {
+    let pool = db::open(db_url).await.expect("open pool");
+    sqlx::query("UPDATE characters SET pos_y = ?1 WHERE id = ?2")
+        .bind(y)
+        .bind(char_id)
+        .execute(&pool)
+        .await
+        .expect("seed the height");
 }
 
 /// `own_position`, or a panic: for a test that cannot go on without it.
@@ -1936,7 +1990,7 @@ pub async fn walk_pumping(
         tick_one(&mut who.client, &mut who.transport);
         tick_one(&mut other.client, &mut other.transport);
         assert_both_connected(who, other, "walk_pumping");
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -2003,7 +2057,7 @@ pub async fn collect_system(c: &mut WorldClient, d: Duration) -> Vec<ServerWorld
                 out.push(msg);
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     out
 }
@@ -2054,7 +2108,7 @@ pub async fn try_connect(
             transport.disconnect();
             return ConnectOutcome::HandshakeTimedOut;
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let token = decode_token_bytes(session_token_hex);
     let msg = ClientWorldMsg::Connect {
@@ -2083,7 +2137,7 @@ pub async fn try_connect(
             ..
         }) => {
             this.transport.disconnect();
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
             ConnectOutcome::Kicked {
                 code,
                 reconnect_after_secs,
@@ -2097,7 +2151,7 @@ pub async fn try_connect(
             );
             for _ in 0..4 {
                 tick_one(&mut this.client, &mut this.transport);
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
             ConnectOutcome::Connected(this)
         }
@@ -2133,7 +2187,7 @@ pub async fn median_step(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let mut steps: Vec<f32> = xz
         .windows(2)
@@ -2211,7 +2265,7 @@ pub async fn yaws_seen(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     seen
 }
@@ -2462,7 +2516,7 @@ pub async fn kicks_for_both(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     (ka, kb)
 }
@@ -2613,7 +2667,7 @@ pub async fn hold_direction(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     seen
 }

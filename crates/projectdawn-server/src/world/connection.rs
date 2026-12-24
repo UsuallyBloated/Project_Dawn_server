@@ -566,14 +566,15 @@ pub struct PerConnection {
     /// Track 17.2 — per-spell cooldown map. CastSpell rejects a cast
     /// whose entry is in the future; a successful cast writes the
     /// next-ready instant from `spells.toml::cooldown`. Spell-name
-    /// keyed (matches `cast_spell_name`); cleared on disconnect via
-    /// `connections.remove(&cid)`.
+    /// keyed (matches `cast_spell_name`). What is still running when the
+    /// character leaves is kept for its return (`tick/cooldown_ledger.rs`):
+    /// a relog is no fresh set of cooldowns.
     pub spell_cooldowns: HashMap<String, Instant>,
 
     /// Active skills (client-authority audit item 6): the instant each used
     /// skill is ready again, by name. A `UseSkill` inside it (less
-    /// `active_skills::COOLDOWN_GRACE`) is refused at no cost. Cleared on
-    /// disconnect with the connection, as the spell cooldowns are.
+    /// `active_skills::COOLDOWN_GRACE`) is refused at no cost. Kept across
+    /// a relog as the spell cooldowns are (`tick/cooldown_ledger.rs`).
     pub skill_cooldowns: HashMap<String, Instant>,
 
     /// Bard songs (the rework of 2026-10-20): the one song being sung, if
@@ -1264,13 +1265,48 @@ impl PerConnection {
         self.last_persisted_alignment = Some(self.alignment);
     }
 
+    /// The direction this body acts on this tick: what its last Move asked
+    /// for, or nothing. Nothing for a body whose link has dropped or whose
+    /// last Move is older than `STALE_MOVE_THRESHOLD` (one that dropped
+    /// mid-run would keep drifting for the whole linger window), for the
+    /// dead, and for one that is held: rooted, stunned or mesmerized.
+    ///
+    /// The hold is read here, every tick, by everything that moves a body on
+    /// its direction (the walk on the ground, the walk on a deck, a helm),
+    /// and not only where a Move arrives (the handler stores no direction for
+    /// a held body). Read only there, a direction stored the moment before a
+    /// root landed was walked until the body's next Move came: a client that
+    /// held its Moves back walked on for up to half a second (2.5 m at a run)
+    /// under every root, stun and mez.
+    pub fn acting_direction(&self, now: Instant) -> Vec3f {
+        let fresh = self.linkdead_since.is_none()
+            && self
+                .last_move_received
+                .is_some_and(|t| now.saturating_duration_since(t) < super::STALE_MOVE_THRESHOLD);
+        let held = self.hp <= 0.0
+            || self.death_processed
+            || super::buffs::is_rooted(&self.active_buffs)
+            || super::buffs::is_stunned(&self.active_buffs)
+            || super::buffs::is_mezzed(&self.active_buffs);
+        if fresh && !held {
+            self.latest_direction
+        } else {
+            Vec3f::ZERO
+        }
+    }
+
     /// Camp + linkdead: true once a body that dropped uncleanly has lingered at
     /// least `window`, i.e. the reaper should remove it now. A live connection
     /// (`linkdead_since == None`) is never expired. The tick loop's reaper
     /// sweep uses this with [`super::LINKDEAD_SECS`].
+    ///
+    /// Somebody who had not entered the world has no body in it to linger, and
+    /// goes at once. (A window closed on the character screen held the account
+    /// for half a minute more, for "a character in this world" nobody had left
+    /// there; the review of 2026-12-23.)
     pub fn linkdead_expired(&self, now: Instant, window: std::time::Duration) -> bool {
         self.linkdead_since
-            .is_some_and(|t| now.duration_since(t) >= window)
+            .is_some_and(|t| !self.in_world || now.duration_since(t) >= window)
     }
 
     /// Record that incoming damage just landed on this player. Two things ride
@@ -1663,6 +1699,9 @@ mod tests {
         let mut conn = PerConnection::from_spawn(test_spawn(), base);
         conn.linkdead_since = Some(base);
         let window = Duration::from_secs(30);
+        // Gone from the lobby: there is no body in the world to wait for.
+        assert!(conn.linkdead_expired(base, window));
+        conn.in_world = true;
         // Still inside the window: not yet reapable.
         assert!(!conn.linkdead_expired(base + Duration::from_secs(29), window));
         // At and past the window: reapable.

@@ -26,7 +26,7 @@ async fn pet_summon_visible_to_peer() {
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Summon Skeleton: cast_time 3.0s. Pump the start packet out
@@ -36,14 +36,14 @@ async fn pet_summon_visible_to_peer() {
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(3100)).await;
     a.send_cast_spell("Summon Skeleton", None);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let pet_spawn = b
@@ -113,7 +113,7 @@ async fn pet_follows_owner() {
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Cast Summon Skeleton (cast_time 3.0s) following the gate flow.
@@ -121,14 +121,14 @@ async fn pet_follows_owner() {
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(3100)).await;
     a.send_cast_spell("Summon Skeleton", None);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let pet_id: u64 = match b
@@ -176,7 +176,7 @@ async fn pet_follows_owner() {
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Pet spawned at ~(owner_pos.x + 1.5, _, _). Owner walked ~5 m
@@ -216,13 +216,13 @@ async fn pet_attacks_owners_target() {
     a.send_cast_start("Summon Skeleton", 3.0);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(3100)).await;
     a.send_cast_spell("Summon Skeleton", None);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Latch the pet id from the PetSpawn the server fans to A as
@@ -283,7 +283,7 @@ async fn pet_attacks_owners_target() {
     a.send_attack(enemy_id, "", false, DamageType::Physical);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // The skeleton (speed 3 m/s) needs a moment to close to melee +
@@ -339,13 +339,13 @@ async fn pet_command_attack_locks_onto_target() {
     a.send_cast_start("Summon Skeleton", 3.0);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(3100)).await;
     a.send_cast_spell("Summon Skeleton", None);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let pet_id: u64 = match a
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
@@ -405,7 +405,7 @@ async fn pet_command_attack_locks_onto_target() {
     a.send_pet_command(protocol::world::pet_command::ATTACK, Some(enemy_id));
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let pet_hit = a
@@ -549,13 +549,13 @@ async fn pet_pulls_aggro_via_threat_reaggro() {
     a.send_cast_start("Summon Skeleton", 3.0);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(3100)).await;
     a.send_cast_spell("Summon Skeleton", None);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let pet_id: u64 = match a
         .wait_for(
@@ -607,7 +607,7 @@ async fn pet_pulls_aggro_via_threat_reaggro() {
     a.send_attack(enemy_id, "", false, DamageType::Physical);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Now lock the pet onto the enemy via /pet attack.
@@ -668,13 +668,13 @@ async fn charm_converts_enemy_to_pet() {
     a.send_cast_start("Charm", 2.0);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(2100)).await;
     a.send_cast_spell("Charm", Some(enemy_id));
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let despawn = a

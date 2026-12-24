@@ -135,6 +135,9 @@ pub(super) struct WorldState {
     /// Since when each open door has stood open (tick/doors.rs). Which are
     /// open the obstacles know themselves (`Obstacles::is_open`).
     pub(super) open_since: HashMap<u16, Instant>,
+    /// What each departed character still had on cooldown
+    /// (tick/cooldown_ledger.rs): leaving is no way to a fresh set.
+    pub(super) cooldown_ledger: super::cooldown_ledger::CooldownLedger,
 }
 
 // Track 6 sub-task 5 — group intents buffered for the

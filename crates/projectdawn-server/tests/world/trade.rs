@@ -15,7 +15,7 @@ async fn trade_commits_atomically_and_pays_both_sides() {
         () => {{
             for _ in 0..4 {
                 tick_one(&mut a.client, &mut a.transport);
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
         }};
     }
@@ -147,7 +147,7 @@ async fn trade_edits_clear_accepts_and_locks_hold() {
     a.send_trade_accept();
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     b.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::TradeAcceptState { them: true, .. })
@@ -157,7 +157,7 @@ async fn trade_edits_clear_accepts_and_locks_hold() {
     b.send_trade_offer_coins(protocol::world::Coins::ZERO);
     for _ in 0..4 {
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(
@@ -208,7 +208,7 @@ async fn trade_locks_the_bag_holding_an_offered_item() {
         () => {{
             for _ in 0..4 {
                 tick_one(&mut a.client, &mut a.transport);
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
         }};
     }
@@ -272,7 +272,7 @@ async fn trade_locks_the_bag_holding_an_offered_item() {
     b.send_trade_accept();
     for _ in 0..4 {
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // The switch: swap the two pouches. The pouch holding the offer is locked.
@@ -341,7 +341,7 @@ async fn trade_drops_an_offer_that_changed_so_the_trade_can_go_on() {
         ($c:expr) => {{
             for _ in 0..4 {
                 tick_one(&mut $c.client, &mut $c.transport);
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
         }};
     }
@@ -499,7 +499,7 @@ async fn trade_refuses_self_and_coin_overdraft() {
     a.send_trade_request(b_char_id as u64);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     b.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::TradeOpened { .. })
@@ -629,7 +629,7 @@ async fn a_trade_writes_both_sides_of_the_ledger_and_balances() {
         () => {{
             for _ in 0..4 {
                 tick_one(&mut a.client, &mut a.transport);
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
         }};
     }

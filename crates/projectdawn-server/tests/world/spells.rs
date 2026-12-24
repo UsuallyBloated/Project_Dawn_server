@@ -39,7 +39,7 @@ async fn aoe_spell_damages_nearby_enemies() {
     // Let enter-world settle so the connection is fully in_world.
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Run the cast bar first. `target_id: None` because AOE doesn't take
@@ -50,7 +50,7 @@ async fn aoe_spell_damages_nearby_enemies() {
     a.send_cast_start("Inferno", 2.5);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(2600)).await;
 
@@ -77,7 +77,7 @@ async fn aoe_spell_damages_nearby_enemies() {
     a.send_cast_spell("Inferno", None);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Inferno must fan at least one Hit with attacker=a, target=enemy,
@@ -122,7 +122,7 @@ async fn cast_spell_rejected_before_cast_time() {
     // long before target resolution. Sit at spawn.
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Forge a CastStart + immediate CastSpell with no real wait.
@@ -130,7 +130,7 @@ async fn cast_spell_rejected_before_cast_time() {
     a.send_cast_spell("Fireball", Some(ENEMY_ID_BASE));
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let fail = a
@@ -178,7 +178,7 @@ async fn cast_spell_accepted_after_cast_time() {
     // mistake for a heal apply later.
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Queue CastStart and pump immediately so the packet reaches the
@@ -189,7 +189,7 @@ async fn cast_spell_accepted_after_cast_time() {
     a.send_cast_start("Spirit of the Bear", 2.0);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     // Now wait past the cast time (2.0 s) on the server's wall clock.
     // 2100 ms includes a 100 ms cushion above the gate's tolerance.
@@ -197,7 +197,7 @@ async fn cast_spell_accepted_after_cast_time() {
     a.send_cast_spell("Spirit of the Bear", None);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Spirit of the Bear applies a 4 hps Ã— 18 s HoT; the server fans a
@@ -228,24 +228,24 @@ async fn cast_spell_accepted_after_cast_time() {
     );
 }
 
-/// Seen in play 2026-10-06: a Wild Boar (aggro 10, so a 20 m leash) nuked
-/// from about 22 m stood there and took it. An idle mob turns on an attacker
-/// only inside its leash, and spells reach 25 m. Every aggressive mob's leash
-/// now has a floor past spell reach. Here a short-sighted mob (aggro 1 m, so
-/// a 2 m leash before the floor) is nuked from 20 m and must turn on the
-/// caster. The radius is 1 m rather than the boar's 10 because a dev spawn
-/// lands 3 m from the requester, and a mob that notices the caster on its
-/// first tick would have targeted them before the nuke.
-#[tokio::test]
-async fn a_mob_nuked_from_beyond_its_old_leash_turns_on_the_caster() {
-    let h = start_both().await;
-    // Smite: Cleric, level 1, instant.
+/// A short-sighted mob (it notices nobody past 1 m) and somebody of a class
+/// and level about 20 m from it, whom it has not noticed: well past the 2 m
+/// leash it would have without the floor, and inside spell reach. The client,
+/// the caster's id and the mob's.
+async fn unnoticed_at_twenty_metres(
+    h: &Harness,
+    account: &str,
+    name: &str,
+    class: &str,
+    level: i32,
+) -> (WorldClient, i64, u64) {
     let (a_session, a_char_id, _stale_token) =
-        provision_client(&h.auth_url, "leashnuke", "Leashnuke", "Human", "Cleric").await;
+        provision_client(&h.auth_url, account, name, "Human", class).await;
     let pool = db::open(&h.db_url).await.expect("open pool");
-    db::set_account_gm(&pool, "leashnuke", true)
+    db::set_account_gm(&pool, account, true)
         .await
         .expect("set is_gm");
+    set_char_level(&h.db_url, a_char_id, level).await;
     let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
 
@@ -278,7 +278,7 @@ async fn a_mob_nuked_from_beyond_its_old_leash_turns_on_the_caster() {
             },
         );
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(600)).await; // let the park settle
 
@@ -319,18 +319,45 @@ async fn a_mob_nuked_from_beyond_its_old_leash_turns_on_the_caster() {
             );
         }
     }
+    (a, a_char_id, mob)
+}
 
-    a.send_cast_spell("Smite", Some(mob));
-    let turned = a
-        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
-            matches!(m, ServerWorldMsg::EntityTarget { id, target: Some(t) }
-                if *id == mob && *t == a_char_id as u64)
-        })
-        .await;
-    assert!(
-        turned.is_some(),
-        "a mob hit from inside spell reach must turn on the caster, not stand and take it"
-    );
+/// Seen in play 2026-10-06: a Wild Boar (aggro 10, so a 20 m leash) nuked
+/// from about 22 m stood there and took it. An idle mob turns on an attacker
+/// only inside its leash, and spells reach 25 m. Every aggressive mob's leash
+/// now has a floor past spell reach. Here a short-sighted mob (aggro 1 m, so
+/// a 2 m leash before the floor) is nuked from 20 m and must turn on the
+/// caster. The radius is 1 m rather than the boar's 10 because a dev spawn
+/// lands 3 m from the requester, and a mob that notices the caster on its
+/// first tick would have targeted them before the nuke.
+///
+/// And a spell that does it no damage brings it as a nuke does (what a root
+/// or a snare left on its list was an entry of nothing, and it stood there
+/// through any number of them; the review of 2026-12-23).
+#[tokio::test]
+async fn a_mob_struck_or_held_from_afar_turns_on_the_caster() {
+    for (class, level, spell) in [
+        // Smite: Cleric, level 1, instant.
+        ("Cleric", 1, "Smite"),
+        ("Druid", 4, "Snare"),
+        ("Enchanter", 8, "Immobilize"),
+    ] {
+        let h = start_both().await;
+        let (mut a, a_char_id, mob) =
+            unnoticed_at_twenty_metres(&h, "fromafar", "Fromafar", class, level).await;
+        a.send_cast_spell(spell, Some(mob));
+        let turned = a
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+                matches!(m, ServerWorldMsg::EntityTarget { id, target: Some(t) }
+                    if *id == mob && *t == a_char_id as u64)
+            })
+            .await;
+        assert!(
+            turned.is_some(),
+            "{spell}: a mob struck or held from inside spell reach must turn on the caster, not \
+             stand and take it"
+        );
+    }
 }
 
 /// Spell batch step 0: a corpse casts nothing. The dead-state gate at message
@@ -550,7 +577,7 @@ async fn heals_reach_30_m_and_not_past_it() {
             },
         );
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(5_200)).await;
     b.pump_for(Duration::from_millis(100)).await;
@@ -957,13 +984,13 @@ async fn lifesteal_spell_heals_caster() {
     a.send_cast_start("Lifetap Rk. II", 0.5);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     tokio::time::sleep(Duration::from_millis(600)).await;
     a.send_cast_spell("Lifetap Rk. II", Some(enemy_id));
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // The lifesteal should bump caster HP well above baseline +
@@ -1007,20 +1034,20 @@ async fn cast_spell_rejected_during_cooldown() {
 
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // First cast â€” full gate flow (CastStart â†’ wait â†’ CastSpell).
     a.send_cast_start("Rune", 0.0);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(1100)).await;
     a.send_cast_spell("Rune", None);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Confirm the first cast landed (BuffSnapshot includes Rune).
@@ -1042,13 +1069,13 @@ async fn cast_spell_rejected_during_cooldown() {
     a.send_cast_start("Rune", 0.0);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.pump_for(Duration::from_millis(1100)).await;
     a.send_cast_spell("Rune", None);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let fail = a
@@ -1080,13 +1107,13 @@ async fn cast_spell_rejected_when_caster_moved_during_cast() {
 
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     a.send_cast_start("Healing Wave", 1.0);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     // Walk forward for the full cast duration. RUN_SPEED x 1.1 s
     // = 5.5 m on the server, well past the 1 m gate.
@@ -1100,12 +1127,12 @@ async fn cast_spell_rejected_when_caster_moved_during_cast() {
             },
         );
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        next_tick().await;
     }
     a.send_cast_spell("Healing Wave", None);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let fail = a
@@ -1158,14 +1185,14 @@ async fn cast_interrupted_by_incoming_pvp_hit() {
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.send_pvp_toggle(true);
     b.send_pvp_toggle(true);
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // A "starts" a 5-second cast â€” long enough to keep the cast
@@ -1175,7 +1202,7 @@ async fn cast_interrupted_by_incoming_pvp_hit() {
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     // B attacks A. Both spawned at the same DB-loaded position so
     // they're in melee range immediately; bare-fist attack uses the
@@ -1191,7 +1218,7 @@ async fn cast_interrupted_by_incoming_pvp_hit() {
         for _ in 0..2 {
             tick_one(&mut a.client, &mut a.transport);
             tick_one(&mut b.client, &mut b.transport);
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         fail = a
             .wait_for(CHANNEL_SYSTEM, Duration::from_millis(1_750), |m| {
@@ -1453,7 +1480,7 @@ async fn binding_a_stranger_is_refused_and_costs_nothing() {
                 _ => {}
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(refused, "binding a stranger is refused with the line");
     assert!(
@@ -1493,9 +1520,11 @@ async fn an_interrupted_cast_costs_mana_in_proportion() {
     let mut interrupted = false;
     let mut charged: Option<i32> = None;
     let mut settled: Option<(f32, f32)> = None;
+    let mut run = 0.0f32;
     'attempts: for _ in 0..3 {
         a.send_cast_start("Bind Affinity", 3.0);
-        let end = Instant::now() + Duration::from_millis(3_400);
+        let began = Instant::now();
+        let end = began + Duration::from_millis(3_400);
         while Instant::now() < end {
             tick_one(&mut a.client, &mut a.transport);
             while let Some(bytes) = a.client.receive_message(CHANNEL_SYSTEM) {
@@ -1509,6 +1538,7 @@ async fn an_interrupted_cast_costs_mana_in_proportion() {
                         if caster == a_char_id as u64 && reason.contains("interrupted") =>
                     {
                         interrupted = true;
+                        run = began.elapsed().as_secs_f32() / 3.0;
                     }
                     ServerWorldMsg::ChatMessage { text, .. }
                         if text.contains("concentration breaks") =>
@@ -1527,7 +1557,7 @@ async fn an_interrupted_cast_costs_mana_in_proportion() {
             if interrupted && charged.is_some() && settled.is_some() {
                 break 'attempts;
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         if interrupted {
             break;
@@ -1535,9 +1565,11 @@ async fn an_interrupted_cast_costs_mana_in_proportion() {
     }
     assert!(interrupted, "a hit during the bar interrupts the cast");
     let n = charged.expect("the caster is told what the interrupt cost");
+    // (A hit as the bar begins costs nothing yet; the word of it may be a few
+    // ticks on its way.)
     assert!(
-        (1..=10).contains(&n),
-        "the charge is a fraction of Bind Affinity's 10 mana, got {n}"
+        (0..=10).contains(&n) && (n as f32 - run * 10.0).abs() < 1.6,
+        "the charge is the share of Bind Affinity's 10 mana that had run ({run:.2}), got {n}"
     );
     let (mp, max_mp) = settled.expect("the true mana follows the CastFail");
     assert!(
@@ -1707,7 +1739,7 @@ async fn a_dot_kills_with_the_same_rewards_as_a_hit() {
                 _ => {}
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(
         ticks_seen >= 1,
@@ -1891,7 +1923,7 @@ async fn a_damage_shield_kill_pays_like_any_other() {
                 _ => {}
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(died, "the reflect kills the dummy");
     assert!(xp > 0, "and the kill pays XP");
@@ -1993,7 +2025,7 @@ async fn one_cast_per_caster_per_tick() {
                 _ => {}
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert_eq!(hits, 1, "exactly one of the two casts resolves");
     assert!(

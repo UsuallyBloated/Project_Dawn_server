@@ -271,6 +271,26 @@ pub const DETOUR_LOOKAHEAD: f32 = 3.0;
 /// before `MOB_STUCK_SECS` ends the attempt anyway. A knob.
 pub const DETOUR_SCOUT_M: f32 = 24.0;
 
+/// How far whoever a mob is after may move, metres, before the doors it has
+/// found lead it nowhere are doors to it again (`Entity::shuns`). Less than
+/// it is from one side of a wall to the other.
+pub const DOOR_SHUN_M: f32 = 0.5;
+
+/// How far off a doorway is, metres, that a mob which opens doors weighs
+/// when it is held (`Entity::through`): round the corner of the house it is
+/// held at, perhaps. Its clock (`MOB_STUCK_SECS`) gives it some twenty metres
+/// of walking.
+pub const DOOR_FAR_M: f32 = 18.0;
+
+/// How far whoever it is after may move, metres, before a doorway it is
+/// making for is given up and weighed again. Further than `DOOR_SHUN_M`: one
+/// who walks about a room is still in that room.
+pub const DOOR_THROUGH_M: f32 = 3.0;
+
+/// How far a mob lines up before a door, and how far beyond it it has gone
+/// through, metres clear of the shut leaf past its own radius.
+pub const DOORWAY_CLEAR_M: f32 = 0.1;
+
 /// A held mob that has had this long of steps all taken as aimed is no longer
 /// held (`StuckClock`): it bumped something, went round, and is running
 /// freely, whether or not it has gained on its target. A knob.

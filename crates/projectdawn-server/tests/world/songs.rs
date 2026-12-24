@@ -168,7 +168,7 @@ async fn a_bard_sings_while_running_and_a_young_bard_runs_slower_than_the_data()
         a.send_move(seq, east);
         seq += 1;
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.send_cast_spell("Selos' Melody", None);
     let begun = a.collect_for(Duration::from_millis(1_000)).await;

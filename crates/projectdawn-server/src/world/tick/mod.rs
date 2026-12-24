@@ -22,7 +22,7 @@ use super::{
     spells, ATTACK_RANGE_TOLERANCE, BAN_SWEEP_INTERVAL, CAMP_SECS, CHANNEL_POSITION,
     CHANNEL_SYSTEM, CHECKPOINT_INTERVAL, ENEMY_DESPAWN_LINGER_SECS, ENEMY_FAN_REPORT_INTERVAL,
     GROUP_SHARE_RANGE, INSPECT_RANGE, KICK_FLUSH_GRACE, LINKDEAD_SECS, LOOT_BAG_LINGER_SECS,
-    LOOT_PICKUP_RANGE, RANGED_ATTACK_RANGE, RUN_SPEED, STALE_MOVE_THRESHOLD, TICK_DT,
+    LOOT_PICKUP_RANGE, RANGED_ATTACK_RANGE, RUN_SPEED, TICK_DT,
 };
 use crate::{db, Config};
 use protocol::world::{DamageType, EntityId, IdKind, KickCode};
@@ -47,6 +47,7 @@ mod breath;
 mod buff_tick;
 mod camp;
 mod casting;
+mod cooldown_ledger;
 mod death_sweep;
 mod doors;
 mod enemy_ai;
@@ -118,6 +119,20 @@ fn unix_now_secs() -> i64 {
     ledger::unix_now_secs()
 }
 
+/// The world's clock: a tick every `TICK_DT`, on a grid laid down at the start.
+/// A tick that comes late (a wake-up the operating system rounded up, a slow
+/// checkpoint) leaves the next one where the grid has it, and the ticks a long
+/// stall ran past are dropped, never run in a burst. Counted from the late
+/// tick instead (tokio's `Delay`), every late wake-up pushes all the ticks
+/// after it back: Windows wakes up to 16 ms late, and a server run there ticked
+/// 16 times a second, a fifth slower than every client walks, flies and rides
+/// ahead of it.
+fn world_clock() -> tokio::time::Interval {
+    let mut clock = tokio::time::interval(TICK_DT);
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    clock
+}
+
 pub async fn run(
     cfg: Arc<Config>,
     pool: SqlitePool,
@@ -135,8 +150,7 @@ pub async fn run(
     // and EntitySpawn/Despawn can be filtered to the 3×3 neighbourhood
     // instead of broadcasting to every in_world client.
     let mut aoi = AoiGrid::new();
-    let mut interval = tokio::time::interval(TICK_DT);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut interval = world_clock();
 
     let last_checkpoint = Instant::now();
     // Characters whose logout save did not fully land (see reap_connection):
@@ -322,6 +336,7 @@ pub async fn run(
         roam_map,
         air_ledger: breath::AirLedger::new(),
         open_since: HashMap::new(),
+        cooldown_ledger: cooldown_ledger::CooldownLedger::new(),
     };
 
     loop {
@@ -476,5 +491,25 @@ pub async fn run(
 
         // 8. Push outbound packets to the network.
         transport.send_packets(&mut world.server);
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    /// Twenty ticks a second, whatever the machine's timers round to: forty
+    /// ticks take two seconds. (Counted from each late wake-up, they took two
+    /// and a half on Windows.)
+    #[tokio::test]
+    async fn the_world_ticks_twenty_times_a_second() {
+        let mut clock = world_clock();
+        clock.tick().await;
+        let started = std::time::Instant::now();
+        for _ in 0..40 {
+            clock.tick().await;
+        }
+        let took = started.elapsed().as_secs_f32();
+        assert!((1.9..2.3).contains(&took), "forty ticks took {took:.2} s");
     }
 }

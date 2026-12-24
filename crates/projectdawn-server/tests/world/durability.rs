@@ -501,6 +501,42 @@ async fn an_unclean_drop_refuses_relogin_until_the_body_is_reaped() {
     drop(b);
 }
 
+/// A client that vanishes from its lobby leaves nobody in the world: once the
+/// server has missed it (the 10 s heartbeat timeout) its account is free. It
+/// was refused for thirty seconds more, for a body nobody had left there:
+/// "You already have a character in this world" (2026-12-23).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_vanishes_from_its_lobby_holds_nothing() {
+    let h = start_both().await;
+    let (session, char_id, token) =
+        provision_client(&h.auth_url, "lobbydrop", "Lobba", "Human", "Warrior").await;
+    let mut a = WorldClient::start_in_the_lobby(token, &session, char_id).await;
+    a.pump_alive_for(Duration::from_millis(300)).await;
+    // The window's X on the character screen: no Disconnect.
+    drop(a);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the old connection still holds the character twenty seconds on"
+        );
+        let token = request_world_token(&h.auth_url, &session, char_id).await;
+        match try_connect(token, &session, char_id, Duration::from_secs(2)).await {
+            ConnectOutcome::Connected(mut b) => {
+                b.send_disconnect();
+                b.pump_for(Duration::from_millis(300)).await;
+                return;
+            }
+            ConnectOutcome::Kicked { code, .. } => {
+                panic!("refused for a body nobody left in the world: {code:?}")
+            }
+            ConnectOutcome::HandshakeTimedOut => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
 /// The bars players already had lived on their own machines: a character the
 /// server never held a bar for may hand its bar over once, every spell checked
 /// as a memorize would check it (Fireball is no Cleric's; gem 3 is not open at
@@ -1183,5 +1219,88 @@ async fn a_panic_undoes_only_its_own_tick_and_drops_the_sender_as_cut() {
     assert!(
         (back.0 - f64::from(died_at.x)).abs() < 0.5,
         "the reap saved the body where it died: {back:?} vs {died_at:?}"
+    );
+}
+
+/// Leaving is no way to a fresh set of cooldowns: a skill and a spell used
+/// before a quit are still on cooldown after the login, by way of the lobby
+/// or not (`tick/cooldown_ledger.rs`). Fails on the server before the ledger,
+/// where a quit and a login were a fresh Evade and a fresh Gate (the review of
+/// 2026-12-23; the user: "def needs to be fixed").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relog_keeps_what_was_on_cooldown() {
+    let h = start_both().await;
+
+    // A skill: a Rogue's Evade, twelve seconds.
+    let (r_session, r_id, r_token) =
+        provision_client(&h.auth_url, "cdrogue", "Dodga", "Human", "Rogue").await;
+    let mut r = WorldClient::start(r_token, &r_session, r_id).await;
+    r.send_use_skill("Evade", None);
+    let window = r.collect_for(Duration::from_millis(600)).await;
+    assert!(
+        snapshot_names(&window, r_id as u64, "Evade"),
+        "the first Evade is taken"
+    );
+    r.send_disconnect();
+    r.pump_for(Duration::from_millis(300)).await;
+    drop(r);
+    // By way of the lobby once, and out of it again: the login takes the
+    // entry out of the ledger, and the quit from there has to put it back.
+    let token = request_world_token(&h.auth_url, &r_session, r_id).await;
+    let mut lobby = WorldClient::start_in_the_lobby(token, &r_session, r_id).await;
+    lobby.send_disconnect();
+    lobby.pump_for(Duration::from_millis(300)).await;
+    drop(lobby);
+    let token = request_world_token(&h.auth_url, &r_session, r_id).await;
+    let mut r = WorldClient::start(token, &r_session, r_id).await;
+    r.send_use_skill("Evade", None);
+    let window = r.collect_for(Duration::from_millis(800)).await;
+    assert!(
+        window
+            .iter()
+            .any(|m| matches!(m, ServerWorldMsg::SkillFail { reason, .. }
+            if reason == "You cannot use that yet.")),
+        "an Evade a few seconds after the first is refused, relog or not"
+    );
+    assert!(
+        !snapshot_names(&window, r_id as u64, "Evade"),
+        "and no second Evade is given"
+    );
+
+    // A spell: Gate, five minutes.
+    let (g_session, g_id, _stale) =
+        provision_client(&h.auth_url, "cdgate", "Gata", "Human", "Enchanter").await;
+    set_char_level(&h.db_url, g_id, 8).await;
+    let token = request_world_token(&h.auth_url, &g_session, g_id).await;
+    let mut g = WorldClient::start(token, &g_session, g_id).await;
+    g.send_cast_start("Gate", 5.0);
+    g.pump_for(Duration::from_millis(5_200)).await;
+    g.send_cast_spell("Gate", None);
+    g.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+        matches!(m, ServerWorldMsg::Teleport { .. })
+    })
+    .await
+    .expect("the first Gate goes off");
+    g.send_disconnect();
+    g.pump_for(Duration::from_millis(300)).await;
+    drop(g);
+    let token = request_world_token(&h.auth_url, &g_session, g_id).await;
+    let mut g = WorldClient::start(token, &g_session, g_id).await;
+    // Past the global cooldown, which came back too, so the refusal is the
+    // spell's own.
+    g.pump_for(Duration::from_millis(2_100)).await;
+    g.send_cast_start("Gate", 5.0);
+    g.pump_for(Duration::from_millis(5_200)).await;
+    g.send_cast_spell("Gate", None);
+    let refused = g
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::CastFail { caster, reason }
+                if *caster == g_id as u64 && reason.contains("cooldown"))
+                || matches!(m, ServerWorldMsg::Teleport { .. })
+        })
+        .await;
+    assert!(
+        matches!(refused, Some(ServerWorldMsg::CastFail { .. })),
+        "a second Gate inside its five minutes is refused after a relog, got {refused:?}"
     );
 }

@@ -59,7 +59,7 @@ async fn steer(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: u32) {
         *seq += 1;
         tick_one(&mut c.client, &mut c.transport);
         c.drain_positions();
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -169,6 +169,22 @@ async fn diver(h: &Harness, name: &str, gm: bool) -> (WorldClient, i64, String) 
         drop(stale);
         request_world_token(&h.auth_url, &session, char_id).await
     };
+    (
+        WorldClient::start(token, &session, char_id).await,
+        char_id,
+        session,
+    )
+}
+
+/// The same diver put `y` high in the water before it enters the world.
+async fn diver_at(h: &Harness, name: &str, y: f32) -> (WorldClient, i64, String) {
+    let user = format!("u{name}");
+    let (session, char_id, stale) =
+        provision_client(&h.auth_url, &user, name, "Human", "Warrior").await;
+    seed_position(&h.db_url, char_id, MID_X, Z).await;
+    seed_height(&h.db_url, char_id, y).await;
+    drop(stale);
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
     (
         WorldClient::start(token, &session, char_id).await,
         char_id,
@@ -324,19 +340,14 @@ async fn a_body_that_dies_afloat_leaves_its_corpse_on_the_bed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_that_leaves_under_water_comes_back_as_it_left() {
     let h = start_with_terrain(lake()).await;
-    let (mut c, char_id, session) = diver(&h, "Leava", false).await;
-    let mut seq: u32 = 1;
-    // Up a metre and a half from the bed: neither the bed nor the surface. A little at
-    // a time, by where the body is: on a busy machine the moves come slower than the
-    // server's ticks, and a set number of them carries it further.
-    let mut depth = own_position_now(&mut c, char_id).await;
-    for _ in 0..8 {
-        if depth.y > BED + 1.3 {
-            break;
-        }
-        steer(&mut c, &mut seq, v(0.0, 1.0, 0.0), 5).await;
-        depth = own_position_now(&mut c, char_id).await;
-    }
+    // Put a metre and a half up from the bed before it enters the world, neither on the
+    // bed nor at the surface: a login over water holds the saved height between the two.
+    // (It swam up there, by so many strokes, then by a few at a time by where it was.
+    // A stroke goes on for as long as it is the latest Move, and on a busy machine the
+    // moves come slower than the server's ticks: either way it was carried out over the
+    // top now and then, and the test failed by the clock. Nothing here goes by it now.)
+    let (mut c, char_id, session) = diver_at(&h, "Leava", BED + 1.5).await;
+    let depth = own_position_now(&mut c, char_id).await;
     assert!(
         depth.y > BED + 1.0 && depth.y < LEVEL - FLOAT_DRAFT - 1.0,
         "part of the way up: {depth:?}"
@@ -350,6 +361,15 @@ async fn a_body_that_leaves_under_water_comes_back_as_it_left() {
     c.send_disconnect();
     c.pump_for(Duration::from_millis(300)).await;
     drop(c);
+
+    // By way of the lobby once, and out of it again. (The login takes what
+    // the diver owes out of the ledger, and a quit from there forgot it: a
+    // fresh breath for the price of a login; the review of 2026-12-23.)
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut lobby = WorldClient::start_in_the_lobby(token, &session, char_id).await;
+    lobby.send_disconnect();
+    lobby.pump_for(Duration::from_millis(300)).await;
+    drop(lobby);
 
     let token = request_world_token(&h.auth_url, &session, char_id).await;
     let mut back = WorldClient::start(token, &session, char_id).await;
@@ -445,7 +465,7 @@ async fn a_watcher_on_the_bank_is_told_a_swimmer_swims() {
                     heard.push(msg);
                 }
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
     }
     a.send_move(seq, v(0.0, 0.0, 0.0));
@@ -566,14 +586,14 @@ async fn enduring_breath_lets_a_diver_stay_under() {
     let mut c = WorldClient::start(token, &session, char_id).await;
     for _ in 0..6 {
         tick_one(&mut c.client, &mut c.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // The bar, then the cast on itself.
     c.send_cast_start("Enduring Breath", 4.0);
     for _ in 0..3 {
         tick_one(&mut c.client, &mut c.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     c.pump_for(Duration::from_millis(4100)).await;
     c.send_cast_spell("Enduring Breath", Some(char_id as u64));

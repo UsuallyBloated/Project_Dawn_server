@@ -29,8 +29,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod keep_away;
+pub use keep_away::{mob_keep_away, KeepAwayReport};
 mod mobs;
 pub use mobs::{mob_chase, ChaseReport};
+#[cfg(test)]
+mod zone_chases;
 
 const CLIENT: renet::ClientId = 1;
 
@@ -56,14 +60,49 @@ pub fn handle_arbitrary(data: &[u8]) {
 
 /// Handle one message for a fresh character in the world, the way the tick's
 /// intake does. The character is a GM, so the dev commands' arms are reached
-/// too.
+/// too. Before that, the same message from one still in its lobby.
 fn handle(msg: protocol::world::ClientWorldMsg) {
     let mut server = renet::RenetServer::new(super::connection_config());
     server.add_connection(CLIENT);
+    handle_in_the_lobby(&mut server, msg.clone());
     let mut conn = PerConnection::from_spawn(spawn(), Instant::now());
     conn.in_world = true;
     conn.is_gm = true;
     let _ = handlers::handle_message(&mut server, &mut conn, CLIENT, msg, Instant::now());
+}
+
+/// The same message from a client that has connected and not entered the
+/// world. All it can do is come in or go: anything else is nothing at all, no
+/// intent for the tick and nothing about the character changed.
+fn handle_in_the_lobby(server: &mut renet::RenetServer, msg: protocol::world::ClientWorldMsg) {
+    use protocol::world::ClientWorldMsg as Msg;
+    if matches!(
+        msg,
+        Msg::Connect { .. } | Msg::EnterWorld | Msg::Heartbeat | Msg::Disconnect
+    ) {
+        return;
+    }
+    let mut conn = PerConnection::from_spawn(spawn(), Instant::now());
+    conn.ready = true;
+    conn.is_gm = true;
+    let what = |c: &PerConnection| {
+        format!(
+            "{:?}",
+            (
+                (c.pos, c.yaw, c.is_sitting, c.crouching, c.current_target),
+                (&c.cast_spell_name, c.cast_set_at, c.cast_start_pos),
+                (c.pvp_override_on, c.autosplit, c.hp, c.mp, c.stamina),
+            )
+        )
+    };
+    let before = what(&conn);
+    let sent = format!("{msg:?}");
+    let out = handlers::handle_message(server, &mut conn, CLIENT, msg, Instant::now());
+    assert!(
+        matches!(out, handlers::Outcome::Continue) && what(&conn) == before,
+        "{sent} from the lobby: {before} before, {} after",
+        what(&conn)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1942,6 +1981,17 @@ on {terrain:?}"
             .water_level(after.x, after.z)
             .is_some_and(|level| level - ground >= CUSHION);
         let climb_limit = SLOPE_LIMIT_DEG.to_radians().tan() * (1.0 + SLOPE_SLACK);
+        // Whether the ground where it is now is a face the step went up, which
+        // no step may, on foot or out of the water. (One it goes down is a
+        // cliff it has just come over the crest of, by a step that began lower
+        // than that: a body on foot stands on it for the rest of this tick and
+        // has left the ground in the next, whatever it asks for; the walker's
+        // last branch has that.)
+        let up_a_face = {
+            let (gx, gz) = terrain.gradient(after.x, after.z);
+            let up = gx * (after.x - before.x) + gz * (after.z - before.z);
+            up > 1e-5 && (gx * gx + gz * gz).sqrt() > climb_limit + 1e-5
+        };
 
         self.report.ticks += 1;
         if !dead && flight_before.is_none() && in_an_open_doorway(terrain, after) {
@@ -2193,12 +2243,7 @@ on {terrain:?}"
                         "a swimmer climbed steeper than the slope limit, {}",
                         what()
                     );
-                    let (gx, gz) = terrain.gradient(after.x, after.z);
-                    assert!(
-                        (gx * gx + gz * gz).sqrt() <= climb_limit + 1e-5,
-                        "a swimmer climbed onto a face, {}",
-                        what()
-                    );
+                    assert!(!up_a_face, "a swimmer climbed onto a face, {}", what());
                 }
             };
             if vertical.airborne {
@@ -2409,9 +2454,8 @@ on {terrain:?}"
                         what()
                     );
                     if free_before && !onto_a_top {
-                        let (gx, gz) = terrain.gradient(after.x, after.z);
                         assert!(
-                            (gx * gx + gz * gz).sqrt() <= climb_limit + 1e-5,
+                            !up_a_face,
                             "a step off a top climbed onto a face, {}",
                             what()
                         );
@@ -2423,12 +2467,7 @@ on {terrain:?}"
                             "a step climbed steeper than the slope limit, {}",
                             what()
                         );
-                        let (gx, gz) = terrain.gradient(after.x, after.z);
-                        assert!(
-                            (gx * gx + gz * gz).sqrt() <= climb_limit + 1e-5,
-                            "a step climbed onto a face, {}",
-                            what()
-                        );
+                        assert!(!up_a_face, "a step climbed onto a face, {}", what());
                     }
                 } else {
                     assert!(onto_a_top || floor, "a body stands on a face, {}", what());

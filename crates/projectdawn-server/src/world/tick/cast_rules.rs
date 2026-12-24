@@ -617,12 +617,15 @@ pub(super) fn song_pulse(
     if effects.attack_slow > 0.0 {
         let target_stands = match target.and_then(|t| enemies.get_mut(&t)) {
             Some(e) if e.is_alive() => {
-                // A pulse out of reach or out of sight is skipped, the
-                // song goes on (a targeted effect, the spell rule).
+                // A pulse out of reach or out of sight, or at a mob that
+                // evades, is skipped, the song goes on (a targeted effect,
+                // the spell rule). One that lands is resented as a spell is.
                 if e.pos.distance_to(singer_pos) <= spell.reach()
                     && terrain.can_see(singer_pos, e.pos)
+                    && !e.is_evading(now)
                 {
                     e.apply_cc(ActiveCc::new_attack_slow(effects.attack_slow, linger));
+                    e.resent(cid as EntityId, 0.0);
                 }
                 true
             }
@@ -772,6 +775,50 @@ mod tests {
                 e.owner = Some(owner_id);
             }
             e
+        }
+
+        /// A pulse of the slowing song that lands is resented as a spell is.
+        /// A mob that evades is touched by none of it, and the song goes on.
+        #[test]
+        fn a_song_is_resented_and_leaves_a_mob_that_evades_alone() {
+            let ground = crate::world::terrain::Terrain::flat(40, 20.0, 10.0);
+            let at = |x: f32| Vec3f { x, y: 10.0, z: 0.0 };
+            let song = spells::lookup("Aria of Dismay").expect("the song");
+            let singer: ClientId = 1;
+            for evades in [false, true] {
+                let now = Instant::now();
+                let mut mob = mob_at(at(12.0), None);
+                if evades {
+                    mob.transition(crate::world::entity::EnemyState::Leash, now);
+                }
+                assert_eq!(mob.is_evading(now), evades);
+                let id = mob.id;
+                let mut conn = conn_at(1, at(0.0), false);
+                conn.class = "Bard".into();
+                conn.current_target = Some(id);
+                conn.active_song = Some(song.name.clone());
+                let mut connections = HashMap::from([(singer, conn)]);
+                let mut enemies = HashMap::from([(id, mob)]);
+                super::super::song_pulse(
+                    &mut renet::RenetServer::new(crate::world::connection_config()),
+                    &[],
+                    &mut connections,
+                    &mut enemies,
+                    singer,
+                    song,
+                    now,
+                    &ground,
+                );
+                let mob = &enemies[&id];
+                assert_eq!(mob.active_cc.is_empty(), evades, "slowed: {evades}");
+                assert_eq!(
+                    mob.threat.get(&singer).is_none_or(|hate| *hate < 1.0),
+                    evades,
+                    "{:?}",
+                    mob.threat
+                );
+                assert!(connections[&singer].active_song.is_some());
+            }
         }
 
         #[test]

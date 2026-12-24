@@ -214,14 +214,8 @@ fn move_body(
     // drifting through the world for the whole linger window. One that
     // dropped in mid-air still falls and lands (fall.rs; the fall design's
     // ledger, row 4): pulling the cable is no way out of a fall.
-    let dir = match conn.last_move_received {
-        Some(t)
-            if conn.linkdead_since.is_none() && now.duration_since(t) < STALE_MOVE_THRESHOLD =>
-        {
-            conn.latest_direction
-        }
-        _ => Vec3f::ZERO,
-    };
+    // (Nor does a body that is held, or dead: `acting_direction`.)
+    let dir = conn.acting_direction(now);
     // Track 6: any non-zero move auto-stands the connection. The
     // client side of regen.gd already does this for the local
     // player; the server mirrors it so a Sit intent dropped on
@@ -642,7 +636,12 @@ pub(super) fn run_movement(
     // a mutable borrow on `connections` while also needing it for
     // the fan-out reads.
     let mut cell_changes: Vec<(ClientId, (i32, i32), (i32, i32))> = Vec::new();
-    for (client_id, conn) in connections.iter_mut().filter(|(_, c)| c.ready) {
+    // (Only bodies in the world: one that has connected and not entered is
+    // where it was saved until it does, whatever its client sends.)
+    for (client_id, conn) in connections
+        .iter_mut()
+        .filter(|(_, c)| c.ready && c.in_world)
+    {
         move_body(
             &mut *server,
             *client_id,
@@ -1565,6 +1564,56 @@ mod tests {
         (server, conn)
     }
 
+    /// A root, a stun and a mez hold a body from the tick they land, not from
+    /// its next Move: the direction its last Move left is not walked. (It was,
+    /// for as long as the client sent no Move: half a second, 2.5 m at a run,
+    /// under every one of them.) Freed, with a Move still fresh, it walks.
+    #[test]
+    fn a_held_body_walks_nowhere_on_the_direction_it_had() {
+        let terrain = Terrain::flat(8, 10.0, 0.0);
+        let east = Vec3f {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        for effect in [
+            crate::world::buffs::BuffEffect::Root,
+            crate::world::buffs::BuffEffect::Stun,
+            crate::world::buffs::BuffEffect::Mez,
+        ] {
+            let (mut server, mut conn) = walker(0.0);
+            let began = Instant::now();
+            // Running east, its Move a tick old.
+            conn.latest_direction = east;
+            conn.last_move_received = Some(began);
+            tick(&mut server, &mut conn, &terrain, began);
+            assert!(conn.pos.x > 0.2, "{effect:?}: it was not running");
+            // The hold lands; no Move comes after it.
+            conn.active_buffs.push(crate::world::buffs::ActiveBuff {
+                name: "Test".to_string(),
+                effect,
+                remaining: 60.0,
+                tick_acc: 0.0,
+                applied_at: began,
+            });
+            let held_at = conn.pos;
+            for n in 1..8u32 {
+                tick(&mut server, &mut conn, &terrain, began + TICK_DT * n);
+                assert!(
+                    conn.pos.distance_to(held_at) < 1e-4,
+                    "{effect:?}: walked to {:?} {n} ticks into it",
+                    conn.pos
+                );
+            }
+            conn.active_buffs.clear();
+            tick(&mut server, &mut conn, &terrain, began + TICK_DT * 8);
+            assert!(
+                conn.pos.x > held_at.x + 0.2,
+                "{effect:?}: freed, it stood still"
+            );
+        }
+    }
+
     /// `ticks` ticks heading `dir`, a jump asked for on the first when
     /// `jump`. Returns the instant after the last and the highest the feet
     /// reached.
@@ -1590,6 +1639,60 @@ mod tests {
             top = top.max(conn.pos.y);
         }
         (now, top)
+    }
+
+    /// Up a gentle slope and off the cliff it ends at. Now and then the last
+    /// step before the edge ends a hair past it, on the cliff's face, and still
+    /// higher than it began: it is taken like any other (refused, the body
+    /// stood at the edge for as long as the key was held), and nobody stands
+    /// there: the tick after, the body has left the ground, also when its
+    /// player has let go of the key, and down it goes.
+    #[test]
+    fn a_body_that_comes_over_a_crest_is_off_the_ground_in_the_next_tick() {
+        let heights = (0..5).flat_map(|_| [2.0f32, 3.0, 4.0, 0.0, -4.0]).collect();
+        let terrain = Terrain::from_heights(4, 2.0, [0.0; 3], -10.0, heights).unwrap();
+        let east = Vec3f {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut over_the_crest = 0;
+        for k in 0..200 {
+            let (mut server, mut conn) = walker(0.0);
+            conn.pos = terrain.ground_vec(Vec3f {
+                x: -1.5 + 0.002 * k as f32,
+                y: 0.0,
+                z: 0.1,
+            });
+            let mut now = Instant::now();
+            for _ in 0..12 {
+                if conn.pos.x > 0.0 {
+                    break;
+                }
+                (now, _) = walk_for(&mut server, &mut conn, &terrain, east, 1, false, now);
+            }
+            assert!(conn.pos.x > 0.0, "start {k}: it stands at {:?}", conn.pos);
+            if conn.vertical.airborne {
+                continue;
+            }
+            // (On the face it has come over: this once.)
+            over_the_crest += 1;
+            let stood = conn.pos;
+            let let_go = Vec3f { x: 0.0, ..east };
+            (now, _) = walk_for(&mut server, &mut conn, &terrain, let_go, 1, false, now);
+            assert!(
+                conn.vertical.airborne,
+                "start {k}: it stands on the face at {:?}",
+                conn.pos
+            );
+            walk_for(&mut server, &mut conn, &terrain, let_go, 10, false, now);
+            assert!(
+                conn.pos.y < stood.y - 1.0,
+                "start {k}: it has not gone down from {stood:?}: {:?}",
+                conn.pos
+            );
+        }
+        assert!(over_the_crest > 3, "{over_the_crest}");
     }
 
     /// The walk soak's find of 2026-12-10: a body jumping upstream, toward a

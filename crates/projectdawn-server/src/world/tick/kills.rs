@@ -42,14 +42,14 @@ impl FactionKill {
             named,
             haters: {
                 // Everyone the mob hates: whoever damaged it (`aggro`) and
-                // whoever it holds threat on (a miss adds a point; a healer's
-                // hate rides the threat map), as EQ's hate list.
+                // whoever it holds threat on (a miss or a root adds a point; a
+                // healer's hate rides the threat map), as EQ's hate list.
                 let mut ids: Vec<ClientId> = entity
                     .aggro
-                    .keys()
-                    .chain(entity.threat.keys())
-                    .filter(|&&id| IdKind::of(id) == IdKind::Player)
-                    .map(|&id| id as ClientId)
+                    .iter()
+                    .chain(entity.threat.iter())
+                    .filter(|(id, hate)| **hate > 0.0 && IdKind::of(**id) == IdKind::Player)
+                    .map(|(&id, _)| id as ClientId)
                     .collect();
                 ids.sort_unstable();
                 ids.dedup();
@@ -391,10 +391,13 @@ pub(super) fn apply_spell_damage_to_enemy(
         let hp_before = entity.hp;
         entity.hp = (entity.hp - dmg as f32).max(0.0);
         let damage_done = (hp_before - entity.hp).max(0.0);
-        *entity.aggro.entry(caster_id).or_insert(0.0) += dmg as f32;
-        // Track 12 Piece A2 — caster threat mirrors aggro for the
-        // re-target check.
-        *entity.threat.entry(caster_id).or_insert(0.0) += dmg as f32;
+        // What it did to it is the caster's credit for the kill; what it
+        // resents is that, or a missed swing's worth for a spell that does no
+        // damage (`Entity::resent`).
+        if dmg > 0 {
+            *entity.aggro.entry(caster_id).or_insert(0.0) += dmg as f32;
+        }
+        entity.resent(caster_id, dmg as f32);
         let entity_id = entity.id;
         let entity_hp = entity.hp;
         let entity_max_hp = entity.max_hp;
@@ -552,4 +555,87 @@ pub(super) fn wipe_hate(
         }
     }
     dropped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kill is answered for by everybody the mob hated: whoever hurt it,
+    /// swung at it and missed, or did something to it that does no damage.
+    /// Not by its pets' names, nor by an entry of nothing.
+    #[test]
+    fn whoever_a_mob_hated_answers_for_its_death() {
+        let mut mob = Entity::from_spawn(
+            0,
+            Vec3f::ZERO,
+            crate::world::zones::MobTemplate {
+                name: "Camp Mob".into(),
+                level: 5,
+                hp: 100.0,
+                dmg: 5,
+                xp: 0,
+                speed: 3.0,
+                aggro: 10.0,
+                leash: None,
+                melee_range: None,
+                attack_interval: None,
+                named_id: None,
+                faction: None,
+                alignment: None,
+                faction_hit: None,
+                opens_doors: None,
+            },
+            Instant::now(),
+        );
+        let (hurt_it, rooted_it, nobody, no_one): (EntityId, EntityId, EntityId, EntityId) =
+            (3, 5, 7, 8);
+        mob.aggro.insert(hurt_it, 12.0);
+        mob.resent(hurt_it, 12.0);
+        mob.resent(rooted_it, 0.0);
+        mob.threat.insert(nobody, 0.0);
+        mob.aggro.insert(no_one, 0.0);
+        mob.threat.insert(protocol::world::PET_ID_BASE + 1, 50.0);
+        assert_eq!(
+            FactionKill::of(&mob).haters,
+            vec![hurt_it as ClientId, rooted_it as ClientId]
+        );
+        assert_eq!(mob.threat[&hurt_it], 12.0);
+        assert!(mob.threat[&rooted_it] > 0.0);
+    }
+
+    /// A spell that does no damage is resented, and is no part of the kill:
+    /// nothing it leaves on the mob can answer for who killed it. One that
+    /// does some is both.
+    #[test]
+    fn a_spell_of_no_damage_is_no_credit_for_a_kill() {
+        let caster: EntityId = 1;
+        for (name, credit) in [("Slow", false), ("Smite", true)] {
+            let spell = spells::lookup(name).expect("the spell");
+            assert_eq!(spell.base_damage > 0.0, credit, "{name}");
+            let now = Instant::now();
+            let template = crate::world::pet_templates::lookup("skeleton").expect("a template");
+            let mut mob = Entity::from_spawn(0, Vec3f::ZERO, template, now);
+            (mob.hp, mob.max_hp) = (5_000.0, 5_000.0);
+            let id = mob.id;
+            let mut enemies = HashMap::from([(id, mob)]);
+            assert!(apply_spell_damage_to_enemy(
+                &mut RenetServer::new(crate::world::connection_config()),
+                &[],
+                &mut HashMap::new(),
+                &mut enemies,
+                &mut HashMap::new(),
+                &mut AoiGrid::default(),
+                &groups::GroupManager::new(),
+                caster,
+                id,
+                spell,
+                DamageType::Holy,
+                now,
+            ));
+            let mob = &enemies[&id];
+            assert!(mob.threat[&caster] >= 1.0, "{name}: {:?}", mob.threat);
+            assert_eq!(mob.aggro.contains_key(&caster), credit, "{name}");
+        }
+    }
 }

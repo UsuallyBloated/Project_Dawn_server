@@ -83,6 +83,24 @@ pub struct MobTemplate {
     /// Optional override of the derived faction hit (4 + level, x3 named).
     #[serde(default)]
     pub faction_hit: Option<f32>,
+    /// Whether it opens a shut door in its way; left out, its faction says
+    /// (`MobTemplate::opens_doors`).
+    #[serde(default)]
+    pub opens_doors: Option<bool>,
+}
+
+/// The faction every animal belongs to (`factions.toml`).
+const ANIMALS: &str = "wildlife";
+
+impl MobTemplate {
+    /// Humanoids and the undead open a shut door in their way, and animals do
+    /// not (the user's call, 2026-12-22; EQEmu's default). An animal is a
+    /// creature of the wildlife faction. One of no faction at all (a practice
+    /// dummy, a summoned wolf) is left standing at the door.
+    pub fn opens_doors(&self) -> bool {
+        self.opens_doors
+            .unwrap_or_else(|| self.faction.as_deref().is_some_and(|f| f != ANIMALS))
+    }
 }
 
 /// One spawn-point definition. The `SpawnPoint` runtime type in
@@ -158,6 +176,50 @@ mod tests {
             own("restless_dead", "undead")
         );
         assert_eq!(faction_of_camp_mob("Practice Dummy", None), (None, None));
+    }
+
+    /// Who opens a door, over every creature the zone spawns and both pets.
+    #[test]
+    fn whatever_walks_on_two_legs_opens_doors_and_animals_do_not() {
+        let mut openers = std::collections::BTreeSet::new();
+        let mut held = std::collections::BTreeSet::new();
+        let camps = load_camps();
+        let roamers = crate::world::roam::load(None);
+        for mob in camps
+            .iter()
+            .map(|c| &c.mob)
+            .chain(roamers.iter().map(|r| &r.mob))
+        {
+            if mob.opens_doors() {
+                openers.insert(mob.name.as_str());
+            } else {
+                held.insert(mob.name.as_str());
+            }
+        }
+        for name in [
+            "Gnoll Raider",
+            "Bandit Scout",
+            "Decrepit Skeleton",
+            "Barrow Shade",
+        ] {
+            assert!(openers.contains(name), "{name} opens doors: {openers:?}");
+        }
+        for name in [
+            "Plague Rat",
+            "Grey Wolf",
+            "Giant Spider",
+            "Cave Bat",
+            "Hill Wolf",
+        ] {
+            assert!(held.contains(name), "{name} does not: {held:?}");
+        }
+        assert!(openers.is_disjoint(&held));
+        let pet = |kind: &str| crate::world::pet_templates::lookup(kind).expect("a pet");
+        assert!(pet("skeleton").opens_doors() && !pet("warder").opens_doors());
+        assert!(
+            crate::world::factions::lookup(ANIMALS).is_some(),
+            "{ANIMALS} is a faction"
+        );
     }
 
     #[test]

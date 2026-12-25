@@ -385,7 +385,18 @@ impl NetClient {
     #[signal]
     fn player_pose(id: i64, pose: GString);
 
-    /// PD_W0035 — a vehicle in view (vehicles, the client repo's
+    /// PD_W0035 — a door opened or shut (its number is its place among the
+    /// obstacle file's doors, the same on both sides). Sent to everyone in
+    /// the world.
+    #[signal]
+    fn door_state(door: i64, open: bool);
+
+    /// PD_W0035 — on entering the world: the doors standing open. Every other
+    /// door is shut, whatever this client last heard.
+    #[signal]
+    fn door_states(open: PackedInt32Array);
+
+    /// PD_W0036 — a vehicle in view (vehicles, the client repo's
     /// docs/design/vehicles.md): its id (the vehicle range, from
     /// 4,000,000,000), its kind's id in the vehicle table ("griffon",
     /// "ornithopter", "gyrocopter"), its owner, where its hull's middle is
@@ -394,7 +405,7 @@ impl NetClient {
     #[signal]
     fn vehicle_spawn(id: i64, kind: GString, owner: i64, pos: Vector3, yaw: f32);
 
-    /// PD_W0035 — where a vehicle is: every tick while someone is at its
+    /// PD_W0036 — where a vehicle is: every tick while someone is at its
     /// helm, a keepalive while it is parked. `sequence` only rises;
     /// `driver_ack` is the sequence of the driver's last Move the server
     /// took into this position (the driver's own prediction), 0 with nobody
@@ -403,7 +414,7 @@ impl NetClient {
     #[signal]
     fn vehicle_position(id: i64, pos: Vector3, yaw: f32, sequence: i64, driver_ack: i64);
 
-    /// PD_W0035 — which vehicle a player is aboard and in which seat (0 the
+    /// PD_W0036 — which vehicle a player is aboard and in which seat (0 the
     /// helm, 254 on its deck); `vehicle` is 0 when they are on foot again. For
     /// your own character too, and after the `entity_spawn` that shows someone
     /// aboard to a newcomer. While aboard a player has no `position` of their
@@ -412,7 +423,7 @@ impl NetClient {
     #[signal]
     fn player_aboard(id: i64, vehicle: i64, seat: i64, deck_pos: Vector3, deck_yaw: f32);
 
-    /// PD_W0035 — where a player on a vehicle's deck is, in the vehicle's own
+    /// PD_W0036 — where a player on a vehicle's deck is, in the vehicle's own
     /// frame: your own every tick (`sequence` is that of your last Move the
     /// server has heard), anyone else's when it changes, with a keepalive. On
     /// the position channel: it can arrive before the `player_aboard` it
@@ -780,7 +791,7 @@ impl NetClient {
     /// `direction` to unit length and applies the speed cap; we just relay it.
     /// `yaw` is the body's facing (PD_W0029), relayed to peers as sent.
     /// `crouching` (PD_W0033) is read by the server into the pose other
-    /// players see and nothing else. `frame` (PD_W0035) says where the sender
+    /// players see and nothing else. `frame` (PD_W0036) says where the sender
     /// has its own body, which is what the direction and the facing are
     /// measured against: 0 in the world, 1 in a seat aboard a vehicle, 2 on a
     /// vehicle's deck (the vehicle's frame).
@@ -1065,7 +1076,19 @@ impl NetClient {
         self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::StopSong)
     }
 
-    /// PD_W0035 — go aboard a vehicle (vehicles): `seat` 255 for whichever
+    /// PD_W0035 — open or shut a door, by its number. The server checks the
+    /// reach, the life and the doorway, and answers with a `door_state` or a
+    /// line of chat that says why not.
+    #[func]
+    fn send_use_door(&mut self, door: i64, open: bool) -> bool {
+        // No such door, no message (door 0 would be worked instead).
+        let Ok(door) = u16::try_from(door) else {
+            return false;
+        };
+        self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::UseDoor { door, open })
+    }
+
+    /// PD_W0036 — go aboard a vehicle (vehicles): `seat` 255 for whichever
     /// place the server picks, 254 for its deck, or a seat's number (0 the
     /// helm); aboard that vehicle already, a move to another place on it. The
     /// server answers with `player_aboard` or a refusal line.
@@ -1080,7 +1103,7 @@ impl NetClient {
         self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::Board { vehicle, seat })
     }
 
-    /// PD_W0035 — leave the vehicle you are aboard. The server lets it only
+    /// PD_W0036 — leave the vehicle you are aboard. The server lets it only
     /// where the vehicle is low over ground a body may stand on, and answers
     /// with a `teleport` and `player_aboard` (vehicle 0) or a refusal line.
     #[func]
@@ -2114,6 +2137,13 @@ enum Incoming {
         id: i64,
         pose: &'static str,
     },
+    DoorState {
+        door: i64,
+        open: bool,
+    },
+    DoorStates {
+        open: Vec<i32>,
+    },
     VehicleSpawn {
         id: i64,
         kind: String,
@@ -3044,6 +3074,16 @@ impl NetClient {
                         &[id.to_variant(), GString::from(pose).to_variant()],
                     );
                 }
+                Incoming::DoorState { door, open } => {
+                    self.base_mut()
+                        .emit_signal("door_state", &[door.to_variant(), open.to_variant()]);
+                }
+                Incoming::DoorStates { open } => {
+                    self.base_mut().emit_signal(
+                        "door_states",
+                        &[PackedInt32Array::from(open.as_slice()).to_variant()],
+                    );
+                }
                 Incoming::VehicleSpawn {
                     id,
                     kind,
@@ -3638,6 +3678,13 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
         ServerWorldMsg::PlayerPose { id, pose } => Incoming::PlayerPose {
             id: id as i64,
             pose: pose.as_str(),
+        },
+        ServerWorldMsg::DoorState { door, open } => Incoming::DoorState {
+            door: i64::from(door),
+            open,
+        },
+        ServerWorldMsg::DoorStates { open } => Incoming::DoorStates {
+            open: open.into_iter().map(i32::from).collect(),
         },
         ServerWorldMsg::VehicleSpawn {
             id,

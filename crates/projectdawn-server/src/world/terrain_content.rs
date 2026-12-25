@@ -395,7 +395,7 @@ fn nobody_jumps_out_of_the_zone() {
     const LEDGE_MOST: usize = 8;
     let t = compiled()
         .clone()
-        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
     let walk = walk_from_town(&t);
     let mut server = renet::RenetServer::new(crate::world::connection_config());
     server.add_connection(1);
@@ -542,7 +542,7 @@ fn ways_up(t: &Terrain) -> (Vec<String>, usize) {
     const SPEED: f32 = 5.0 * 1.65;
     // The tops are found through a grid of this size, in metres.
     const GRID: f32 = 8.0;
-    let lift = fall::JUMP_SPEED * fall::JUMP_SPEED / (2.0 * fall::GRAVITY);
+    let lift = fall::JUMP_LIFT;
     // How far a jump carries a body, edge to edge, from feet at `from` to feet
     // at `to` (no higher than `from + lift`).
     let carry = |from: f32, to: f32| -> f32 {
@@ -807,12 +807,12 @@ fn outline_gap(a: &[super::obstacles::P2], b: &[super::obstacles::P2]) -> f32 {
     best
 }
 
-/// Nobody climbs out of the zone over its scenery (`ways_up`).
+/// Nobody climbs out of the zone over its scenery (`ways_up`), every door open.
 #[test]
 fn nobody_climbs_out_of_the_zone() {
     let t = compiled()
         .clone()
-        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
     let (found, reached) = ways_up(&t);
     assert!(
         found.is_empty(),
@@ -1046,7 +1046,7 @@ fn nobody_is_put_out_of_the_zone() {
     use crate::world::obstacles::{FLAG_WALK, P2};
     let t = compiled()
         .clone()
-        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
     let walk = walk_from_town(&t);
     let obs = t.obstacles();
     let near_the_edge = |q: P2| {
@@ -1094,4 +1094,109 @@ fn nobody_is_put_out_of_the_zone() {
     }
     assert!(tried > 1000, "only {tried} placements near the zone's edge");
     assert!(out.is_empty(), "bodies put out of the zone: {out:#?}");
+}
+
+/// Nobody the placement puts down stays inside a solid (`Obstacles::place_player`,
+/// and the movement step's `way_out` after it). A body put at the middle of every
+/// walk solid on ground the walk from the town reaches, at the ground, at the
+/// solid's foot and a metre under its top (a character saved before the scenery
+/// changed, a flight ended in a rock or a wall), and then left to the real
+/// movement step with no key held: within forty ticks it is free of every
+/// solid, and a way out is looked for once at most, never again from where it
+/// stands. `PD_ZONE_PLACEMENTS=all cargo test a_body_put_in_any_solid` tries the
+/// points just inside every corner as well: 1,042,578 placements, half a minute
+/// on fourteen threads; none stuck and 244 looked for once (2026-12-24).
+#[test]
+fn a_body_put_in_any_solid_comes_free_and_is_looked_for_once() {
+    use crate::world::connection::PerConnection;
+    use crate::world::obstacles::{ways_out_looked_for, Span, BODY_RADIUS, FLAG_WALK, P2};
+    use crate::world::tick::run_body_step;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+    const TICKS: u32 = 40;
+    let corners_too = std::env::var("PD_ZONE_PLACEMENTS").is_ok_and(|asked| asked == "all");
+    let t = compiled()
+        .clone()
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
+    let walk = walk_from_town(&t);
+    let obs = t.obstacles();
+    let dt = crate::world::TICK_DT.as_secs_f32();
+    let began = Instant::now();
+    let (tried, looked_for) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let bad = super::rooms_content::over_cores(obs.len(), |i| {
+        let mut bad = Vec::new();
+        let Some(p) = obs.prism(i).filter(|p| p.flags & FLAG_WALK != 0) else {
+            return bad;
+        };
+        let n = p.corners.len() as f32;
+        let mid = P2::new(
+            p.corners.iter().map(|c| c.x).sum::<f32>() / n,
+            p.corners.iter().map(|c| c.z).sum::<f32>() / n,
+        );
+        let inner = p
+            .corners
+            .iter()
+            .filter(|_| corners_too)
+            .map(|c| P2::new(mid.x + (c.x - mid.x) * 0.8, mid.z + (c.z - mid.z) * 0.8));
+        let mut server = renet::RenetServer::new(crate::world::connection_config());
+        server.add_connection(1);
+        for q in std::iter::once(mid).chain(inner) {
+            if !walk.reached[walk.triangle_at(q.x, q.z)] {
+                continue;
+            }
+            for y in [t.ground(q.x, q.z), p.base, p.top - 1.0] {
+                tried.fetch_add(1, Ordering::Relaxed);
+                let asked = Vec3f { x: q.x, y, z: q.z };
+                let put = obs.place_player(&t, asked);
+                let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), began);
+                conn.ready = true;
+                conn.in_world = true;
+                (conn.max_hp, conn.hp) = (1.0e9, 1.0e9);
+                conn.teleport_to(put);
+                let mut looked = Vec::new();
+                for tick in 0..TICKS {
+                    let before = ways_out_looked_for();
+                    let now = began + crate::world::TICK_DT * tick;
+                    run_body_step(&mut server, 1, &mut conn, &t, now, dt);
+                    if ways_out_looked_for() != before {
+                        looked.push(tick);
+                    }
+                }
+                looked_for.fetch_add(usize::from(!looked.is_empty()), Ordering::Relaxed);
+                let end = conn.pos;
+                let free = conn.vertical.airborne
+                    || obs.is_free_at(P2::of(end), BODY_RADIUS, Span::on_foot(end.y));
+                if !free || looked.len() > 1 {
+                    bad.push(format!(
+                        "put at ({:.2}, {:.2}, {:.2}), set at ({:.2}, {:.2}, {:.2}), after \
+                         {TICKS} ticks at ({:.2}, {:.2}, {:.2}), {}; a way out looked for \
+                         in ticks {looked:?}",
+                        asked.x,
+                        asked.y,
+                        asked.z,
+                        put.x,
+                        put.y,
+                        put.z,
+                        end.x,
+                        end.y,
+                        end.z,
+                        if free { "free" } else { "inside a solid" }
+                    ));
+                }
+            }
+        }
+        bad
+    });
+    let (tried, looked_for) = (tried.into_inner(), looked_for.into_inner());
+    println!("{tried} bodies put in solids; a way out looked for after it for {looked_for}");
+    assert!(
+        tried > 100_000,
+        "only {tried} placements in the zone's solids"
+    );
+    assert!(
+        bad.is_empty(),
+        "{} bodies stuck or looked for twice: {:#?}",
+        bad.len(),
+        &bad[..bad.len().min(12)]
+    );
 }

@@ -82,6 +82,7 @@ pub(super) fn seed_joiners(world: &mut WorldState, q: &mut Intents, now: Instant
         loot_bags,
         corpses,
         vehicles,
+        terrain,
         ..
     } = world;
     let Intents {
@@ -272,6 +273,9 @@ pub(super) fn seed_joiners(world: &mut WorldState, q: &mut Intents, now: Instant
         if let Some(new_conn) = connections.get(new_id) {
             handlers::fan_out_resources(&mut *server, std::slice::from_ref(new_id), new_conn);
         }
+        // The doors standing open; a joiner's client begins with every door
+        // shut, or as it knew them before its link dropped.
+        handlers::send_door_states(&mut *server, *new_id, terrain.obstacles().open_doors());
         // The shared sky: a joiner is told the hour at once instead of
         // waiting up to a minute for the next broadcast (step 7-ter).
         handlers::fan_out_time_of_day(

@@ -12,9 +12,10 @@
 //! world loop.
 
 use super::connection::{PerConnection, Vec3f};
+use super::doors::{doorway_held, Passer};
 use super::inventory::{self, ItemVault, PlayerInventory, VaultKind};
 use super::obstacles::{
-    Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_SIGHT, FLAG_STAND, FLAG_WALK,
+    Obstacles, Prism, Span, BODY_HEIGHT, BODY_RADIUS, FLAG_DOOR, FLAG_SIGHT, FLAG_STAND, FLAG_WALK,
     FREE_SLACK, P2, PIECE_STRETCH, SUBSTEP,
 };
 use super::terrain::{Terrain, SLOPE_LIMIT_DEG, SLOPE_SLACK};
@@ -664,6 +665,46 @@ pub struct WalkReport {
     pub on_top: usize,
     /// Ticks that ended with a deck or an arch over the body's head.
     pub under_a_top: usize,
+    /// Times a door was opened or shut.
+    pub doors_worked: usize,
+    /// Times a door was left open for the body in its doorway.
+    pub doors_waited: usize,
+    /// Ticks that ended with the living body in an open doorway.
+    pub in_a_doorway: usize,
+    /// Ticks that ended with the body held up by a top under its rim alone.
+    pub held_by_its_rim: usize,
+    /// Ticks begun with no room, by a body that had some before.
+    pub squeezed: usize,
+}
+
+impl std::ops::AddAssign for WalkReport {
+    fn add_assign(&mut self, o: Self) {
+        self.ticks += o.ticks;
+        self.steps += o.steps;
+        self.refused += o.refused;
+        self.at_edge += o.at_edge;
+        self.beside_solid += o.beside_solid;
+        self.airborne += o.airborne;
+        self.hard_landings += o.hard_landings;
+        self.flown += o.flown;
+        self.dead += o.dead;
+        self.swum += o.swum;
+        self.under += o.under;
+        self.carried += o.carried;
+        self.waded_in += o.waded_in;
+        self.over_an_open_edge += o.over_an_open_edge;
+        self.climbed_out += o.climbed_out;
+        self.caught += o.caught;
+        self.drowned += o.drowned;
+        self.jumped += o.jumped;
+        self.on_top += o.on_top;
+        self.under_a_top += o.under_a_top;
+        self.doors_worked += o.doors_worked;
+        self.doors_waited += o.doors_waited;
+        self.in_a_doorway += o.in_a_doorway;
+        self.held_by_its_rim += o.held_by_its_rim;
+        self.squeezed += o.squeezed;
+    }
 }
 
 /// What the walk's own bookkeeping knows of a fall in progress: the height it
@@ -706,18 +747,37 @@ const SWIM_STEP_UP: f32 = 0.02;
 const STEP: f32 = 0.5;
 /// How near its feet a top must be for a body to be standing on it.
 const ON_TOP: f32 = 0.02;
+/// Half the obstacle file's millimetre, for a top exactly a step up.
+const STEP_SLACK: f32 = 0.0005;
 /// A jump's upward speed, m/s.
 const JUMP: f32 = 7.0;
 /// Feet this far over the floating height still count as in the water (the
 /// movement step's slack for the last step down a bank).
 const SWIM_ENTER: f32 = 0.05;
 
+/// The ground's solids as they stand now, one by one: every prism but the
+/// leaves of doors that stand open. A door's number is its place among the
+/// door prisms.
+fn solids_now(terrain: &Terrain) -> Vec<Prism> {
+    let obstacles = terrain.obstacles();
+    let mut door = 0;
+    (0..obstacles.len())
+        .filter_map(|i| obstacles.prism(i))
+        .filter(|p| {
+            if p.flags & FLAG_DOOR == 0 {
+                return true;
+            }
+            door += 1;
+            !obstacles.is_open(door - 1)
+        })
+        .collect()
+}
+
 /// The tops of the standable solids whose outlines hold `(x, z)` (the edge
 /// included), read from the prisms one by one.
 fn tops_over(terrain: &Terrain, x: f32, z: f32) -> Vec<f32> {
-    let obstacles = terrain.obstacles();
-    (0..obstacles.len())
-        .filter_map(|i| obstacles.prism(i))
+    solids_now(terrain)
+        .into_iter()
         .filter(|p| p.flags & FLAG_STAND != 0 && holds(&p.corners, x, z))
         .map(|p| p.top)
         .collect()
@@ -725,12 +785,54 @@ fn tops_over(terrain: &Terrain, x: f32, z: f32) -> Vec<f32> {
 
 /// The undersides of the walk solids whose outlines hold `(x, z)`.
 fn bases_over(terrain: &Terrain, x: f32, z: f32) -> Vec<f32> {
-    let obstacles = terrain.obstacles();
-    (0..obstacles.len())
-        .filter_map(|i| obstacles.prism(i))
+    solids_now(terrain)
+        .into_iter()
         .filter(|p| p.flags & FLAG_WALK != 0 && holds(&p.corners, x, z))
         .map(|p| p.base)
         .collect()
+}
+
+/// The undersides of the walk solids over any part of a body at `(x, z)`.
+fn bases_over_its_rim(terrain: &Terrain, x: f32, z: f32) -> Vec<f32> {
+    solids_now(terrain)
+        .into_iter()
+        .filter(|p| p.flags & FLAG_WALK != 0)
+        .filter(|p| rim_over(&p.corners, x, z, BODY_RADIUS + FREE_SLACK))
+        .map(|p| p.base)
+        .collect()
+}
+
+/// The first solid that is a wall to a body all the way from `a` to `b` (its
+/// top more than a step over its feet at both, its underside below its head)
+/// and that the straight line between them goes through, begun outside it.
+fn wall_between(terrain: &Terrain, a: Vec3f, b: Vec3f) -> Option<Prism> {
+    let (feet, head) = (a.y.max(b.y), a.y.min(b.y) + BODY_HEIGHT);
+    solids_now(terrain).into_iter().find(|p| {
+        if p.flags & FLAG_WALK == 0
+            || p.top <= feet + STEP + ON_TOP
+            || p.base >= head - ON_TOP
+            || holds(&p.corners, a.x, a.z)
+        {
+            return false;
+        }
+        // The part of the line inside every edge of the outline.
+        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+        let n = p.corners.len();
+        for k in 0..n {
+            let (c, d) = (p.corners[k], p.corners[(k + 1) % n]);
+            let out = |v: Vec3f| (v.x - c.x) * (d.z - c.z) - (v.z - c.z) * (d.x - c.x);
+            let (oa, ob) = (out(a), out(b));
+            if oa > 0.0 && ob > 0.0 {
+                return false;
+            }
+            if oa > 0.0 {
+                t0 = t0.max(oa / (oa - ob));
+            } else if ob > 0.0 {
+                t1 = t1.min(oa / (oa - ob));
+            }
+        }
+        t0 < t1
+    })
 }
 
 /// Whether a counter-clockwise convex outline holds a point, its edge included.
@@ -750,6 +852,120 @@ fn floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
         .into_iter()
         .filter(|t| *t <= feet + up && *t > ground)
         .fold(ground, f32::max)
+}
+
+/// The floor for a body's whole width: the lowest it fits all the way down to, of
+/// `floor_at` under its middle and the higher tops its rim is over; the highest of
+/// those where it fits down to none. (A top no more than a step over a floor is no
+/// wall to a body there.) Down to a floor it fits on standing, too: a top a hair
+/// more than a step over that floor is a wall to the body on its feet there, and
+/// none to it on its way down (the fuzzer's find of 2026-12-23).
+fn body_floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
+    let floor = floor_at(terrain, x, z, feet, up);
+    let tops_within = |reach: f32| -> Vec<f32> {
+        let mut tops: Vec<f32> = solids_now(terrain)
+            .into_iter()
+            .filter(|p| p.flags & FLAG_STAND != 0 && p.top > floor + STEP && p.top <= feet + up)
+            .filter(|p| rim_over(&p.corners, x, z, reach))
+            .map(|p| p.top)
+            .collect();
+        tops.sort_unstable_by(|a, b| b.total_cmp(a));
+        tops
+    };
+    let rim = tops_within(BODY_RADIUS);
+    let Some(&highest) = rim.first() else {
+        return floor;
+    };
+    // Whether it fits from its own height down to the first top that comes into
+    // its way, from there to the next, and so down to `to`.
+    let mut levels = tops_within(2.0 * BODY_RADIUS);
+    levels.retain(|h| *h <= feet + STEP_SLACK);
+    let open_down_to = |to: f32| {
+        let mut heights = vec![feet.max(to)];
+        heights.extend(levels.iter().copied().filter(|h| *h > to + STEP));
+        heights.push(to);
+        let on_the_way = |feet: f32| Span {
+            up: if to + STEP > feet {
+                to + STEP + STEP_SLACK - feet
+            } else {
+                0.0
+            },
+            ..Span::in_air(feet)
+        };
+        let standing = Span {
+            up: STEP,
+            ..Span::in_air(to)
+        };
+        heights.windows(2).enumerate().all(|(i, pair)| {
+            let from = if i == 0 { pair[0] } else { pair[0] - 0.001 };
+            fits(terrain, x, z, on_the_way(from), pair[1], to)
+        }) && fits(terrain, x, z, standing, to, to)
+    };
+    if open_down_to(floor) {
+        return floor;
+    }
+    let lowest = rim.into_iter().rev().find(|top| open_down_to(*top));
+    lowest.unwrap_or(highest)
+}
+
+/// The floor a body comes to, in the air or by a step: `body_floor_at`, asked
+/// from its feet, and then from each floor that gives, for as long as a body
+/// standing on that floor would be let down from it. A body comes to rest only
+/// where it rests. (Headed for the ground it can be stopped by the side of a
+/// top that one headed for a tread under it steps over; on that tread the top
+/// is no wall to it, and it has room to go on down. It landed on the tread for
+/// one tick, and a step set it down on one: the fuzzer's finds of 2026-12-24.)
+fn landing_floor_at(terrain: &Terrain, x: f32, z: f32, feet: f32, up: f32) -> f32 {
+    let mut floor = body_floor_at(terrain, x, z, feet, up);
+    loop {
+        let rests_on = body_floor_at(terrain, x, z, floor, ON_TOP);
+        if rests_on >= floor - ON_TOP {
+            return floor;
+        }
+        floor = rests_on;
+    }
+}
+
+/// Whether a body filling `span` over `(x, z)`, on its way to `floor`, fits as far
+/// down as `next`, or does after a push that leaves it on the plate and over ground
+/// no higher than that or a step from `floor`, with its head under nothing. Of a
+/// body that fits where it is, nothing more is asked: the rest is about where a
+/// push leaves it. (Asked of one that had not moved, the head's room on a top it
+/// would step onto there kept a body buried in a stair under a low deck a tread
+/// higher than the server lets it rest; the fuzzer's find of 2026-12-24.)
+fn fits(terrain: &Terrain, x: f32, z: f32, span: Span, next: f32, floor: f32) -> bool {
+    let p = P2::new(x, z);
+    let room = terrain.obstacles().room_at(p, BODY_RADIUS, span);
+    room.is_some_and(|q| {
+        if q == p {
+            return true;
+        }
+        let stands = floor_at(terrain, q.x, q.z, floor, STEP);
+        let down = Vec3f { x, y: floor, z };
+        let there = Vec3f {
+            x: q.x,
+            y: stands,
+            z: q.z,
+        };
+        terrain.ground(q.x, q.z) <= next.max(floor + STEP)
+            && !terrain.leaves_plate(down, q.x, q.z)
+            && !terrain.head_meets_underside(down, there)
+    })
+}
+
+/// Whether a counter-clockwise convex outline comes within `reach` of `(x, z)`.
+fn rim_over(corners: &[P2], x: f32, z: f32, reach: f32) -> bool {
+    let n = corners.len();
+    let near = reach - FREE_SLACK;
+    holds(corners, x, z)
+        || (0..n).any(|k| {
+            let (a, b) = (corners[k], corners[(k + 1) % n]);
+            let (ex, ez) = (b.x - a.x, b.z - a.z);
+            let along = ((x - a.x) * ex + (z - a.z) * ez) / (ex * ex + ez * ez);
+            let t = along.clamp(0.0, 1.0);
+            let (gx, gz) = (x - (a.x + ex * t), z - (a.z + ez * t));
+            gx * gx + gz * gz < near * near
+        })
 }
 
 /// Whether a body with its feet at `y` over `(x, z)` stands on a standable top.
@@ -1037,6 +1253,28 @@ fn draw_start(u: &mut arbitrary::Unstructured, terrain: &Terrain) -> arbitrary::
     Ok(shore[u.choose_index(shore.len())?])
 }
 
+/// On a ground with a door in it, half the walks begin at one instead: before
+/// it, behind it or in the doorway. (Left to chance, a walk in a hundred went
+/// through one.)
+fn draw_start_at_a_door(
+    u: &mut arbitrary::Unstructured,
+    terrain: &Terrain,
+    start: (f32, f32),
+) -> arbitrary::Result<(f32, f32)> {
+    let doors = terrain.obstacles().door_count();
+    if doors == 0 || !u.ratio(1u8, 2u8)? {
+        return Ok(start);
+    }
+    let id = u.choose_index(doors)? as u16;
+    let off = f32::from(u.int_in_range(-4..=4i8)?) * 0.25;
+    Ok(terrain.obstacles().door(id).map_or(start, |d| {
+        (
+            d.middle.x + d.through.x * off,
+            d.middle.z + d.through.z * off,
+        )
+    }))
+}
+
 /// Up to five solids, boxes and columns, anywhere on the plate and across its
 /// edge.
 fn draw_obstacles(
@@ -1082,6 +1320,190 @@ fn draw_obstacles(
         }
     }
     Ok(Obstacles::from_prisms(&prisms).unwrap_or_else(|_| Obstacles::empty()))
+}
+
+/// Fewer bytes than this left, and a ground gets no doors: the short inputs the
+/// fuzzer found before there were doors (`mobs.rs`) build what they always did.
+const DOOR_BYTES: usize = 32;
+
+/// A wall standing on the ground with a door in it: 0.3 m thick and 3 m high,
+/// the lintel over the leaf a floor like any other solid.
+struct DoorWall {
+    /// The middle of the doorway.
+    at: (f32, f32),
+    /// Half the doorway's width: a narrow door, or a gateway a cart goes
+    /// through.
+    way: f32,
+    /// How much wall stands to either side of it.
+    wings: f32,
+    along_x: bool,
+}
+
+/// The ground's solids and these walls, less whatever then stands in water.
+fn with_door_walls(terrain: &Terrain, walls: &[DoorWall]) -> Terrain {
+    let obstacles = terrain.obstacles();
+    let mut prisms: Vec<Prism> = (0..obstacles.len())
+        .filter_map(|i| obstacles.prism(i))
+        .collect();
+    for w in walls {
+        let ((cx, cz), way, half) = (w.at, w.way, w.way + w.wings);
+        let outline = |from: f32, to: f32| {
+            if w.along_x {
+                (cx + from, cz - 0.15, cx + to, cz + 0.15)
+            } else {
+                (cx - 0.15, cz + from, cx + 0.15, cz + to)
+            }
+        };
+        let (x0, z0, x1, z1) = outline(-half, half);
+        let (low, high) = ground_under(terrain, x0, z0, x1, z1);
+        let (foot, head, top) = (low - 1.0, high + 2.3, high + 3.0);
+        for (from, to, base) in [(-half, -way, foot), (way, half, foot), (-way, way, head)] {
+            let (x0, z0, x1, z1) = outline(from, to);
+            let mut wall = Prism::rect(x0, z0, x1, z1, base, top);
+            wall.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+            prisms.push(wall);
+        }
+        let (x0, z0, x1, z1) = outline(-way, way);
+        prisms.push(Prism::door(x0, z0, x1, z1, foot, head));
+    }
+    let Ok(walled) = Obstacles::from_prisms(&prisms) else {
+        return terrain.clone();
+    };
+    let walled = terrain.clone().with_obstacles(Arc::new(walled));
+    let dry = tops_out_of_the_water(&walled);
+    walled.with_obstacles(Arc::new(dry))
+}
+
+/// Half the grounds get a wall or two with a door in it, anywhere.
+fn with_doors(u: &mut arbitrary::Unstructured, terrain: &Terrain) -> arbitrary::Result<Terrain> {
+    if u.len() < DOOR_BYTES || !u.ratio(1u8, 2u8)? {
+        return Ok(terrain.clone());
+    }
+    let mut walls = Vec::new();
+    for _ in 0..u.int_in_range(1..=2u8)? {
+        walls.push(DoorWall {
+            at: draw_point(u, terrain)?,
+            way: *u.choose(&[0.55f32, 0.55, 1.0, 1.7])?,
+            wings: f32::from(u.int_in_range(1..=12u8)?) * 0.25,
+            along_x: u.ratio(1u8, 2u8)?,
+        });
+    }
+    Ok(with_door_walls(terrain, &walls))
+}
+
+/// Fewer bytes than this left, and a ground gets no close quarters.
+const CLOSE_BYTES: usize = 32;
+
+/// A third of the grounds get what a town's insides are made of, close about
+/// the body: a flight of stairs between two walls, under a slab or not, or two
+/// blocks with a gap between them that a body does not fit into. With it comes
+/// a place on it for the walk to begin at, half the time. (A body that jumped
+/// on a stair was put out through the wall of the house, and no walk ever met
+/// a stair: 2026-12-23.)
+fn with_close_quarters(
+    u: &mut arbitrary::Unstructured,
+    terrain: &Terrain,
+) -> arbitrary::Result<(Terrain, Option<Vec3f>)> {
+    if u.len() < CLOSE_BYTES || !u.ratio(1u8, 3u8)? {
+        return Ok((terrain.clone(), None));
+    }
+    let (cx, cz) = draw_point(u, terrain)?;
+    let along_x = u.ratio(1u8, 2u8)?;
+    // A rectangle from (a0, b0) to (a1, b1), a along the thing and b across it.
+    let rect = |a0: f32, b0: f32, a1: f32, b1: f32, base: f32, top: f32| {
+        let mut p = if along_x {
+            Prism::rect(cx + a0, cz + b0, cx + a1, cz + b1, base, top)
+        } else {
+            Prism::rect(cx + b0, cz + a0, cx + b1, cz + a1, base, top)
+        };
+        p.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+        p
+    };
+    let at = |a: f32, y: f32| Vec3f {
+        x: if along_x { cx + a } else { cx },
+        y,
+        z: if along_x { cz } else { cz + a },
+    };
+    let mut prisms = Vec::new();
+    let on = if u.ratio(2u8, 3u8)? {
+        // The town's stair: treads 0.205 deep and 0.166 high, 0.9 m wide or a
+        // little more, a wall up either side.
+        const GOING: f32 = 0.205;
+        const RISER: f32 = 0.166;
+        let treads = u.int_in_range(3..=12u8)?;
+        let half = *u.choose(&[0.45f32, 0.5, 0.6])?;
+        let long = f32::from(treads) * GOING;
+        let (low, high) = ground_under(
+            terrain,
+            cx - long.max(half + 0.3),
+            cz - long.max(half + 0.3),
+            cx + long.max(half + 0.3),
+            cz + long.max(half + 0.3),
+        );
+        let top = high + f32::from(treads) * RISER;
+        for k in 0..treads {
+            let a = f32::from(k) * GOING;
+            let tread = high + f32::from(k + 1) * RISER;
+            prisms.push(rect(a, -half, a + GOING, half, low - 1.0, tread));
+        }
+        for side in [-1.0f32, 1.0] {
+            let (b0, b1) = (side * half, side * (half + 0.3));
+            prisms.push(rect(
+                -0.5,
+                b0.min(b1),
+                long + 1.0,
+                b0.max(b1),
+                low - 1.0,
+                top + 3.0,
+            ));
+        }
+        // What it comes up against: a wall, a landing, or nothing.
+        match u.int_in_range(0..=2u8)? {
+            0 => prisms.push(rect(long, -half, long + 0.3, half, low - 1.0, top + 3.0)),
+            1 => prisms.push(rect(long, -half, long + 1.2, half, low - 1.0, top)),
+            _ => {}
+        }
+        // A floor over it, with its underside a head over one of the treads.
+        if u.ratio(1u8, 2u8)? {
+            let under = high + f32::from(u.int_in_range(1..=treads)?) * RISER + 2.05;
+            prisms.push(rect(-0.5, -half, long * 0.5, half, under, under + 0.22));
+        }
+        let k = u.int_in_range(0..=treads - 1)?;
+        at(
+            (f32::from(k) + 0.5) * GOING,
+            high + f32::from(k + 1) * RISER,
+        )
+    } else {
+        let gap = *u.choose(&[0.1f32, 0.3, 0.5, 0.7, 0.78])?;
+        let (low, high) = ground_under(terrain, cx - 2.0, cz - 2.0, cx + 2.0, cz + 2.0);
+        let tops = [
+            *u.choose(&[0.3f32, 0.45, 0.6, 0.9])?,
+            *u.choose(&[0.3f32, 0.6, 0.8, 1.1])?,
+        ];
+        prisms.push(rect(-1.5, -1.0, 0.0, 1.0, low - 1.0, high + tops[0]));
+        prisms.push(rect(gap, -1.0, gap + 1.5, 1.0, low - 1.0, high + tops[1]));
+        at(-0.5, high + tops[0])
+    };
+    let mut all: Vec<Prism> = (0..terrain.obstacles().len())
+        .filter_map(|i| terrain.obstacles().prism(i))
+        .collect();
+    all.extend(prisms);
+    let close = terrain.clone().with_obstacles(Arc::new(
+        Obstacles::from_prisms(&all).unwrap_or_else(|_| Obstacles::empty()),
+    ));
+    let dry = tops_out_of_the_water(&close);
+    let close = close.with_obstacles(Arc::new(dry));
+    let begin = u.ratio(1u8, 2u8)? && close.deck_at(on.x, on.z, on.y).is_some();
+    Ok((close, begin.then_some(on)))
+}
+
+/// Whether `at` stands in the doorway of a door that is open.
+fn in_an_open_doorway(terrain: &Terrain, at: Vec3f) -> bool {
+    let obstacles = terrain.obstacles();
+    obstacles
+        .open_doors()
+        .into_iter()
+        .any(|id| doorway_held(obstacles, id, &[Passer::standing(at)]))
 }
 
 /// The lowest and highest ground under a rectangle, read on a 0.25 m grid
@@ -1202,6 +1624,18 @@ struct Walk {
     air: f32,
     drown_step: u32,
     drown_clock: f32,
+    /// Whether the body has come to where it is on its own feet from a place
+    /// it had room in. (A flight can end inside anything.)
+    had_room: bool,
+    /// Whether each tick is told as it begins: a walk played again by itself.
+    told: bool,
+    /// Whether a door has moved since the last tick: what held a body up by its
+    /// rim beside the leaf may not any more.
+    door_moved: bool,
+    /// Where the last tick's step looked for a way out of a solid from
+    /// (`Obstacles::way_out`) and was left by it, and how many times a door
+    /// had moved by then.
+    looked_from: Option<(f32, f32, f32, u32)>,
     report: WalkReport,
 }
 
@@ -1213,10 +1647,41 @@ impl Walk {
     /// Put the body somewhere as the server does (a login, a respawn): clear
     /// of every solid, on the ground, standing.
     fn place(&mut self, x: f32, z: f32) {
-        let at = Vec3f { x, y: 0.0, z };
+        self.place_at(Vec3f { x, y: 0.0, z });
+    }
+
+    fn place_at(&mut self, at: Vec3f) {
         let dest = self.terrain.obstacles().place(&self.terrain, at);
         self.conn.teleport_to(dest);
         self.fall = None;
+        self.had_room = false;
+    }
+
+    /// The body as a tick finds it, and the solids within reach of it, their
+    /// heights and corners from its feet.
+    fn tell(&self) {
+        let (at, way) = (self.conn.pos, self.conn.latest_direction);
+        let floor = body_floor_at(&self.terrain, at.x, at.z, at.y, ON_TOP);
+        println!(
+            "tick {}: at {} {} {}, the floor at {floor}, the ground at {}, {:?}, going {} {}",
+            self.tick,
+            at.x,
+            at.y,
+            at.z,
+            self.terrain.ground(at.x, at.z),
+            self.conn.vertical,
+            way.x,
+            way.z,
+        );
+        for p in solids_now(&self.terrain) {
+            let near = p.top > at.y - 2.5 && p.base < at.y + 2.5;
+            if near && rim_over(&p.corners, at.x, at.z, 3.0 * BODY_RADIUS) {
+                let corner = |c: &P2| format!("({:.3} {:.3})", c.x - at.x, c.z - at.z);
+                let outline: Vec<String> = p.corners.iter().map(corner).collect();
+                let (base, top) = (p.base - at.y, p.top - at.y);
+                println!("    {base:.4} to {top:.4}: {}", outline.join(" "));
+            }
+        }
     }
 
     /// One client message through the real handler, and the two outcomes that
@@ -1277,7 +1742,13 @@ impl Walk {
                     "the handler passed a fling of {height}"
                 );
                 let falling = self.fall;
-                apply_fling(&mut self.server, CLIENT, &mut self.conn, height);
+                apply_fling(
+                    &mut self.server,
+                    CLIENT,
+                    &mut self.conn,
+                    &self.terrain,
+                    height,
+                );
                 // The fling's fall costs what it costs, from its top, or from
                 // where a fall already under way began if that was higher.
                 let top = self.conn.pos.y;
@@ -1287,6 +1758,54 @@ impl Walk {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// Work one of the ground's doors as the door step does (tick/doors.rs): a
+    /// shut one opens; an open one shuts, unless the living body is in its
+    /// doorway. Whatever it does, a body that stood free stands free after:
+    /// a door never shuts on anyone.
+    fn work_door(&mut self, pick: u16) {
+        let obstacles = self.terrain.obstacles();
+        let count = obstacles.door_count() as u16;
+        if count == 0 {
+            return;
+        }
+        let id = pick % count;
+        let at = self.conn.pos;
+        let solid_to_it =
+            self.conn.hp > 0.0 && !self.conn.death_processed && !self.conn.is_flying();
+        let feet = if self.conn.vertical.airborne || self.conn.swimming {
+            Span::in_air(at.y)
+        } else {
+            Span::on_foot(at.y)
+        };
+        let free = obstacles.is_free_at(P2::of(at), BODY_RADIUS, feet);
+        let open = !obstacles.is_open(id);
+        // A body on top of the shut leaf (a GM's flight ended inside the wall
+        // over it) keeps it shut: nothing else ever stands there.
+        if open && !self.conn.vertical.airborne && on_a_top(&self.terrain, at.x, at.z, at.y) {
+            obstacles.set_open(id, true);
+            let held_up = on_a_top(&self.terrain, at.x, at.z, at.y);
+            obstacles.set_open(id, false);
+            if !held_up {
+                return;
+            }
+        }
+        if !open && solid_to_it && doorway_held(obstacles, id, &[Passer::standing(at)]) {
+            self.report.doors_waited += 1;
+            return;
+        }
+        assert!(obstacles.set_open(id, open), "door {id} did not move");
+        self.door_moved = true;
+        self.report.doors_worked += 1;
+        if free && solid_to_it {
+            assert!(
+                obstacles.is_free_at(P2::of(at), BODY_RADIUS, feet),
+                "door {id} shut on a body at {at:?}
+on {:?}",
+                self.terrain
+            );
         }
     }
 
@@ -1329,6 +1848,9 @@ impl Walk {
     /// otherwise, back ten times as fast with its head out; with none left it
     /// is hurt every two seconds, 10 and doubling, and by nothing else.
     fn tick(&mut self) {
+        if self.told {
+            self.tell();
+        }
         let now = self.now();
         let terrain = &self.terrain;
         let obstacles = terrain.obstacles();
@@ -1364,21 +1886,32 @@ impl Walk {
         // footing (the ground or a top), out of swimming depth, that asked
         // for one with a Move's rising `jumping` flag; and from no other.
         let wanted_jump = self.conn.jump_wanted;
-        let floor_before = floor_at(terrain, before.x, before.z, before.y, ON_TOP);
+        let floor_before = body_floor_at(terrain, before.x, before.z, before.y, ON_TOP);
         let jumps = wanted_jump
             && !dead
             && flight_before.is_none()
             && !vertical_before.airborne
             && before.y - floor_before <= ON_TOP
             && float_before.is_none_or(|float| before.y > float + SWIM_ENTER);
-        // What stands in the body's way this tick: in the air or the water
-        // what meets it from its feet up; on foot what is more than a step up.
-        let span_before = if vertical_before.airborne || jumps || swim_from.is_some() {
+        // What stands in the body's way this tick: in the water what meets it
+        // from its feet up; on foot what is more than a step up; in the air
+        // what is over its feet and more than a step over the floor under it.
+        let in_air = !dead && flight_before.is_none() && (vertical_before.airborne || jumps);
+        let air_up = (floor_before + STEP + STEP_SLACK - before.y).max(0.0);
+        let span_before = if in_air {
+            Span {
+                up: air_up,
+                ..Span::in_air(before.y)
+            }
+        } else if swim_from.is_some() {
             Span::in_air(before.y)
         } else {
             Span::on_foot(before.y)
         };
         let free_before = obstacles.is_free_at(P2::of(before), BODY_RADIUS, span_before);
+        if self.had_room && !free_before {
+            self.report.squeezed += 1;
+        }
 
         // The state the tick begins in is itself held to rules.
         let booked = self.fall;
@@ -1400,10 +1933,13 @@ impl Walk {
                 self.conn.latest_direction
             );
             if !vertical_before.airborne {
-                // Standing on the ground or a standable top, or in the water
-                // between the bed and the floating height: nowhere else.
+                // Standing on the ground or a standable top (or held up by one
+                // its rim is over), or in the water between the bed and the
+                // floating height: nowhere else.
                 let standing = (before.y - ground_before).abs() <= WALK_EPS
-                    || on_a_top(terrain, before.x, before.z, before.y);
+                    || on_a_top(terrain, before.x, before.z, before.y)
+                    || (before.y - floor_before).abs() <= WALK_EPS
+                    || self.door_moved;
                 assert!(
                     standing || (swim_from.is_some() && before.y >= ground_before - WALK_EPS),
                     "tick {n}: a body at {before:?} is neither standing on the ground \
@@ -1416,8 +1952,26 @@ impl Walk {
         let trained_before = self.conn.swim_train_secs;
         let (current_x, current_z) = current_here(terrain, before.x, before.z);
         let drift = (current_x * current_x + current_z * current_z).sqrt() * dt;
+        let looked = crate::world::obstacles::ways_out_looked_for();
         let refused = run_body_step(&mut self.server, CLIENT, &mut self.conn, terrain, now, dt);
+        let looked = crate::world::obstacles::ways_out_looked_for() != looked;
+        // A way out of a solid is looked for at a cost (up to the search's
+        // allowance). Where the search gave the body back the spot it stood
+        // on, it is not made again from there until a door moves: it finds
+        // the same until something changes. (It was made on every tick for as
+        // long as the body stood there, 3 ms of each on a ground of the
+        // fuzzer's, 2026-12-24.) A search that found a way out is another
+        // matter: it moved the body, and one put down on that spot again (a
+        // respawn) is rightly found its way out again.
+        let from = (before.x, before.y, before.z, obstacles.door_moves());
+        assert!(
+            !(looked && self.looked_from == Some(from)),
+            "tick {n}: a way out of a solid was looked for twice from {before:?}, \
+             where the first search left the body, and no door has moved since"
+        );
         let after = self.conn.pos;
+        let left_there = (after.x, after.y, after.z) == (before.x, before.y, before.z);
+        self.looked_from = (looked && left_there).then_some(from);
         let hp = self.conn.hp;
         let vertical = self.conn.vertical;
         let moved = before.xz_distance_to(after);
@@ -1448,6 +2002,15 @@ on {terrain:?}"
                 "a body left the plate it stood on, {}",
                 what()
             );
+        }
+        // No step takes a body through a wall, nor does the push that gets it
+        // out of what a step brought it against.
+        if flight_before.is_some() || dead {
+            self.had_room = false;
+        } else if self.had_room {
+            if let Some(wall) = wall_between(terrain, before, after) {
+                panic!("a body went through {wall:?}, {}", what());
+            }
         }
         let ground = terrain.ground(after.x, after.z);
         assert!(
@@ -1480,6 +2043,9 @@ on {terrain:?}"
         };
 
         self.report.ticks += 1;
+        if !dead && flight_before.is_none() && in_an_open_doorway(terrain, after) {
+            self.report.in_a_doorway += 1;
+        }
         if dead {
             self.report.dead += 1;
             let lies_on = floor_at(terrain, before.x, before.z, before.y, 0.0);
@@ -1540,8 +2106,13 @@ on {terrain:?}"
             // been since it left the ground (the top of a jump, not where it
             // left the ground).
             let apex = book.map_or(before.y, |b| b.from_y.max(before.y));
+            // The floor it could come down on there: the ground, or a top that
+            // was no wall to it; never one it is already under.
+            let floor_y = landing_floor_at(terrain, after.x, after.z, before.y, air_up);
+            // Up by its own speed, or onto a step it came over.
             assert!(
-                after.y <= before.y + vy.max(0.0) * dt + WALK_EPS,
+                after.y <= before.y + vy.max(0.0) * dt + WALK_EPS
+                    || (after.y - floor_y).abs() <= WALK_EPS,
                 "a body in the air rose past its own speed ({vy}), {}",
                 what()
             );
@@ -1560,19 +2131,46 @@ on {terrain:?}"
                     }
                 }
             }
+            // (Or one it began under, inside its outline, with no room for its
+            // head up there: a flight that ended in a step under a deck. Left
+            // under it the body is a step's height short of that top, not a
+            // hair: one stood on the top with an underside exactly its own
+            // height over it comes to rest the last digit of a number lower,
+            // and is on the top all the same; the fuzzer's find of 2026-12-24.)
+            let under_a_step =
+                body_floor_at(terrain, before.x, before.z, before.y, air_up) > floor_before;
+            let floor_y = if under_a_step && moved == 0.0 && after.y < floor_y - WALK_EPS {
+                floor_before
+            } else {
+                floor_y
+            };
+            let lands_on_a_top = floor_y > ground;
             if free_before {
                 assert!(
-                    obstacles.is_free_at(P2::of(after), BODY_RADIUS, Span::in_air(before.y)),
+                    obstacles.is_free_at(P2::of(after), BODY_RADIUS, span_before),
                     "a body in the air ended inside a solid, {}",
                     what()
                 );
+                // It goes no further than its step. (Down a face it meets it
+                // slides as far as the face goes.)
+                let step = RUN_SPEED * dt * run;
+                let reach = RUN_SPEED * dt;
+                let (x, z) = terrain.hold_to_plate(
+                    before,
+                    before.x + dir.x * reach,
+                    before.z + dir.z * reach,
+                );
+                let low = before.y + vy.min(0.0) * dt - fall::GRAVITY * dt * dt;
+                let meets_a_face =
+                    terrain.ground(x, z) > low && !fall::is_floor(terrain.gradient(x, z));
+                assert!(
+                    meets_a_face || moved <= step * PIECE_STRETCH + 0.01,
+                    "a body in the air went {moved} m on a step of {step}, {}",
+                    what()
+                );
             }
-            // The floor it could come down on there: the ground, or a top no
-            // higher than its feet were; never one it is already under.
-            let floor_y = floor_at(terrain, after.x, after.z, before.y, 0.0);
-            let lands_on_a_top = floor_y > ground;
             assert!(
-                after.y >= floor_y - WALK_EPS,
+                after.y >= floor_y - WALK_EPS || !(free_before || self.had_room),
                 "a body in the air fell through the floor under it ({floor_y}), {}",
                 what()
             );
@@ -1777,8 +2375,9 @@ on {terrain:?}"
                 if step == 0.0 {
                     assert!(moved == 0.0, "a body moved on no input, {}", what());
                 }
+                let feet = before.y.max(after.y);
                 assert!(
-                    obstacles.is_free_at(P2::of(after), BODY_RADIUS, Span::on_foot(before.y)),
+                    obstacles.is_free_at(P2::of(after), BODY_RADIUS, Span::on_foot(feet)),
                     "a body walked into a solid, {}",
                     what()
                 );
@@ -1814,9 +2413,14 @@ on {terrain:?}"
                 // floating height, and not lifted to it, but for what a
                 // river's surface rose over the step (wading up a river into
                 // deeper water floats the body under the higher surface
-                // there, never over it).
+                // there, never over it), or as near it as an underside over it
+                // lets its head.
+                let held_under = after.y < float_there
+                    && bases_over_its_rim(terrain, after.x, after.z)
+                        .iter()
+                        .any(|b| (b - BODY_HEIGHT - after.y).abs() <= WALK_EPS);
                 assert!(
-                    (after.y - float_there).abs() <= WALK_EPS,
+                    (after.y - float_there).abs() <= WALK_EPS || held_under,
                     "a body on foot in swimming depth is not afloat ({float_there}), {}",
                     what()
                 );
@@ -1847,12 +2451,26 @@ on {terrain:?}"
                 self.report.waded_in += 1;
             } else {
                 // It stands on its footing there: the ground, or a top no
-                // more than a step over its feet.
-                let footing = floor_at(terrain, after.x, after.z, before.y, STEP);
+                // more than a step over its feet, and one it rests on (a
+                // footing it would be let down from in the next tick is none:
+                // the body has left the ground instead, above).
+                // (One with no room for its head up there keeps to the floor it
+                // stood on; one that had no room at all was put somewhere, on
+                // some footing.)
+                let footing = landing_floor_at(terrain, after.x, after.z, before.y, STEP);
+                let head_held = moved == 0.0
+                    && (after.y - floor_before).abs() <= WALK_EPS
+                    && bases_over_its_rim(terrain, after.x, after.z)
+                        .iter()
+                        .any(|b| (before.y..footing).contains(&(b - BODY_HEIGHT + WALK_EPS)));
+                let put = !free_before && on_a_top(terrain, after.x, after.z, after.y);
+                let footing = if head_held || put { after.y } else { footing };
                 let onto_a_top = footing > ground;
-                let off_a_top = on_a_top(terrain, before.x, before.z, before.y);
+                let off_a_top =
+                    on_a_top(terrain, before.x, before.z, before.y) || floor_before > ground_before;
                 assert!(
-                    (after.y - footing).abs() <= WALK_EPS,
+                    (after.y - footing).abs() <= WALK_EPS
+                        || (!free_before && (after.y - ground).abs() <= WALK_EPS),
                     "a body on foot is not standing on its footing ({footing}), {}",
                     what()
                 );
@@ -1860,7 +2478,7 @@ on {terrain:?}"
                 // it, a placement and not a step (a GM's flight ended in a
                 // step's footprint, under a deck over the step).
                 let on_its_footing =
-                    (before.y - floor_at(terrain, before.x, before.z, before.y, STEP)).abs()
+                    (before.y - body_floor_at(terrain, before.x, before.z, before.y, STEP)).abs()
                         <= WALK_EPS;
                 if after.y > before.y && free_before && on_its_footing {
                     // A step up a slope or onto a top never puts the head
@@ -1926,9 +2544,60 @@ on {terrain:?}"
                 self.report.refused += 1;
             }
         }
+        let on_foot = !dead
+            && flight_before.is_none()
+            && !self.conn.vertical.airborne
+            && float_after.is_none_or(|float| after.y > float + WALK_EPS);
         if !self.conn.vertical.airborne && on_a_top(terrain, after.x, after.z, after.y) {
             self.report.on_top += 1;
+        } else if on_foot && after.y > ground + ON_TOP {
+            self.report.held_by_its_rim += 1;
         }
+        // In the water, or wading in, its head never comes up into what hung over
+        // it (on foot and in the air, above).
+        if free_before && (swim_from.is_some() || self.conn.swimming) {
+            let into = solids_now(terrain).into_iter().find(|p| {
+                p.flags & FLAG_WALK != 0
+                    && p.base >= before.y + BODY_HEIGHT
+                    && after.y + BODY_HEIGHT > p.base + WALK_EPS
+                    && rim_over(&p.corners, after.x, after.z, BODY_RADIUS)
+            });
+            assert!(
+                into.is_none(),
+                "a body in the water put its head into the underside of {into:?}, {}",
+                what()
+            );
+        }
+        // Whatever it came to, on foot or through the air, it has room there,
+        // or gets it by a push off what its rim is over.
+        if free_before && swim_from.is_none() && (on_foot || self.conn.vertical.airborne) {
+            let floor_after = body_floor_at(terrain, after.x, after.z, after.y, ON_TOP);
+            let span_after = if on_foot {
+                Span::on_foot(after.y)
+            } else {
+                Span::over_floor(after.y, floor_after)
+            };
+            assert!(
+                obstacles
+                    .room_at(P2::of(after), BODY_RADIUS, span_after)
+                    .is_some(),
+                "a body came to where it has no room, {}",
+                what()
+            );
+        }
+        // (Asked as a body on foot, the least that is ever in its way. At the
+        // plate's edge the edge holds a body too, and what stands across it
+        // can leave it nowhere to go; off the plate nothing is held.)
+        self.had_room = !dead
+            && flight_before.is_none()
+            && (self.had_room
+                || obstacles.is_free_at(P2::of(after), BODY_RADIUS, Span::on_foot(after.y)))
+            && [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
+                .iter()
+                .all(|(dx, dz)| {
+                    let width = 2.0 * BODY_RADIUS + 0.02;
+                    terrain.on_plate(after.x + dx * width, after.z + dz * width)
+                });
         if bases_over(terrain, after.x, after.z)
             .iter()
             .any(|b| *b > after.y + 0.5)
@@ -1990,6 +2659,7 @@ on {terrain:?}"
             self.conn.death_processed = true;
         }
         self.tick += 1;
+        self.door_moved = false;
     }
 }
 
@@ -2003,7 +2673,12 @@ fn play(u: &mut arbitrary::Unstructured, walk: &mut Walk) -> arbitrary::Result<(
             walk.conn.death_processed = false;
             walk.place(x, z);
         }
-        match u.int_in_range(0..=19u8)? {
+        match u.int_in_range(0..=21u8)? {
+            // A door is worked, by whoever.
+            20 | 21 => {
+                walk.work_door(u.int_in_range(0..=1u8)?.into());
+                walk.tick();
+            }
             // A run: the same Move for a while, as a held key sends it.
             0..=10 => {
                 let direction = draw_direction(u)?;
@@ -2076,6 +2751,23 @@ fn play(u: &mut arbitrary::Unstructured, walk: &mut Walk) -> arbitrary::Result<(
     Ok(())
 }
 
+/// Hops about the small place `at`: a jump or none, and a direction held until
+/// the body is down again or a while longer. Gone from there, it is put back.
+fn hop_about(u: &mut arbitrary::Unstructured, walk: &mut Walk, at: Vec3f) -> arbitrary::Result<()> {
+    for _ in 0..u.int_in_range(4..=16u8)? {
+        if walk.conn.pos.distance_to(at) > 2.0 && !walk.conn.death_processed {
+            walk.place_at(at);
+        }
+        let direction = draw_direction(u)?;
+        let jumps = u.ratio(3u8, 4u8)?;
+        for k in 0..u.int_in_range(2..=18u8)? {
+            walk.send_move(direction, (0.0, jumps && k == 0), true);
+            walk.tick();
+        }
+    }
+    Ok(())
+}
+
 /// A walk built from `data` and played to its end (the fuzz entry). An input
 /// the builder cannot finish a step from just ends there.
 pub fn walk(data: &[u8]) -> WalkReport {
@@ -2083,7 +2775,16 @@ pub fn walk(data: &[u8]) -> WalkReport {
     let Ok(terrain) = draw_ground(&mut input) else {
         return WalkReport::default();
     };
-    let Ok((x, z)) = draw_start(&mut input, &terrain) else {
+    let Ok(terrain) = with_doors(&mut input, &terrain) else {
+        return WalkReport::default();
+    };
+    let Ok((terrain, on_it)) = with_close_quarters(&mut input, &terrain) else {
+        return WalkReport::default();
+    };
+    let Ok(start) = draw_start(&mut input, &terrain) else {
+        return WalkReport::default();
+    };
+    let Ok((x, z)) = draw_start_at_a_door(&mut input, &terrain, start) else {
         return WalkReport::default();
     };
     let Ok(skill) = input.choose(&[0i32, 0, 60, 200]).copied() else {
@@ -2120,10 +2821,23 @@ pub fn walk(data: &[u8]) -> WalkReport {
         air,
         drown_step: 0,
         drown_clock: 0.0,
+        had_room: false,
+        told: std::env::var_os("PD_SOAK_WALK_HEX").is_some(),
+        door_moved: false,
+        looked_from: None,
         report: WalkReport::default(),
     };
-    walk.place(x, z);
-    let _ = play(&mut input, &mut walk);
+    let hopped = match on_it {
+        Some(at) => {
+            walk.place_at(at);
+            hop_about(&mut input, &mut walk, at)
+        }
+        None => {
+            walk.place(x, z);
+            Ok(())
+        }
+    };
+    let _ = hopped.and_then(|()| play(&mut input, &mut walk));
     walk.report
 }
 
@@ -2187,6 +2901,8 @@ pub(crate) fn spawn() -> crate::db::CharacterSpawn {
 #[cfg(test)]
 mod tests {
     use rand::{RngCore, SeedableRng};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     /// Whole UTF-8 characters, one to four bytes each, for the byte streams
     /// below: `arbitrary` keeps only the valid UTF-8 at the start of a
@@ -2252,6 +2968,162 @@ mod tests {
         );
     }
 
+    /// Walks the coverage-guided fuzzer found breaking a rule, each played
+    /// again in every `cargo test` once its fault was fixed.
+    #[test]
+    fn the_walks_the_fuzzer_found_keep_the_rules() {
+        // The first: down a slope with its rim over a block it could step
+        // onto, another close on its other side: where the first came to stand
+        // less than a millimetre more than a step over the ground, the body was
+        // let down beside it and had no room there (2026-12-23).
+        // The second: a GM's flight ended inside a low block, under a lintel
+        // exactly a body's height over the block's top. The server stood the
+        // body on the top, the last digit of a number lower than the top (its
+        // head stopped at the lintel), and the soak took it for a body left
+        // under the block. The fault was the soak's (2026-12-24).
+        // The third broke no rule there was: a GM's flight ended on a stair
+        // in a doorway, inside a block's column, where the only place to put
+        // the body lay off the plate, so it was held where it stood. The
+        // server looked for a way out again on every tick it stood there,
+        // 3 ms of each, and the fuzzer wrote the walk down as a slow one
+        // (2026-12-24).
+        // The fourth: falling past the side of a stair, hard against a block
+        // on its other side. The push off the tread it grazed went a little
+        // into the block, four rounds of pushing ended a third of a
+        // millimetre short of free, and the body, told it had no room to go
+        // on down, landed on the edge of a tread it could not rest on
+        // (2026-12-24).
+        // The fifth is the same on foot: off the edge of a stack of crates at
+        // the plate's edge, where the push off the one top over its feet led
+        // off the plate. No room on the way to the ground, so its footing was
+        // a top a hand lower, under its rim; from there the tops beside it
+        // pushed it clear along the edge, and the next tick let it down
+        // (2026-12-24).
+        // The sixth broke the soak's own rule and none of the game's: a body
+        // put down inside a block (nowhere near would do for a placement) was
+        // found a way out by its first step, a pace and a half off; it died,
+        // was put down on the same spot, and was found the same way out
+        // again, as it should be. The soak took the second search for one
+        // made twice from a spot the first had left the body on (2026-12-24).
+        // The seventh was the soak's too: a body buried in a stair under a low
+        // deck (a GM flung where it stood in the flight's side) fell to the
+        // tread under its rim that the server's rule gives it, and came to
+        // rest there, free. The soak's copy of the rule asked of a body with
+        // room where it is what the server asks only of one a push moves
+        // (room for its head on the top it would step onto), so it held the
+        // body up a tread higher, on a tread the server lets it down from
+        // (2026-12-24).
+        const FOUND: [&[u8]; 7] = [
+            &[
+                0xc6, 0xc6, 0x7e, 0x10, 0xf2, 0x00, 0x99, 0x21, 0x00, 0x9b, 0x89, 0x00, 0x00, 0x00,
+                0x31, 0xff, 0x21, 0x9d, 0xb1, 0xb1, 0x67, 0x69, 0x76, 0x65, 0x20, 0xce, 0x45, 0x2b,
+                0xc6, 0x7d, 0xfe, 0x3d, 0x36, 0xe9, 0xe9, 0xe9, 0xe9, 0xe9, 0xb1, 0xb1, 0xb1, 0xb1,
+                0xe9, 0xe9, 0xe9, 0xe9, 0xe9, 0x9d, 0x9d, 0x63, 0x62, 0x62, 0x62, 0x9d, 0x9d, 0x9d,
+                0x9d, 0x9d, 0x9d, 0x9d, 0x9d, 0x9d, 0xed, 0xed, 0x46, 0x23, 0xc5, 0xe3, 0x21, 0x84,
+                0x23, 0xa5, 0x4d, 0x00, 0x00, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+                0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+                0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+                0x00, 0x00, 0x00, 0x5a, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0xed, 0x08, 0x08,
+                0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+                0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+                0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+                0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x00, 0x00, 0x08, 0x9d, 0x9d,
+                0x9d, 0x9d, 0xb1, 0xb1, 0x67, 0x69, 0x76, 0x65, 0x20, 0xce, 0x45, 0x4b,
+            ],
+            &[
+                0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xc5, 0x00, 0x16, 0x21, 0x84, 0x23,
+                0xff, 0x00, 0x00, 0xc5, 0x00, 0x16, 0x00, 0x84, 0xff, 0xca, 0x00, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xee, 0x00, 0x00, 0x1b, 0xff, 0xff, 0x1a, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfd, 0x00, 0xd4, 0x00, 0x42, 0x23, 0xc5,
+                0xe3, 0x21, 0x84, 0x32, 0x23, 0xff, 0x06, 0x00, 0xc5, 0x00, 0x16, 0x00, 0x86, 0xff,
+                0x00, 0x00, 0x00, 0x00, 0x46, 0x23, 0xc5, 0xe3, 0x21, 0x55, 0x27, 0x00, 0x00, 0x41,
+                0x00, 0x04, 0x00, 0xff, 0xff, 0xff, 0x1a, 0xff, 0xff, 0xff, 0x1e, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x86, 0xff, 0x00, 0x23, 0x00, 0xc5, 0x46, 0x00,
+                0xe3, 0x00, 0x21, 0x55, 0x27, 0x01, 0x00, 0x41, 0x00, 0x04, 0x00, 0xff, 0xff, 0xff,
+                0x1a, 0xff, 0xff, 0xff, 0x1e, 0xff, 0xff, 0x24, 0xff, 0xff, 0xff, 0x00, 0xff, 0x01,
+                0x00, 0x00, 0x1b, 0xff, 0xff, 0x1a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x66, 0x6c, 0x79, 0x20, 0x20, 0xff, 0xff,
+                0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x21, 0x55, 0x0a, 0x00, 0x20, 0xfe,
+            ],
+            &[
+                0x00, 0x2b, 0x4a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0xff, 0xff, 0x19, 0x19,
+                0x19, 0x19, 0xfb, 0xfb, 0xfb, 0xfb, 0x04, 0x00, 0x30, 0x24, 0xff, 0x01, 0x00, 0x4d,
+                0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x4d, 0x00, 0x66, 0xf6, 0x7b, 0x00, 0x04, 0x01,
+                0x08, 0x2a, 0x0b, 0x66, 0x6c, 0x79, 0x20, 0x30, 0x55, 0x0a, 0xff, 0xbf, 0xff, 0x00,
+                0x00, 0x60, 0xad, 0x00, 0xff, 0x4a, 0x08, 0x2a, 0x0b, 0xff, 0xcf, 0x68, 0xaa, 0xae,
+                0xbf, 0x55, 0xff, 0xff, 0xff, 0x68, 0x99, 0x99, 0x99, 0x99, 0x99, 0xb1, 0xb1, 0xb1,
+                0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x02, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0xb1, 0x31, 0xb1, 0xb1, 0xb1, 0xb1,
+                0xb1, 0xb1, 0xb1, 0xb1, 0xe4, 0xbf, 0xff, 0x00, 0xb0, 0xb0, 0xb0, 0x30, 0x23, 0x19,
+                0x92, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0x32, 0xff, 0x21, 0x95, 0x23, 0x7a,
+                0x05, 0x9a, 0x18, 0x99, 0x99, 0x89, 0xad, 0x00, 0xff, 0x95, 0x9a, 0x23, 0x7a, 0x05,
+                0x9a, 0x18, 0x99, 0x99, 0x09, 0x00, 0xff, 0xb9, 0xfc, 0xca, 0x07, 0x6f, 0x32, 0x32,
+                0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0xca, 0x00, 0x27, 0x09, 0xbf,
+                0xee, 0x14, 0xf7, 0xe2, 0x7f, 0x00, 0x02, 0x01, 0x00, 0x00, 0x06, 0xff, 0xfd, 0xfd,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x05, 0x85, 0x85,
+                0x00, 0x74, 0x74, 0xff, 0xff, 0xff, 0x52, 0x3a, 0x68, 0x68, 0x68, 0x2a, 0x68, 0xc6,
+                0xc6,
+            ],
+            &[
+                0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0x00, 0x80, 0xee, 0x00, 0x00, 0x1b, 0xff, 0xff,
+                0x1a, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0xd4, 0xff, 0x3f, 0x31, 0xb2, 0xb1,
+                0xe9, 0xe9, 0xff, 0x00, 0x42, 0x23, 0x6c, 0x6c, 0x30, 0x00, 0x00, 0x00, 0x97, 0x49,
+                0xc8, 0x49, 0x3a, 0x49, 0x49, 0x5d, 0xb1, 0x49, 0x49, 0x49, 0xec, 0x49, 0xfc, 0x49,
+                0x00, 0x00, 0x00, 0x80, 0x49, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+                0xc5, 0xc4, 0xc5, 0xc5, 0x00, 0x00, 0x00, 0x80, 0x49, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+                0xaa, 0xaa, 0xaa, 0xaa, 0xc5, 0xc4, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5,
+                0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xc5, 0xff, 0xff, 0xff, 0xff, 0xc5, 0xc5, 0xc5,
+                0xc5, 0xc5, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xfd, 0xff,
+                0x5d, 0x01, 0xd0, 0x03, 0x00, 0xff, 0x6c, 0xff, 0xff, 0x7a, 0x6c, 0x6c,
+            ],
+            &[
+                0x00, 0x25, 0xd5, 0x26, 0x8a, 0x00, 0x00, 0x00, 0xd7, 0x00, 0xa5, 0xd5, 0x26, 0x8a,
+                0x00, 0x7e, 0x00, 0x00, 0xd7, 0x00, 0x2b, 0x7f, 0x00, 0x3a, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0x04, 0x67, 0x65, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x93, 0xfb, 0x00,
+                0x67, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xfb, 0x01, 0x88, 0x00, 0x2b, 0x36, 0xed,
+                0x13, 0x10, 0xec, 0x5b, 0x12, 0x12, 0x12, 0xf7, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93,
+                0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0xff, 0xff, 0x93, 0x93, 0xff,
+                0x76, 0x69, 0xff, 0x12, 0x21, 0x00, 0x0c, 0x27, 0x21, 0x64, 0xb5, 0xe0, 0x9b, 0x6c,
+                0xff, 0x0c, 0x0c, 0x8c, 0x0c, 0x0c, 0x0c, 0xdf, 0xff, 0x4a, 0xfb, 0x04, 0xff, 0x98,
+                0x00, 0x65, 0xca, 0xca, 0xc0, 0xc0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x00, 0xca,
+                0x6f, 0x07, 0x66, 0x65, 0xc2, 0xf5, 0xc2, 0xc2, 0xc2,
+            ],
+            &[
+                0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0x00, 0x80, 0xc5, 0x00, 0x16, 0x99, 0x76, 0x65,
+                0x93, 0x20, 0x00, 0x16, 0x00, 0x28, 0x20, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0x00, 0x1b, 0xff, 0xff, 0x1a, 0xff, 0xff, 0xff, 0xa5, 0xff, 0xff, 0xff, 0xd4, 0x31,
+                0xff, 0xe9, 0xb1, 0x3f, 0xb2, 0xe9, 0xff, 0x00, 0x42, 0x23, 0x6c, 0x6c, 0x6c, 0x7a,
+                0x6c, 0x6c, 0x6c, 0x74, 0x7a, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x28, 0x20, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x1b, 0xff, 0xff, 0x1a, 0xff, 0xff, 0xff, 0xa5,
+                0xff, 0xff, 0xff, 0xd4, 0x31, 0xff, 0xe9, 0xb1, 0x3f, 0xb2, 0xe9, 0xff, 0x00, 0x42,
+                0x23, 0x6c, 0x6c, 0x6c, 0x7a, 0x6c, 0x6c, 0x6c, 0x74, 0x7a, 0x00, 0x00, 0x00, 0x2c,
+                0x00, 0x41, 0x01, 0x05, 0xe8, 0x00, 0x3f, 0xff, 0xed, 0xff, 0x00, 0x00, 0x00, 0x00,
+                0xab, 0x09, 0x67, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21,
+                0x21, 0x00, 0x00, 0x10, 0x2c, 0x21, 0x21,
+            ],
+            &[
+                0x00, 0x00, 0x00, 0xb7, 0x00, 0xff, 0xff, 0xff, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x0a,
+                0x67, 0xff, 0x65, 0x68, 0xff, 0x0d, 0xa8, 0x98, 0x21, 0x15, 0x0c, 0x21, 0x00, 0x22,
+                0x35, 0x0c, 0x21, 0x00, 0x01, 0x00, 0x2b, 0x41, 0x2b, 0x10, 0x2b, 0x41, 0x2b, 0x10,
+                0xff, 0xff, 0xdf, 0xff, 0xff, 0xff, 0x8b, 0x25, 0x8b, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x41, 0x2a, 0x2b, 0x10, 0x00,
+                0x8b, 0x00, 0x8b, 0x00, 0x8b, 0x00, 0x8b, 0x00, 0x8b, 0x00, 0xff, 0xff, 0xff, 0xff,
+                0xdf, 0xff, 0xff, 0xff, 0xff, 0x20, 0xff, 0x67, 0x65, 0x8b, 0x25, 0x8b, 0x41, 0x2b,
+                0x10, 0xf1, 0xff, 0xff, 0x8b, 0x00, 0x8b, 0x00, 0x8b, 0x00, 0xff, 0xff, 0xff, 0xff,
+                0xdf, 0xff, 0xff, 0xff, 0xff, 0x20, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x2c,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x60, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0x0f, 0x00, 0x00, 0x67, 0x65, 0x8b, 0x25, 0x8b, 0x00, 0x00, 0x0a, 0x67,
+                0xff, 0x65, 0x41, 0x2b, 0x10, 0xf1, 0xff, 0x68, 0xff, 0x0d, 0xa8, 0x98, 0x21,
+            ],
+        ];
+        for bytes in FOUND {
+            super::walk(bytes);
+        }
+    }
+
     /// The walk soak: four thousand random walks through the real movement
     /// step and the breath step after it (Moves of any direction through the
     /// handler, silences, flight, flings, deaths, dropped links, on small
@@ -2266,46 +3138,59 @@ mod tests {
     /// `cargo +nightly fuzz run walk`.
     #[test]
     fn random_walks_never_break_the_rules_of_where_a_body_may_be() {
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0x0050_445f_5741_4c4b);
-        let mut buf: Vec<u8> = Vec::with_capacity(1024);
-        let mut total = super::WalkReport::default();
         // More walks on request, the first four thousand the same ones:
         // `PD_SOAK_WALKS=150000 cargo test random_walks`.
         let walks = std::env::var("PD_SOAK_WALKS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map_or(4_000, |asked| asked.max(4_000));
-        for _ in 0..walks {
-            buf.clear();
-            buf.resize(96 + (rng.next_u32() as usize) % 600, 0);
-            rng.fill_bytes(&mut buf);
-            let report = super::walk(&buf);
-            total.ticks += report.ticks;
-            total.steps += report.steps;
-            total.refused += report.refused;
-            total.at_edge += report.at_edge;
-            total.beside_solid += report.beside_solid;
-            total.airborne += report.airborne;
-            total.hard_landings += report.hard_landings;
-            total.flown += report.flown;
-            total.dead += report.dead;
-            total.swum += report.swum;
-            total.under += report.under;
-            total.carried += report.carried;
-            total.waded_in += report.waded_in;
-            total.over_an_open_edge += report.over_an_open_edge;
-            total.climbed_out += report.climbed_out;
-            total.caught += report.caught;
-            total.drowned += report.drowned;
-            total.jumped += report.jumped;
-            total.on_top += report.on_top;
-            total.under_a_top += report.under_a_top;
+        // One walk again, as a failure below named it.
+        if let Ok(asked) = std::env::var("PD_SOAK_WALK_HEX") {
+            let byte = |at: usize| u8::from_str_radix(asked.get(at..at + 2)?, 16).ok();
+            let bytes: Vec<u8> = (0..asked.len()).step_by(2).map_while(byte).collect();
+            super::walk(&bytes);
+            return;
         }
+        // A share of them at a time, each share from a seed of its own, over
+        // the machine's cores (one such test at a time).
+        const SHARE: usize = 100;
+        let _one_at_a_time = crate::world::every_core();
+        let next = AtomicUsize::new(0);
+        let total = Mutex::new(super::WalkReport::default());
+        let cores = std::thread::available_parallelism().map_or(4, |c| c.get());
+        std::thread::scope(|scope| {
+            for _ in 0..cores {
+                scope.spawn(|| loop {
+                    let share = next.fetch_add(1, Ordering::Relaxed);
+                    if share * SHARE >= walks {
+                        break;
+                    }
+                    let seed = 0x0050_445f_5741_4c4b ^ ((share as u64) << 32);
+                    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+                    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+                    for _ in 0..SHARE {
+                        buf.clear();
+                        buf.resize(96 + (rng.next_u32() as usize) % 600, 0);
+                        rng.fill_bytes(&mut buf);
+                        let played = std::panic::catch_unwind(|| super::walk(&buf));
+                        let report = played.unwrap_or_else(|why| {
+                            let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+                            eprintln!("a walk failed; PD_SOAK_WALK_HEX={hex}");
+                            std::panic::resume_unwind(why)
+                        });
+                        *total.lock().expect("no walk panics") += report;
+                    }
+                });
+            }
+        });
+        let total = total.into_inner().expect("no walk panics");
+        println!("{total:?}");
         // The soak means nothing if the bodies stood still on flat ground:
         // it has to have walked, been refused, been held at an edge, been
         // turned by a solid, fallen, landed hard, flown and died, many times;
         // and swum, dived, waded in, climbed out, been caught by deep water
-        // and drowned; and jumped, stood on decks and gone under them.
+        // and drowned; and jumped, stood on decks and gone under them; and gone
+        // through doors, and been waited for by them.
         let enough = total.ticks > 500_000
             && total.steps > 120_000
             && total.refused > 10_000
@@ -2323,8 +3208,13 @@ mod tests {
             && total.caught > 1_000
             && total.drowned > 400
             && total.jumped > 2_000
-            && total.on_top > 5_000
-            && total.under_a_top > 2_000;
+            && total.on_top > 4_000
+            && total.under_a_top > 2_000
+            && total.doors_worked > 1_500
+            && total.doors_waited > 10
+            && total.in_a_doorway > 1_200
+            && total.held_by_its_rim > 1_000
+            && total.squeezed > 150;
         assert!(
             enough,
             "the walks did not go where the rules bite: {total:?}"

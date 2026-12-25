@@ -15,7 +15,7 @@
 
 use super::connection::Vec3f;
 use super::flight_map::FlightMap;
-use super::obstacles::{Obstacles, Span, BODY_HEIGHT, BODY_RADIUS, P2, STEP_UP};
+use super::obstacles::{Obstacles, Span, BODY_HEIGHT, BODY_RADIUS, OVER_SLACK, P2, STEP_UP};
 use super::water::Waters;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -43,6 +43,9 @@ pub const LOS_HEIGHT: f32 = 1.2;
 /// How near its feet a standable top must be for a body to be standing on
 /// it (`Terrain::deck_at`), metres: rounding.
 pub const DECK_EPS: f32 = 0.02;
+/// How far under a top a body has come down past it (`body_floor`): the
+/// obstacle file's own millimetre, so no other top lies between.
+pub const PAST_A_TOP: f32 = 0.001;
 /// The longest piece `walks_to` takes along its line: a twentieth of the zone's
 /// 10 m cell, so no face is stepped over between two pieces.
 pub const WALK_PIECE: f32 = 0.5;
@@ -488,6 +491,102 @@ impl Terrain {
         }
     }
 
+    /// The floor of a player's body over `(x, z)`, its width counted: the lowest
+    /// it has room to come down to from `y`. That is `support`'s, under its
+    /// middle, or a higher top its rim is over where it does not fit beside it:
+    /// between two crates half a body apart there is no floor for it, so it runs
+    /// from one to the other, and a jump comes down on them. `has_room` is asked
+    /// from each height where a top near it comes into its way to the next, and a
+    /// top within a step of the floor asked for is in nobody's way there. And it
+    /// has room standing there, asked as the next tick will ask it (`Span::on_foot`):
+    /// on its way down a top a hair more than a step over the floor is no wall
+    /// to it (`Span::over_floor`'s slack), on its feet there it is one. Where the
+    /// body has room to come down to none of them, the highest.
+    ///
+    /// So a body has room wherever a tick brings it. Let down into a place with
+    /// none, it was next moved by the search for a buried body, which put one
+    /// that had jumped on a stair out in the street, through the wall of the
+    /// house (2026-12-23).
+    pub fn body_floor(&self, x: f32, z: f32, y: f32, up: f32) -> f32 {
+        let floor = self.support(x, z, y, up);
+        let p = P2::new(x, z);
+        let over = floor + STEP_UP;
+        let rim = self.obstacles.rim_tops(p, BODY_RADIUS, over, y + up);
+        let Some(&highest) = rim.first() else {
+            return floor;
+        };
+        // What a push could bring it against stands within a body's width.
+        let in_its_way = self
+            .obstacles
+            .rim_tops(p, 2.0 * BODY_RADIUS, over, y + OVER_SLACK);
+        let comes_down_to = |to: f32| {
+            // From its own height, then from just past each top, as far as the
+            // next; and on its feet at the end of it.
+            let mut from = y.max(to);
+            in_its_way
+                .iter()
+                .copied()
+                .take_while(|&top| top > to + STEP_UP)
+                .chain(std::iter::once(to))
+                .all(|next| {
+                    let room = self.has_room(p, Span::over_floor(from, to), next, to);
+                    from = next - PAST_A_TOP;
+                    room
+                })
+                && self.has_room(p, Span::on_foot(to), to, to)
+        };
+        std::iter::once(floor)
+            .chain(rim.iter().rev().copied())
+            .find(|&to| comes_down_to(to))
+            .unwrap_or(highest)
+    }
+
+    /// The floor a body over `(x, z)` with its feet at `y` comes to, in the air
+    /// or by a step (`body_floor`), which is one it rests on: a top the standing
+    /// rule would let it down from in its next tick (`body_floor`, asked from
+    /// that top) is no landing and no footing, and it goes on past it to where
+    /// it would be let down to.
+    ///
+    /// The two can differ: on its way down a body headed for the ground is
+    /// stopped by the side of a top that one headed for a tread just under it
+    /// steps over, so the tread is where it comes to; standing on the tread it
+    /// has that top a step over its feet, no wall, and room to come down.
+    /// (Falling past the side of a stair, hard against a block, a body landed
+    /// on the edge of a tread for one tick and dropped the last metre in the
+    /// next: one fall counted as two, and a body at rest where nothing rests.
+    /// And stepping off a stack of crates, one was set down a hand lower on a
+    /// top under its rim, to be let down from it a tick later. The fuzzer,
+    /// 2026-12-24, twice.)
+    pub fn landing_floor(&self, x: f32, z: f32, y: f32, up: f32) -> f32 {
+        let mut floor = self.body_floor(x, z, y, up);
+        // (Lower every time, and there are only so many tops under a rim.)
+        for _ in 0..crate::world::obstacles::PLACE_STEPS {
+            let rests_on = self.body_floor(x, z, floor, DECK_EPS);
+            if !(rests_on < floor - DECK_EPS) {
+                break;
+            }
+            floor = rests_on;
+        }
+        floor
+    }
+
+    /// Whether a body over `p` filling `span`, on its way to `floor`, has room as
+    /// far down as `next` among what stands there, or a push off what its rim is
+    /// over makes it some: on the plate, over ground no higher than that or a
+    /// step over the floor, and with room for its head there.
+    fn has_room(&self, p: P2, span: Span, next: f32, floor: f32) -> bool {
+        let room = self.obstacles.room_at(p, BODY_RADIUS, span);
+        room.is_some_and(|q| {
+            let at = |p: P2, y: f32| Vec3f { x: p.x, y, z: p.z };
+            let down = at(p, floor);
+            q == p
+                || (self.ground(q.x, q.z) <= next.max(floor + STEP_UP)
+                    && !self.leaves_plate(down, q.x, q.z)
+                    && !self
+                        .head_meets_underside(down, at(q, self.support(q.x, q.z, floor, STEP_UP))))
+        })
+    }
+
     /// `pos` on its floor (`support`).
     pub fn support_vec(&self, pos: Vec3f, up: f32) -> Vec3f {
         Vec3f {
@@ -503,6 +602,13 @@ impl Terrain {
     pub fn deck_at(&self, x: f32, z: f32, y: f32) -> Option<f32> {
         let top = self.obstacles.stand_top(P2::new(x, z), y + DECK_EPS)?;
         (top >= y - DECK_EPS && top > self.ground(x, z)).then_some(top)
+    }
+
+    /// Whether a body on foot at `at` stands on a solid's top, its middle over
+    /// it or its rim held up by it (`body_floor`), and not on the ground.
+    pub fn on_a_top(&self, at: Vec3f) -> bool {
+        let floor = self.body_floor(at.x, at.z, at.y, DECK_EPS);
+        floor >= at.y - DECK_EPS && floor > self.ground(at.x, at.z)
     }
 
     /// Whether a player may step from `from` to `to` in one tick: the rise
@@ -803,10 +909,10 @@ impl Terrain {
     /// plate's edge holds it either way. The result stands on its footing.
     pub fn foot_step(&self, from: Vec3f, dx: f32, dz: f32) -> Step {
         if !(dx.is_finite() && dz.is_finite()) {
-            return Step::taken(self.footing(from, from));
+            return Step::taken(self.body_footing(from, from));
         }
         let (x, z) = self.hold_to_plate(from, from.x + dx, from.z + dz);
-        let on_top = self.deck_at(from.x, from.z, from.y).is_some();
+        let on_top = self.on_a_top(from);
         let onto_top = self.top_within_step(from, x, z).is_some();
         if !(on_top || onto_top) {
             // Uphill the ground step is bent along the slope, so it can end
@@ -816,18 +922,18 @@ impl Terrain {
             // under the block's top).
             let step = self.player_step(from, dx, dz);
             return Step {
-                pos: self.footing(from, step.pos),
+                pos: self.body_footing(from, step.pos),
                 ..step
             };
         }
         let to = Vec3f { x, y: from.y, z };
         if !self.foot_step_ok(from, to) {
             return Step {
-                pos: self.footing(from, from),
+                pos: self.body_footing(from, from),
                 refused: true,
             };
         }
-        Step::taken(self.footing(from, to))
+        Step::taken(self.body_footing(from, to))
     }
 
     /// Whether a body on foot at `from` may stand at `to`'s XZ after a step:
@@ -839,7 +945,7 @@ impl Terrain {
         if self.top_within_step(from, to.x, to.z).is_some() {
             return true;
         }
-        if self.deck_at(from.x, from.z, from.y).is_some() {
+        if self.on_a_top(from) {
             let ground = self.ground(to.x, to.z);
             if !(ground.is_finite() && from.y.is_finite()) {
                 return false;
@@ -868,12 +974,31 @@ impl Terrain {
                 .is_some_and(|underside| to.y + BODY_HEIGHT > underside)
     }
 
+    /// How high a body at `at` that would rise to `want_y` comes: no higher than
+    /// its head has room for under what hangs over it.
+    pub fn rise_to(&self, at: Vec3f, want_y: f32) -> f32 {
+        self.obstacles
+            .ceiling(P2::of(at), BODY_RADIUS, at.y + BODY_HEIGHT)
+            .map_or(want_y, |under| want_y.min((under - BODY_HEIGHT).max(at.y)))
+    }
+
     /// `at`'s XZ on the footing a body on foot with its feet at `from.y`
     /// finds there (`support`, stepping up `STEP_UP`).
     pub fn footing(&self, from: Vec3f, at: Vec3f) -> Vec3f {
         Vec3f {
             x: at.x,
             y: self.support(at.x, at.z, from.y, STEP_UP),
+            z: at.z,
+        }
+    }
+
+    /// `footing` for a player's body: its width counted (`body_floor`), and a
+    /// floor it rests on (`landing_floor`). A step takes its footing as a fall
+    /// takes its landing.
+    pub fn body_footing(&self, from: Vec3f, at: Vec3f) -> Vec3f {
+        Vec3f {
+            x: at.x,
+            y: self.landing_floor(at.x, at.z, from.y, STEP_UP),
             z: at.z,
         }
     }
@@ -1916,5 +2041,128 @@ mod tests {
         // A body whose span the deck is already in meets it as a column,
         // which the resolve handles; it is no ceiling to it.
         assert!(!t.head_meets_underside(on(-0.7), on(-0.6)));
+    }
+
+    /// Flat ground at 0 with these standable blocks on it: x from, x to, z from,
+    /// z to, underside, top.
+    fn with_blocks(blocks: &[[f32; 6]]) -> Terrain {
+        use crate::world::obstacles::{Prism, FLAG_SIGHT, FLAG_STAND, FLAG_WALK};
+        let prisms: Vec<Prism> = blocks
+            .iter()
+            .map(|&[x0, x1, z0, z1, base, top]| Prism {
+                flags: FLAG_WALK | FLAG_SIGHT | FLAG_STAND,
+                ..Prism::rect(x0, z0, x1, z1, base, top)
+            })
+            .collect();
+        Terrain::flat(4, 10.0, 0.0)
+            .with_obstacles(Arc::new(Obstacles::from_prisms(&prisms).unwrap()))
+    }
+
+    /// The floor of a body: held up over a gap it does not fit in, whatever its
+    /// own height over it, and not over one it fits in or a low step beside it.
+    #[test]
+    fn a_gap_a_body_does_not_fit_in_is_no_floor_for_it() {
+        let gap = |width: f32, low: f32, high: f32| {
+            with_blocks(&[
+                [-2.0, 0.0, -2.0, 2.0, -1.0, low],
+                [width, 5.0, -2.0, 2.0, -1.0, high],
+            ])
+        };
+        let t = gap(0.5, 0.9, 0.9);
+        for feet in [0.9, 1.7, 30.0] {
+            assert_eq!(t.body_floor(0.25, 0.0, feet, 0.0), 0.9, "from {feet} m up");
+        }
+        // Under their tops already, what is over its feet holds nothing up.
+        assert_eq!(t.body_floor(0.25, 0.0, 0.4, 0.0), 0.0);
+        // 0.8 m wide it goes down, off whichever its rim is over by a push.
+        assert_eq!(gap(0.81, 0.9, 0.9).body_floor(0.1, 0.0, 0.9, 0.0), 0.0);
+        // Steps, no higher than one over the ground between them.
+        assert_eq!(
+            gap(0.5, 0.45, 0.45).body_floor(0.25, 0.0, 0.45, STEP_UP),
+            0.0
+        );
+        // Between a low one and a high one it is as on the low one, whichever it
+        // comes from: a step down off the high one, or a fall.
+        for high in [0.9, 1.5] {
+            let t = gap(0.5, 0.6, high);
+            for feet in [0.6, high] {
+                let floor = t.body_floor(0.25, 0.0, feet, STEP_UP);
+                assert_eq!(floor, 0.6, "from {feet} by a high one of {high}");
+            }
+        }
+        // And at the plate's edge, where the push would take it off the plate.
+        let t = with_blocks(&[[17.0, 19.8, -2.0, 2.0, -1.0, 0.9]]);
+        assert_eq!(t.body_floor(19.9, 0.0, 0.9, 0.0), 0.9);
+        assert_eq!(t.body_floor(16.9, 0.0, 0.9, 0.0), 0.0);
+    }
+
+    /// The walk soak's find (2026-12-23): off a high top by a push there is room,
+    /// until the body is down beside a lower one its rim was never over. It is
+    /// held up on the high one, or it would be let down to where it does not fit.
+    #[test]
+    fn a_body_is_held_up_where_a_push_brings_it_against_a_lower_top() {
+        let t = with_blocks(&[
+            [-2.0, 0.0, -2.0, 2.0, -1.0, 1.5],
+            [0.7, 5.0, -2.0, 2.0, -1.0, 0.6],
+        ]);
+        assert_eq!(t.body_floor(0.2, 0.0, 1.5, 0.0), 1.5);
+        // With its middle over the low one it goes down to that.
+        assert_eq!(t.body_floor(0.75, 0.0, 1.5, 0.0), 0.6);
+    }
+
+    /// The doors-shut proof's find (2026-12-23): a body on a stair's rail under a
+    /// low ceiling, the next piece of the rail a little higher. There is no room
+    /// over that one, but the body is under it already: beside the rail it comes
+    /// down. (Held up by it, there was no way off the rail at all.)
+    #[test]
+    fn a_top_over_a_bodys_feet_holds_nothing_up_when_it_can_come_down_from_there() {
+        let t = with_blocks(&[
+            [0.0, 0.07, -2.0, 0.1, 0.0, 1.0],
+            [0.0, 0.07, 0.1, 2.0, 0.0, 1.167],
+            [-3.0, 3.0, -3.0, 3.0, 3.11, 3.3],
+        ]);
+        assert_eq!(t.body_floor(0.03, 0.0, 1.0, STEP_UP), 1.0);
+        assert_eq!(t.body_floor(-0.25, 0.0, 1.0, STEP_UP), 0.0);
+    }
+
+    /// The walk fuzzer's find (2026-12-23): a body walking down a slope with its
+    /// rim over a top it could step onto, a wall close on its other side. Where
+    /// the top came to stand a hair more than a step over the ground (less than
+    /// `OVER_SLACK` more), it was no wall to the body on its way down and one to
+    /// the body standing there, which then had no room. It is held up on the top.
+    #[test]
+    fn a_top_a_hair_over_a_step_holds_up_a_body_that_has_no_room_beside_it() {
+        use crate::world::obstacles::BODY_RADIUS;
+        let hair = STEP_UP + 0.0003;
+        let slot = with_blocks(&[
+            [-2.0, 0.0, -2.0, 2.0, -1.0, hair],
+            [0.7, 5.0, -2.0, 2.0, -1.0, 0.65],
+        ]);
+        // Its feet a centimetre over the ground, as a step down a slope leaves
+        // them: there the top is within a step, and the body is free.
+        let at = P2::new(0.3, 0.0);
+        assert!(slot
+            .obstacles()
+            .is_free_at(at, BODY_RADIUS, Span::on_foot(0.01)));
+        let floor = slot.body_floor(at.x, at.z, 0.01, STEP_UP);
+        assert_eq!(floor, hair);
+        let stands = |t: &Terrain, floor: f32| {
+            t.obstacles()
+                .room_at(at, BODY_RADIUS, Span::on_foot(floor))
+                .is_some()
+        };
+        assert!(stands(&slot, floor));
+        assert!(!stands(&slot, 0.0), "the slot is one it does not fit in");
+        // With nothing on its other side a push makes it room: it comes down.
+        let open = with_blocks(&[[-2.0, 0.0, -2.0, 2.0, -1.0, hair]]);
+        assert_eq!(open.body_floor(at.x, at.z, 0.01, STEP_UP), 0.0);
+        assert!(stands(&open, 0.0));
+        // And a top no more than a step over the ground is in nobody's way.
+        let step = with_blocks(&[
+            [-2.0, 0.0, -2.0, 2.0, -1.0, STEP_UP],
+            [0.7, 5.0, -2.0, 2.0, -1.0, 0.65],
+        ]);
+        assert_eq!(step.body_floor(at.x, at.z, 0.01, STEP_UP), 0.0);
+        assert!(stands(&step, 0.0));
     }
 }

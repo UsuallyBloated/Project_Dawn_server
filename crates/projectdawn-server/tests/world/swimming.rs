@@ -176,6 +176,22 @@ async fn diver(h: &Harness, name: &str, gm: bool) -> (WorldClient, i64, String) 
     )
 }
 
+/// The same diver put `y` high in the water before it enters the world.
+async fn diver_at(h: &Harness, name: &str, y: f32) -> (WorldClient, i64, String) {
+    let user = format!("u{name}");
+    let (session, char_id, stale) =
+        provision_client(&h.auth_url, &user, name, "Human", "Warrior").await;
+    seed_position(&h.db_url, char_id, MID_X, Z).await;
+    seed_height(&h.db_url, char_id, y).await;
+    drop(stale);
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    (
+        WorldClient::start(token, &session, char_id).await,
+        char_id,
+        session,
+    )
+}
+
 /// The next system message that matches, kept alive with heartbeats over a wait longer
 /// than the server's heartbeat timeout.
 async fn wait_alive(
@@ -344,16 +360,13 @@ async fn a_body_that_dies_afloat_leaves_its_corpse_on_the_bed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_that_leaves_under_water_comes_back_as_it_left() {
     let h = start_with_terrain(lake()).await;
-    let (mut c, char_id, session) = diver(&h, "Leava", false).await;
-    let mut seq: u32 = 1;
-    // Up a metre and a half from the bed: neither the bed nor the surface. A stroke
-    // goes on for as long as it is the latest Move (half a second), so the last Moves
-    // ask for nothing and the body stops where the fifteen took it. (Left to run on,
-    // eighteen strokes and that half second came to 2.7 to 2.9 m at a swimmer's
-    // slowest pace, on the far edge of what is asked below: the test passed or
-    // failed by which tick its last Move fell in.)
-    steer(&mut c, &mut seq, v(0.0, 1.0, 0.0), 15).await;
-    steer(&mut c, &mut seq, v(0.0, 0.0, 0.0), 2).await;
+    // Put a metre and a half up from the bed before it enters the world, neither on the
+    // bed nor at the surface: a login over water holds the saved height between the two.
+    // (It swam up there, by so many strokes, then by a few at a time by where it was.
+    // A stroke goes on for as long as it is the latest Move, and on a busy machine the
+    // moves come slower than the server's ticks: either way it was carried out over the
+    // top now and then, and the test failed by the clock. Nothing here goes by it now.)
+    let (mut c, char_id, session) = diver_at(&h, "Leava", BED + 1.5).await;
     let depth = own_position_now(&mut c, char_id).await;
     assert!(
         depth.y > BED + 1.0 && depth.y < LEVEL - FLOAT_DRAFT - 1.0,

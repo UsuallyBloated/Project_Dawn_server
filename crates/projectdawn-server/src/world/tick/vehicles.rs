@@ -1561,6 +1561,7 @@ mod tests {
                     faction: None,
                     alignment: None,
                     faction_hit: None,
+                    opens_doors: None,
                 },
                 now,
             )

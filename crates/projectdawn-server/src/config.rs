@@ -77,7 +77,11 @@ use std::env;
 /// client draws the old hills, roads, rivers and camps where this server has
 /// other ground altogether: it would walk through the air and into cliffs.
 ///
-/// 0.11.0: vehicles (PD_W0035). A client before it has no vehicle in it: it
+/// 0.11.0: Coldrun's insides and its doors (2026-12-22, `PD_W0035`). A 0.10.0
+/// client draws shut shells where this server has rooms, floors and stairs,
+/// and has no way to open a door.
+///
+/// 0.12.0: vehicles (`PD_W0036`). A client before it has no vehicle in it: it
 /// would draw a rider standing in the air, and its wire layer reads the breath
 /// message as the old one.
 ///
@@ -85,7 +89,7 @@ use std::env;
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.11.0";
+pub const MIN_CLIENT_VERSION: &str = "0.12.0";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -444,16 +448,27 @@ mod tests {
         assert!(!v("0.9.4").at_least(&compiled), "0.9.4 would still log in");
     }
 
-    /// The last build without vehicles says 0.10.0: it would log in and draw a
-    /// rider standing in the air. (0.11.0 is above 0.9.4: the parts are
-    /// numbers, not text.)
+    /// The last build without doors says 0.10.0: it would stand before a door
+    /// it cannot open and walk up stairs it does not draw.
     #[test]
-    fn the_compiled_minimum_is_above_the_last_build_without_vehicles() {
+    fn the_compiled_minimum_is_above_the_last_build_without_doors() {
         let compiled = v(MIN_CLIENT_VERSION);
         assert!(compiled.at_least(&v("0.11.0")), "{compiled}");
         assert!(
             !v("0.10.0").at_least(&compiled),
             "0.10.0 would still log in"
+        );
+    }
+
+    /// The last build without vehicles says 0.11.0: it would log in and draw a
+    /// rider standing in the air, and read the breath message as the old one.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_vehicles() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.12.0")), "{compiled}");
+        assert!(
+            !v("0.11.0").at_least(&compiled),
+            "0.11.0 would still log in"
         );
     }
 }

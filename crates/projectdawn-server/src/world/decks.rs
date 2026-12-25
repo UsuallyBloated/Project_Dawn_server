@@ -517,6 +517,7 @@ impl Deck {
             Span {
                 feet: y,
                 up: (vertical.from_y + STEP_UP - y).max(0.0),
+                ..Span::in_air(y)
             }
         } else {
             Span::in_air(y)

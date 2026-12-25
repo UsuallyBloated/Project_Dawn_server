@@ -49,6 +49,7 @@ mod camp;
 mod casting;
 mod cooldown_ledger;
 mod death_sweep;
+mod doors;
 mod enemy_ai;
 mod fanout;
 mod grouping;
@@ -226,7 +227,14 @@ pub async fn run(
         seas = %terrain.waters().describe_seas(),
         "water"
     );
-    let terrain = Arc::new((*terrain).clone().with_obstacles(obstacles));
+    // A copy of the obstacles, not the shared one: which doors stand open is
+    // this world's own (`obstacles.rs`, `DoorSwitches`), and every door is
+    // shut when a world starts.
+    let terrain = Arc::new(
+        (*terrain)
+            .clone()
+            .with_obstacles(Arc::new((*obstacles).clone())),
+    );
     // Wandering wildlife (world/roam.rs): the roam map is the ground an
     // animal may stand on, flooded once from the settlements over this
     // server's own terrain. With `Config::roamers`
@@ -349,6 +357,7 @@ pub async fn run(
         roam_map,
         air_ledger: breath::AirLedger::new(),
         vehicles: HashMap::new(),
+        open_since: HashMap::new(),
         cooldown_ledger: cooldown_ledger::CooldownLedger::new(),
     };
 
@@ -486,6 +495,8 @@ pub async fn run(
 
         looting::expire_bags_and_corpses(&mut world, &mut q, now, &in_world_recipients_now).await;
 
+        doors::run_doors(&mut world, &mut q, now, &in_world_recipients_now);
+
         vehicles::run_vehicles(&mut world, now, dt, &in_world_recipients_now);
 
         movement::run_movement(&mut world, &mut q, now, dt, &in_world_recipients_now);
@@ -521,9 +532,16 @@ mod clock_tests {
 
     /// Twenty ticks a second, whatever the machine's timers round to: forty
     /// ticks take two seconds. (Counted from each late wake-up, they took two
-    /// and a half on Windows.)
+    /// and a half on Windows.) Timed while no test works every core
+    /// (`world::every_core`): the clock skips the ticks a late wake-up ran
+    /// past, as it should, and a test starved of its core is woken late.
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the lock keeps other tests' threads off the cores; nothing else runs on this test's runtime"
+    )]
     async fn the_world_ticks_twenty_times_a_second() {
+        let _quiet = crate::world::every_core();
         let mut clock = world_clock();
         clock.tick().await;
         let started = std::time::Instant::now();

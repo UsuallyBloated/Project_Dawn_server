@@ -101,6 +101,12 @@ type_complexity = "allow"
 # `dist > range` would let it through (the 2026-09-25 NaN Move hole).
 neg_cmp_op_on_partial_ord = "allow"
 
+# The tests walk bodies over the whole town and thousands of random grounds:
+# lightly optimised they take a sixth of the time (overflow checks and debug
+# assertions stay on).
+[profile.test]
+opt-level = 1
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

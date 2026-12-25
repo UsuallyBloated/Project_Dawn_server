@@ -541,14 +541,18 @@ pub(super) async fn handle_transport_events(
                         // whatever stands on it now, whatever the save holds
                         // (the terrain and the scenery may have changed since).
                         let saved = fresh.pos;
-                        fresh.pos = terrain.obstacles().place(terrain, fresh.pos);
+                        fresh.pos = terrain.obstacles().place_player(terrain, fresh.pos);
                         // A body saved in the water comes back at its depth
                         // (the placement put it on the bed), with the air it
-                        // left with.
+                        // left with. One on a deck over the water stands on the
+                        // deck: its floor is higher than a body there floats.
                         if (fresh.pos.x - saved.x).abs() < 1e-3
                             && (fresh.pos.z - saved.z).abs() < 1e-3
                         {
-                            if let Some(float) = terrain.float_height(fresh.pos.x, fresh.pos.z) {
+                            let float = terrain
+                                .float_height(fresh.pos.x, fresh.pos.z)
+                                .filter(|float| fresh.pos.y <= *float);
+                            if let Some(float) = float {
                                 fresh.pos.y = saved.y.clamp(fresh.pos.y, float);
                             }
                         }

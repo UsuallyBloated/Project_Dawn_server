@@ -180,6 +180,7 @@ fn route_outcome(
         bank_store_item_intents,
         bank_withdraw_item_intents,
         bank_move_item_intents,
+        use_door_intents,
         ..
     } = q;
     match outcome {
@@ -551,6 +552,9 @@ fn route_outcome(
                 to_cursor,
             });
         }
+        Outcome::UseDoorIntent { user, door, open } => {
+            use_door_intents.push((user, door, open));
+        }
         Outcome::GroupInviteIntent {
             inviter,
             target_name,
@@ -626,7 +630,7 @@ fn route_outcome(
             // a bind whose ground was since lowered would read to the
             // movement step as a walk-off, and the respawn would fall. And
             // clear of whatever stands there now (world/obstacles.rs).
-            let dest = terrain.obstacles().place(terrain, pos);
+            let dest = terrain.obstacles().place_player(terrain, pos);
             if let Some(conn) = connections.get_mut(&client_id) {
                 conn.teleport_to(dest);
             }
@@ -640,7 +644,7 @@ fn route_outcome(
         }
         Outcome::DevFlingIntent { requester, height } => {
             if let Some(conn) = connections.get_mut(&requester) {
-                apply_fling(&mut *server, requester, conn, height);
+                apply_fling(&mut *server, requester, conn, terrain, height);
             }
         }
         Outcome::BoardIntent {
@@ -708,17 +712,20 @@ fn route_outcome(
 /// the landing. The Teleport puts the client's own body in the air,
 /// where its own gravity takes it down as the server's does. A GM
 /// already falling keeps the height it left the ground at, if higher.
+/// Under a ceiling the fling goes as high as there is room, as a jump does:
+/// a GM in a house is not put in the floor above.
 pub(in crate::world) fn apply_fling(
     server: &mut RenetServer,
     requester: ClientId,
     conn: &mut PerConnection,
+    terrain: &crate::world::terrain::Terrain,
     height: f32,
 ) {
     if conn.hp > 0.0 && !conn.death_processed {
         // A GM flinging from flight stops flying: the fling's fall
         // is the real test of a fall and costs what it costs.
         conn.end_flight();
-        conn.pos.y += height;
+        conn.pos.y = terrain.rise_to(conn.pos, conn.pos.y + height);
         let from_y = if conn.vertical.airborne {
             conn.vertical.from_y.max(conn.pos.y)
         } else {
@@ -806,6 +813,7 @@ pub(in crate::world) fn apply_fly(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::obstacles::BODY_HEIGHT;
     use protocol::world::ChatChannel;
 
     const CLIENT: ClientId = 7;
@@ -862,5 +870,26 @@ mod tests {
             before,
             "every field is as it was before the batch"
         );
+    }
+
+    /// A GM who flings in a house goes as high as the room does, not into the
+    /// floor above; under the open sky, as high as was asked.
+    #[test]
+    fn a_fling_goes_no_higher_than_what_hangs_over_the_body() {
+        use crate::world::obstacles::{Obstacles, Prism};
+        let slab = Prism::rect(-4.0, -4.0, 4.0, 4.0, 2.6, 2.9);
+        let terrain = crate::world::terrain::Terrain::flat(8, 10.0, 0.0).with_obstacles(
+            std::sync::Arc::new(Obstacles::from_prisms(&[slab]).unwrap()),
+        );
+        let mut server = RenetServer::new(crate::world::connection_config());
+        server.add_connection(CLIENT);
+        for (x, up_to) in [(0.0, 2.6 - BODY_HEIGHT), (20.0, 5.0)] {
+            let mut conn =
+                PerConnection::from_spawn(crate::world::fuzzing::spawn(), Instant::now());
+            conn.pos = Vec3f { x, y: 0.0, z: 0.0 };
+            apply_fling(&mut server, CLIENT, &mut conn, &terrain, 5.0);
+            assert_eq!(conn.pos.y, up_to, "flung from x {x}");
+            assert!(conn.vertical.airborne && conn.vertical.from_y == up_to);
+        }
     }
 }

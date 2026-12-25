@@ -1555,7 +1555,7 @@ impl Voyage {
             }
             handlers::Outcome::DevFlingIntent { height, .. } => {
                 assert!(aboard.is_none(), "a seat let a fling through");
-                apply_fling(&mut self.server, cid, conn, height);
+                apply_fling(&mut self.server, cid, conn, terrain, height);
             }
             _ => {}
         }

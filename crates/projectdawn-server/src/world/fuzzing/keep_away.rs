@@ -70,11 +70,26 @@
 //! the middle of) is not counted: a mob that is running free after somebody
 //! faster is kited, as it is on open ground.
 //!
+//! One fight in eight has doors on the ground and a mob that opens them
+//! (`MobTemplate::opens_doors`): a house round its home or round a spot, with
+//! a door or more in its walls, or a wall or two with a door in it. Where
+//! such a mob can ever get to is asked with every door open, and from one
+//! side of a door it gets to the other; the fight is fought with the doors as
+//! they stand, opened when the mob asks and shut again by themselves as the
+//! door step has it (tick/doors.rs). A door is opened where the mob's own walk
+//! through it gets to somebody, and here no walk does: one it opens all the
+//! same, for somebody down in the open for a moment or by a fault, leads it
+//! to no more than its second. (No fight had a door before 2026-12-23, when a
+//! creature on its way round a house to the door was found open to every
+//! blow for six seconds, by a test of one house.)
+//!
 //! `cargo +nightly fuzz run mob_keep_away` is the coverage-guided run.
 
 use super::mobs::{draw_on_plate, draw_player, in_swimming_depth, template, with_perches};
 use super::*;
+use crate::world::doors::DOOR_CLOSE_SECS;
 use crate::world::entity::{ActiveCc, CcKind, EnemyState, Entity, StuckClock};
+use crate::world::zones::MobTemplate;
 use crate::world::{EVADE_GRACE_SECS, EVADE_REFUSAL_RECENT_SECS, MOB_STUCK_SECS, STUCK_CLEAN_SECS};
 
 /// How long a fight runs at most: two minutes.
@@ -158,6 +173,11 @@ pub struct KeepAwayReport {
     pub under_deck: u64,
     /// Holds in which the ground stopped the mob with nobody shut in.
     pub by_ground: u64,
+    /// Fights with doors on the ground and a mob that opens them; the doors
+    /// it had opened for it; and its ticks on the way to a doorway.
+    pub with_doors: u64,
+    pub doors_opened: u64,
+    pub to_a_door: u64,
     /// Fights that ended because the mob walked off the plate; because it got
     /// within reach of somebody; because the ground was too much to map; and
     /// because a closer look found it a way to one of them.
@@ -165,6 +185,29 @@ pub struct KeepAwayReport {
     pub reached: u64,
     pub unmapped: u64,
     pub looked: u64,
+}
+
+/// The creature of a fight: one that opens doors, where the ground has them.
+fn creature(speed: f32, opens: bool) -> MobTemplate {
+    MobTemplate {
+        opens_doors: Some(opens),
+        ..template(speed, 10.0)
+    }
+}
+
+/// The ground with doors of its own, all standing open or all shut (a copy
+/// of a ground shares its doors with it). Where a mob that opens doors can
+/// ever get to is asked with them open.
+fn with_doors_of_its_own(terrain: &Terrain, open: bool) -> Terrain {
+    let all = terrain.obstacles();
+    let prisms: Vec<Prism> = (0..all.len()).filter_map(|i| all.prism(i)).collect();
+    let Ok(own) = Obstacles::from_prisms(&prisms) else {
+        return terrain.clone();
+    };
+    for id in 0..own.door_count() as u16 {
+        own.set_open(id, open);
+    }
+    terrain.clone().with_obstacles(Arc::new(own))
 }
 
 /// Where the mob can get to: one place in each square of the flood.
@@ -226,7 +269,54 @@ impl Places {
             walker: Entity::from_spawn(0, home, template(2.5, 10.0), start),
             look,
         };
-        places.grow(terrain, home).then_some(places)
+        (places.grow(terrain, home) && places.through_doors(terrain)).then_some(places)
+    }
+
+    /// From one side of an open door to the other, wherever it has got to
+    /// one of them: the flood's steps are too long to find every doorway,
+    /// and a mob that opens doors makes for them. False when that is too
+    /// much to map. (No ground has an open door but the one a mob that opens
+    /// them is mapped on.)
+    fn through_doors(&mut self, terrain: &Terrain) -> bool {
+        /// How far before a door and beyond it a body stands, past its own
+        /// edge and half the leaf.
+        const CLEAR: f32 = 0.2;
+        let obstacles = terrain.obstacles();
+        loop {
+            let mut grew = false;
+            for id in obstacles.open_doors() {
+                let Some(door) = obstacles.door(id) else {
+                    continue;
+                };
+                let off = door.thick + BODY_RADIUS + CLEAR;
+                let sides = [-1.0f32, 1.0].map(|k| {
+                    let x = door.middle.x + door.through.x * off * k;
+                    let z = door.middle.z + door.through.z * off * k;
+                    Vec3f {
+                        x,
+                        y: terrain.ground(x, z),
+                        z,
+                    }
+                });
+                let stands = |at: Vec3f| {
+                    terrain.on_plate(at.x, at.z)
+                        && !in_swimming_depth(terrain, at)
+                        && obstacles.is_free_at(P2::of(at), BODY_RADIUS, Span::on_foot(at.y))
+                };
+                let got_to = sides.map(|at| self.within(at, 1.0));
+                for (at, other) in [(sides[0], got_to[1]), (sides[1], got_to[0])] {
+                    if other && !self.within(at, self.look.step) && stands(at) {
+                        if !self.grow(terrain, at) {
+                            return false;
+                        }
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                return true;
+            }
+        }
     }
 
     /// Adds `from` and everywhere it leads to by the mob's own step, so many
@@ -338,6 +428,95 @@ fn with_wall(u: &mut arbitrary::Unstructured, terrain: Terrain) -> arbitrary::Re
     let terrain = terrain.with_obstacles(Arc::new(walled));
     let dry = tops_out_of_the_water(&terrain);
     Ok(terrain.with_obstacles(Arc::new(dry)))
+}
+
+/// Doors on the ground, for a mob that opens them: two times in three a
+/// house, four walls three metres high round the mob's home or round a spot
+/// anywhere, with a door in one or more of them; else a wall or two with a
+/// door in it, anywhere (the mob soak's).
+fn with_doors_about(
+    u: &mut arbitrary::Unstructured,
+    terrain: &Terrain,
+    home: Vec3f,
+) -> arbitrary::Result<Terrain> {
+    if u.ratio(1u8, 3u8)? {
+        let mut walls = Vec::new();
+        for _ in 0..u.int_in_range(1..=2u8)? {
+            walls.push(DoorWall {
+                at: draw_on_plate(u, terrain)?,
+                way: *u.choose(&[0.55f32, 0.55, 1.0])?,
+                wings: f32::from(u.int_in_range(2..=16u8)?) * 0.5,
+                along_x: u.arbitrary()?,
+            });
+        }
+        return Ok(with_door_walls(terrain, &walls));
+    }
+    let (cx, cz) = if u.arbitrary()? {
+        (home.x, home.z)
+    } else {
+        draw_on_plate(u, terrain)?
+    };
+    let half_x = f32::from(u.int_in_range(6..=16u8)?) * 0.25;
+    let half_z = f32::from(u.int_in_range(6..=16u8)?) * 0.25;
+    let way = *u.choose(&[0.55f32, 0.55, 0.8])?;
+    // Which of its four walls have a door: one at least.
+    let doors = u.int_in_range(1..=15u8)?;
+    const THICK: f32 = 0.15;
+    let (low, high) = ground_under(
+        terrain,
+        cx - half_x - THICK,
+        cz - half_z - THICK,
+        cx + half_x + THICK,
+        cz + half_z + THICK,
+    );
+    let (foot, head, top) = (low - 1.0, high + 2.3, high + 3.0);
+    let obstacles = terrain.obstacles();
+    let mut prisms: Vec<Prism> = (0..obstacles.len())
+        .filter_map(|i| obstacles.prism(i))
+        .collect();
+    for side in 0..4u8 {
+        // The wall's line, the half of its length, and whether it runs
+        // along x.
+        let (line, half, along_x) = match side {
+            0 => (cx - half_x, half_z, false),
+            1 => (cx + half_x, half_z, false),
+            2 => (cz - half_z, half_x, true),
+            _ => (cz + half_z, half_x, true),
+        };
+        let middle = if along_x { cx } else { cz };
+        let outline = |from: f32, to: f32| {
+            if along_x {
+                (middle + from, line - THICK, middle + to, line + THICK)
+            } else {
+                (line - THICK, middle + from, line + THICK, middle + to)
+            }
+        };
+        let mut wall = |from: f32, to: f32, base: f32| {
+            let (x0, z0, x1, z1) = outline(from, to);
+            let mut piece = Prism::rect(x0, z0, x1, z1, base, top);
+            piece.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+            prisms.push(piece);
+        };
+        let ends = half + THICK;
+        if doors & (1 << side) == 0 {
+            wall(-ends, ends, foot);
+            continue;
+        }
+        // The doorway anywhere along the wall that leaves a post either side.
+        let room = (half - way - 0.3).max(0.0);
+        let at = room * f32::from(u.int_in_range(-8..=8i8)?) / 8.0;
+        wall(-ends, at - way, foot);
+        wall(at + way, ends, foot);
+        wall(at - way, at + way, head);
+        let (x0, z0, x1, z1) = outline(at - way, at + way);
+        prisms.push(Prism::door(x0, z0, x1, z1, foot, head));
+    }
+    let Ok(housed) = Obstacles::from_prisms(&prisms) else {
+        return Ok(terrain.clone());
+    };
+    let housed = terrain.clone().with_obstacles(Arc::new(housed));
+    let dry = tops_out_of_the_water(&housed);
+    Ok(housed.with_obstacles(Arc::new(dry)))
 }
 
 /// One player out of the mob's reach, and what they are doing.
@@ -559,6 +738,9 @@ fn taunt(mob: &mut Entity, away: &[Away]) -> bool {
     true
 }
 
+/// How fast a mob runs, metres a second, and whether it opens doors.
+type Gait = (f32, bool);
+
 /// How a mob fares that is sent at somebody (`sent_at`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sent {
@@ -572,23 +754,33 @@ enum Sent {
 
 /// How a mob at `from`, fresh and unhindered, fares that is sent at somebody
 /// who stands at `to`.
-fn sent_at(terrain: &Terrain, from: Vec3f, to: Vec3f, speed: f32, start: Instant) -> Sent {
-    sent_on(terrain, from, None, to, speed, start)
+fn sent_at(
+    terrain: &Terrain,
+    from: Vec3f,
+    to: Vec3f,
+    (speed, opens): Gait,
+    start: Instant,
+) -> Sent {
+    sent_on(terrain, from, None, to, (speed, opens), start)
 }
 
 /// The same of one that is on its `way` along something that held it, as the
 /// mob of the fight may be: round a wall by the end it has set off for, where
 /// a fresh one would turn for the other.
+///
+/// A door it asks for is opened for it, on the ground it is sent on: one that
+/// opens doors is sent on a ground with doors of its own
+/// (`with_doors_of_its_own`), never on a fight's.
 fn sent_on(
     terrain: &Terrain,
     from: Vec3f,
     way: Option<(f32, f32)>,
     to: Vec3f,
-    speed: f32,
+    (speed, opens): Gait,
     start: Instant,
 ) -> Sent {
     let (who, dt) = (PLAYERS[0], TICK_DT.as_secs_f32());
-    let mut mob = Entity::from_spawn(0, from, template(speed, 10.0), start);
+    let mut mob = Entity::from_spawn(0, from, creature(speed, opens), start);
     // (However far off they are: a leash is nothing that stands between them.)
     mob.mob.leash = Some(f32::INFINITY);
     mob.target = Some(who);
@@ -599,6 +791,9 @@ fn sent_on(
         let now = start + TICK_DT * tick;
         let by_ground = mob.held_by_ground;
         let _ = mob.tick_ai(&[(who, to)], &[], &[], dt, now, terrain);
+        if let Some(door) = mob.held_at_door.take() {
+            terrain.obstacles().set_open(door, true);
+        }
         match mob.state {
             EnemyState::Chase => {}
             EnemyState::Attack => return Sent::There,
@@ -611,8 +806,8 @@ fn sent_on(
 
 /// Whether a mob at `from`, fresh and unhindered, gets within its reach of
 /// somebody who stands at `to`.
-fn gets_to(terrain: &Terrain, from: Vec3f, to: Vec3f, speed: f32, start: Instant) -> bool {
-    sent_at(terrain, from, to, speed, start) == Sent::There
+fn gets_to(terrain: &Terrain, from: Vec3f, to: Vec3f, gait: Gait, start: Instant) -> bool {
+    sent_at(terrain, from, to, gait, start) == Sent::There
 }
 
 /// Whether `under` has its feet under a deck `over` stands on: worked out
@@ -797,13 +992,24 @@ pub fn mob_keep_away(data: &[u8]) -> KeepAwayReport {
     // (Said by the last byte, which nothing else reads before the others are
     // used up: the fights found before there were walls are the same ones yet.)
     let walled = data.last().is_some_and(|b| b % 8 == 5);
-    fight(&mut input, Wiles::All, walled).unwrap_or_default()
+    // (And doors likewise: the fights found before there were any ended in
+    // other bytes than these.)
+    let doors = data.last().is_some_and(|b| b % 8 == 3);
+    fight_from(&mut input, Wiles::All, walled, doors, None).unwrap_or_default()
 }
 
-fn fight(
+/// One fight, drawn from `u`.
+///
+/// `doors`: the ground has doors on it and the mob opens them. `home`: where
+/// the mob begins, given for a fight that was found: it keeps the home it was
+/// found with, wherever a body asked for at the spot its bytes draw is put
+/// today (`Obstacles::place`). `None` is that spot.
+fn fight_from(
     u: &mut arbitrary::Unstructured,
     wiles: Wiles,
     walled: bool,
+    doors: bool,
+    home: Option<Vec3f>,
 ) -> arbitrary::Result<KeepAwayReport> {
     let nothing = Ok(KeepAwayReport::default());
     let terrain = draw_ground(u)?;
@@ -818,14 +1024,27 @@ fn fight(
         terrain
     };
     let (x, z) = draw_on_plate(u, &terrain)?;
-    let home = terrain.obstacles().place(
-        &terrain,
-        Vec3f {
-            x,
-            y: terrain.ground(x, z),
-            z,
-        },
-    );
+    let home = home.unwrap_or_else(|| {
+        terrain.obstacles().place(
+            &terrain,
+            Vec3f {
+                x,
+                y: terrain.ground(x, z),
+                z,
+            },
+        )
+    });
+    let terrain = if doors {
+        with_doors_about(u, &terrain, home)?
+    } else {
+        terrain
+    };
+    // Where the mob can ever get to: with every door open, if it opens them.
+    let open = if doors {
+        with_doors_of_its_own(&terrain, true)
+    } else {
+        terrain.clone()
+    };
     // A home as the mob soak has it: dry, on the plate, clear of solids.
     if in_swimming_depth(&terrain, home)
         || !terrain.on_plate(home.x, home.z)
@@ -837,8 +1056,9 @@ fn fight(
     }
     let speed = *u.choose(&[1.5f32, 2.5, 3.0, 4.5, 6.0])?;
     let start = Instant::now();
-    let mut mob = Entity::from_spawn(0, home, template(speed, 10.0), start);
-    let Some(mut places) = Places::flood(&terrain, home, start, Places::COARSE) else {
+    let gait: Gait = (speed, doors);
+    let mut mob = Entity::from_spawn(0, home, creature(speed, doors), start);
+    let Some(mut places) = Places::flood(&open, home, start, Places::COARSE) else {
         return nothing;
     };
     let reach = mob.melee_range();
@@ -874,8 +1094,11 @@ fn fight(
     let mut report = KeepAwayReport {
         fights: 1,
         in_twos: u64::from(away.len() > 1),
+        with_doors: u64::from(doors),
         ..KeepAwayReport::default()
     };
+    // The doors standing open, and the tick each was opened in.
+    let mut open_since: HashMap<u16, u32> = HashMap::new();
     mob.target = Some(first.id);
     for a in &away {
         mob.threat.insert(a.id, 10.0);
@@ -912,6 +1135,23 @@ fn fight(
     };
     for tick in 1..=MAX_TICKS {
         let now = start + TICK_DT * tick;
+        // The door step's part (tick/doors.rs): a door shuts by itself, and
+        // waits for whoever is in the doorway.
+        if !open_since.is_empty() {
+            let bodies: Vec<Passer> = std::iter::once(mob.pos)
+                .chain(away.iter().map(|a| a.at))
+                .map(Passer::standing)
+                .collect();
+            let obstacles = terrain.obstacles();
+            open_since.retain(|&id, since| {
+                let open_for = (tick - *since) as f32 * TICK_DT.as_secs_f32();
+                if open_for < DOOR_CLOSE_SECS || doorway_held(obstacles, id, &bodies) {
+                    return true;
+                }
+                obstacles.set_open(id, false);
+                false
+            });
+        }
         let mut targets = Vec::with_capacity(2);
         for a in &mut away {
             if a.left == 0 && a.next_leg(u, wiles).is_err() {
@@ -939,6 +1179,18 @@ fn fight(
             }
         }
         let (was_at, was_in, was_after) = (mob.pos, mob.state, mob.target);
+        // No door is wall to a mob that stands in its doorway, whichever of
+        // them it turns to in this tick: its next step would put it out of
+        // the leaf as out of any solid, further than it steps.
+        assert!(
+            !matches!(was_in, EnemyState::Chase | EnemyState::Attack)
+                || !targets
+                    .iter()
+                    .any(|(_, at)| mob.walled_in_a_doorway(&terrain, *at)),
+            "tick {tick}: a door is wall to a mob standing in its doorway at {was_at:?} \
+             (shunning {:?}), after {targets:?}\non {terrain:?}",
+            mob.shuns
+        );
         let events = mob.tick_ai(&targets, &[], &[], TICK_DT.as_secs_f32(), now, &terrain);
         report.ticks += 1;
         // (A tick beside somebody who is gone again in the next is no end to a
@@ -950,13 +1202,23 @@ fn fight(
         } else {
             0
         };
+        if let Some(door) = mob.held_at_door.take() {
+            assert!(doors, "a mob that opens no doors asked for door {door}");
+            if terrain.obstacles().set_open(door, true) {
+                open_since.insert(door, tick);
+                report.doors_opened += 1;
+            }
+        }
+        report.to_a_door += u64::from(mob.through.is_some());
         if !terrain.on_plate(mob.pos.x, mob.pos.z) {
             report.off_plate = 1;
             return Ok(report);
         }
         // Somewhere the flood had not been: it goes on from there, and the
         // fight with it if they are out of reach of that too.
-        if !places.within(mob.pos, FLOOD_MARGIN) && !places.grow(&terrain, mob.pos) {
+        let mapped = places.within(mob.pos, FLOOD_MARGIN)
+            || places.grow(&open, mob.pos) && places.through_doors(&open);
+        if !mapped {
             report.unmapped = 1;
             return Ok(report);
         }
@@ -1075,7 +1337,7 @@ fn fight(
             // map lacks.)
             let off = targets.iter().find(|t| was_after == Some(t.0));
             if mob.stuck.is_none()
-                && off.is_some_and(|(_, at)| gets_to(&terrain, was_at, *at, speed, start))
+                && off.is_some_and(|(_, at)| gets_to(&open, was_at, *at, gait, start))
             {
                 report.looked = 1;
                 return Ok(report);
@@ -1143,14 +1405,14 @@ fn fight(
         // the place they are kept, wherever a trick has them.
         let another_would = |mob: &Entity| {
             away.iter().any(|a| {
-                gets_to(&terrain, mob.pos, a.at, speed, start)
+                gets_to(&open, mob.pos, a.at, gait, start)
                     || mob.detour.is_some()
-                        && sent_on(&terrain, mob.pos, mob.detour, a.at, speed, start) == Sent::There
+                        && sent_on(&open, mob.pos, mob.detour, a.at, gait, start) == Sent::There
             })
         };
         let looked_again = |mob: &Entity| {
             another_would(mob)
-                || Places::flood(&terrain, mob.pos, start, Places::FINE)
+                || Places::flood(&open, mob.pos, start, Places::FINE)
                     .is_some_and(|fine| away.iter().any(|a| fine.within(a.at, reach + FINE_MARGIN)))
         };
         // Whether nothing but solids is between it and whoever it is after,
@@ -1160,7 +1422,7 @@ fn fight(
         let only_solids_between = |mob: &Entity| {
             away.iter().filter(|a| mob.target == Some(a.id)).any(|a| {
                 straight_down_to(&terrain, mob.pos, a.at, reach)
-                    || gets_to(&bare_ground, mob.pos, a.at, speed, start)
+                    || gets_to(&bare_ground, mob.pos, a.at, gait, start)
             })
         };
         // A mob that comes free of its clock with nobody shut in to run at,
@@ -1200,7 +1462,7 @@ fn fight(
         if came_free && mob.stuck.is_none() {
             let round = |a: &Away| {
                 mob.target == Some(a.id)
-                    && sent_at(&terrain, mob.pos, a.at, speed, start) == Sent::ByGround
+                    && sent_at(&open, mob.pos, a.at, gait, start) == Sent::ByGround
             };
             if away.iter().any(round) {
                 h.walled = 0;
@@ -1254,7 +1516,7 @@ fn fight(
                 h.shut_in |= broken(h) && only_solids_between(&mob);
                 // (Or, by a closer look at each of those ticks, they were for
                 // a while where it could have got to them.)
-                let could_then = |from: Vec3f, at: Vec3f| gets_to(&terrain, from, at, speed, start);
+                let could_then = |from: Vec3f, at: Vec3f| gets_to(&open, from, at, gait, start);
                 if broken(h) && (looked_again(&mob) || !broken(&h.less_the_fair(&could_then))) {
                     report.looked = 1;
                     return Ok(report);
@@ -1428,24 +1690,37 @@ mod tests {
     /// since its fault was fixed.
     #[test]
     fn the_keep_aways_that_broke_the_rule_keep_it() {
-        const FOUND: [&str; 3] = [
+        // (The third with the home it was found with, west of the block its
+        // bytes draw a spot inside: a body put there today is put out on the
+        // side no wall lies across, the south, and that is another fight.)
+        const FOUND: [(&str, Option<[f32; 3]>); 3] = [
             // Two people shut in behind one wall, moving about: each time the
             // mob gave up on one it was open for a tick before the other was
             // its goal, and what landed then put the first back on its list.
             // It never went home (the soak's first find, 2026-12-22).
-            "b6c73280c224c4c8b9cd8c7d255beb2228321236aaebec50412f10a2ac0cb742924c844cc3e824be\
-             9044f479bba52ba946844b4052aaa1b897ec",
+            (
+                "b6c73280c224c4c8b9cd8c7d255beb2228321236aaebec50412f10a2ac0cb742924c844cc3e824be\
+                 9044f479bba52ba946844b4052aaa1b897ec",
+                None,
+            ),
             // Somebody shut in behind a wall whose end sends the mob back
             // along it: open all the way back, two and a half seconds.
-            "730a2ea5d716e28ebf5c036c7046d4a96377e7f2ad9f9e57b114aceb9d793184ad7002564e92b996\
-             3453b2dd7e5959143491ad41ac2f559124d442791efa0cb088584b3bab67d323ec",
-            "26c2a997daaea7e2a09b89e569579020a4633b2ab79d810b905f105a85e6c226b5dc858758c5b1cc\
-             dcb3535f713c427d60f7b7d5c34c20b98f3f0b3e70",
+            (
+                "730a2ea5d716e28ebf5c036c7046d4a96377e7f2ad9f9e57b114aceb9d793184ad7002564e92b996\
+                 3453b2dd7e5959143491ad41ac2f559124d442791efa0cb088584b3bab67d323ec",
+                None,
+            ),
+            (
+                "26c2a997daaea7e2a09b89e569579020a4633b2ab79d810b905f105a85e6c226b5dc858758c5b1cc\
+                 dcb3535f713c427d60f7b7d5c34c20b98f3f0b3e70",
+                Some([16.225, 8.0225, 14.525]),
+            ),
         ];
-        for asked in FOUND {
+        for (asked, home) in FOUND {
             let bytes = unhex(asked);
             let mut input = arbitrary::Unstructured::new(&bytes);
-            let r = super::fight(&mut input, Wiles::Taunts, false).unwrap();
+            let home = home.map(|[x, y, z]| crate::world::connection::Vec3f { x, y, z });
+            let r = super::fight_from(&mut input, Wiles::Taunts, false, false, home).unwrap();
             assert_eq!((r.fights, r.gave_up), (1, 1), "{r:?}");
             // (All told, however many holds it was.)
             assert!(r.open <= u64::from(super::GRACE_TICKS), "{r:?}");
@@ -1574,23 +1849,42 @@ mod tests {
         /// something, with bare ground before it. (A walk that asked only the
         /// ground from there on said it got there.)
         const ALSO: [usize; 5] = [4839, 6175, 10425, 14965, 16595];
+        /// And grounds with doors on which a mob that opens them said it had
+        /// a way and did not take it: the walk in its head went in at a door
+        /// that its feet were turned aside by, along a wall or at a slant,
+        /// and went on past. (The last three: held at a door it was not
+        /// lined up with, so that open it would have held it as well, it
+        /// asked for none when only a door that changes a step was asked
+        /// for, and set off along the wall.)
+        const ALSO_DOORS: [usize; 9] = [1931, 3451, 4563, 7851, 14131, 15419, 10419, 14627, 16691];
         let grounds = std::env::var("PD_SOAK_WAYS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map_or(EVERY_DAY, |asked| asked.max(EVERY_DAY));
+        // (`PD_SOAK_DOORS=1`: every ground has doors, and a mob that opens
+        // them.)
+        let only_doors = std::env::var("PD_SOAK_DOORS").is_ok();
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x5741_5953);
         let start = Instant::now();
         // How many got there, were stopped by the ground, and by solids: where
-        // it says there is a way, and where it says there is none.
+        // it says there is a way, and where it says there is none. And the
+        // same of those that open doors, on grounds with doors on them.
         let mut fared = [[0u32; 3]; 2];
-        for i in 0..grounds.max(ALSO[4] + 1) {
+        let mut by_doors = [[0u32; 3]; 2];
+        let also = ALSO
+            .iter()
+            .chain(&ALSO_DOORS)
+            .max()
+            .map_or(0, |last| last + 1);
+        for i in 0..grounds.max(also) {
             let mut buf = vec![0u8; 900];
             rng.fill_bytes(&mut buf);
-            if i >= grounds && !ALSO.contains(&i) {
+            if i >= grounds && !ALSO.contains(&i) && !ALSO_DOORS.contains(&i) {
                 continue;
             }
             let mut u = arbitrary::Unstructured::new(&buf);
-            let Ok(ways) = ways_on_a_ground(&mut u, i % 8 == 5) else {
+            let doors = only_doors || i % 8 == 3;
+            let Ok(ways) = ways_on_a_ground(&mut u, !doors && i % 8 == 5, doors) else {
                 continue;
             };
             let Some((terrain, ways)) = ways else {
@@ -1598,27 +1892,62 @@ mod tests {
             };
             for (from, to) in ways {
                 for speed in [1.5f32, 4.5] {
-                    let mut mob = Entity::from_spawn(0, from, template(speed, 10.0), start);
+                    let mut mob = Entity::from_spawn(0, from, creature(speed, doors), start);
                     mob.target = Some(PLAYERS[0]);
                     mob.transition(EnemyState::Chase, start);
                     let kept = mob.kept_from(&terrain, to);
-                    let how = sent_at(&terrain, from, to, speed, start) as usize;
-                    fared[usize::from(kept)][how] += 1;
+                    // (One that opens doors is sent on a ground whose doors
+                    // are its own, shut as it finds them and opened for it.)
+                    let how = if doors {
+                        let own = with_doors_of_its_own(&terrain, false);
+                        sent_at(&own, from, to, (speed, true), start)
+                    } else {
+                        sent_at(&terrain, from, to, (speed, false), start)
+                    } as usize;
+                    if doors {
+                        if !kept && how != 0 {
+                            println!(
+                                "no way after all on ground {i}: {from:?} to {to:?} at {speed} m/s"
+                            );
+                        }
+                        by_doors[usize::from(kept)][how] += 1;
+                    } else {
+                        fared[usize::from(kept)][how] += 1;
+                    }
                 }
             }
         }
         println!("a way: {:?}; none: {:?}", fared[0], fared[1]);
+        println!(
+            "with doors, a way: {:?}; none: {:?}",
+            by_doors[0], by_doors[1]
+        );
         let [there, by_ground, by_solids] = fared[0];
         let all = there + by_ground + by_solids;
         assert!(
-            all > 1_000 && fared[1].iter().sum::<u32>() > 1_000,
+            only_doors || all > 1_000 && fared[1].iter().sum::<u32>() > 1_000,
             "{fared:?}"
         );
         assert!(by_solids == 0, "{fared:?}");
         assert!(by_ground * 10_000 <= all, "{fared:?}");
+        // The same of a mob that opens doors, where its walk leads through
+        // one: it has the door opened and gets there. (It went by a door
+        // that turned its step aside, where the walk in its head went in at
+        // it: 55 of 9,245 such ways on 2,500 grounds ended at a wall or a
+        // cliff's edge. A door that changes a step is asked for now, and
+        // weighed: `Feet::step_to`. 2026-12-23.)
+        let [there, by_ground, by_solids] = by_doors[0];
+        assert!(
+            there > 100 && by_doors[1].iter().sum::<u32>() > 100,
+            "{by_doors:?}"
+        );
+        assert!(by_solids == 0 && by_ground == 0, "{by_doors:?}");
         // (And most of those it is said to be kept from it does not get to: the
         // rest it finds its way round to, along a wall.)
-        assert!(fared[1][0] * 4 < fared[1].iter().sum::<u32>(), "{fared:?}");
+        assert!(
+            only_doors || fared[1][0] * 4 < fared[1].iter().sum::<u32>(),
+            "{fared:?}"
+        );
     }
 
     /// A random ground as the fights have them, and a few ways on it: from
@@ -1627,6 +1956,7 @@ mod tests {
     fn ways_on_a_ground(
         u: &mut arbitrary::Unstructured,
         walled: bool,
+        doors: bool,
     ) -> arbitrary::Result<Option<(super::Terrain, Vec<(super::Vec3f, super::Vec3f)>)>> {
         use super::*;
         let terrain = draw_ground(u)?;
@@ -1637,6 +1967,15 @@ mod tests {
         let mut terrain = with_deck(u, terrain)?;
         if walled {
             terrain = with_wall(u, terrain)?;
+        }
+        if doors {
+            let (x, z) = draw_on_plate(u, &terrain)?;
+            let about = Vec3f {
+                x,
+                y: terrain.ground(x, z),
+                z,
+            };
+            terrain = with_doors_about(u, &terrain, about)?;
         }
         let mut ways = Vec::new();
         for _ in 0..10 {
@@ -1665,8 +2004,9 @@ mod tests {
     /// failure prints the fight's bytes, and a run the bytes of the fight with
     /// the longest open mob; `PD_SOAK_KEEP_AWAY_HEX=<bytes>` plays that one
     /// alone. `PD_SOAK_PART=3/16` plays every sixteenth fight from the fourth
-    /// on, for a long run on many cores, and `PD_SOAK_SEED=7` other fights
-    /// than the ones of every day.
+    /// on, for a long run on many cores, `PD_SOAK_SEED=7` other fights than
+    /// the ones of every day, and `PD_SOAK_DOORS=1` only fights with doors on
+    /// the ground and a mob that opens them (one in eight has, else).
     #[test]
     fn random_keep_aways_are_worth_one_second() {
         const EVERY_DAY: usize = 300;
@@ -1689,6 +2029,9 @@ mod tests {
             let (k, of) = asked.split_once('/')?;
             Some((k.parse::<usize>().ok()?, of.parse::<usize>().ok()?))
         });
+        // (`PD_SOAK_DOORS=1`: every fight has doors on the ground and a mob
+        // that opens them. Not the fights of every day.)
+        let only_doors = std::env::var("PD_SOAK_DOORS").is_ok();
         let mut longest: Vec<u8> = Vec::new();
         for i in 0..fights {
             buf.clear();
@@ -1696,6 +2039,11 @@ mod tests {
             rng.fill_bytes(&mut buf);
             if part.is_some_and(|(k, of)| i % of.max(1) != k) {
                 continue;
+            }
+            if only_doors {
+                if let Some(last) = buf.last_mut() {
+                    *last = *last & !7 | 3;
+                }
             }
             let r = match std::panic::catch_unwind(|| super::mob_keep_away(&buf)) {
                 Ok(r) => r,
@@ -1731,6 +2079,9 @@ mod tests {
             total.shut_in += r.shut_in;
             total.under_deck += r.under_deck;
             total.by_ground += r.by_ground;
+            total.with_doors += r.with_doors;
+            total.doors_opened += r.doors_opened;
+            total.to_a_door += r.to_a_door;
             total.off_plate += r.off_plate;
             total.reached += r.reached;
             total.unmapped += r.unmapped;
@@ -1738,7 +2089,7 @@ mod tests {
         }
         println!("{total:?}");
         println!("the longest open: PD_SOAK_KEEP_AWAY_HEX={}", hex(&longest));
-        if part.is_some() {
+        if part.is_some() || only_doors {
             return;
         }
         // The soak means nothing if nobody was ever out of reach, or stood
@@ -1746,6 +2097,7 @@ mod tests {
         // mob's own roof, in the water and across it, on the move, and mobs
         // that gave them up.
         let enough = total.fights > 80
+            && total.with_doors > 5
             && total.in_twos > 15
             && total.held > 100
             && total.gave_up > 45

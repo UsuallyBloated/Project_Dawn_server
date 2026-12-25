@@ -22,11 +22,16 @@
 //! * a chase of a player who has not moved ends (it reaches them, gives up or
 //!   leashes) within a bound: a mob that cannot reach its target does not
 //!   chase it for good, where a player on a perch could chip it down;
-//! * a walk home ends at home, at full health.
+//! * a walk home ends at home, at full health;
+//! * a door it opens is one it was held at, and no door shuts on it.
+//!
+//! Half the mobs open doors (`MobTemplate::opens_doors`), and the doors shut by
+//! themselves as the door step has them do (tick/doors.rs).
 //!
 //! `cargo +nightly fuzz run mob_chase` is the coverage-guided run.
 
 use super::*;
+use crate::world::doors::DOOR_CLOSE_SECS;
 use crate::world::entity::{EnemyState, Entity};
 use crate::world::zones::MobTemplate;
 use crate::world::MOB_STUCK_SECS;
@@ -68,8 +73,15 @@ pub struct ChaseReport {
     pub mob_on_top: u64,
     /// Chases ended because the mob left the plate.
     pub off_plate: u64,
+    /// Doors the mob had opened.
+    pub doors_opened: u64,
+    /// Doors that shut by themselves again.
+    pub doors_shut: u64,
+    /// Ticks the mob spent in an open doorway.
+    pub mob_in_a_doorway: u64,
 }
 
+/// A creature of the soaks: one to which a shut door is wall.
 pub(super) fn template(speed: f32, aggro: f32) -> MobTemplate {
     MobTemplate {
         name: "Soak".into(),
@@ -86,6 +98,7 @@ pub(super) fn template(speed: f32, aggro: f32) -> MobTemplate {
         faction: None,
         alignment: None,
         faction_hit: None,
+        opens_doors: Some(false),
     }
 }
 
@@ -158,6 +171,36 @@ pub(super) fn with_perches(
     Ok(terrain.with_obstacles(Arc::new(dry)))
 }
 
+/// A wall with a door in it across the way from the mob's home to the player,
+/// most of the time: the doorway up to three metres to one side of the straight
+/// line, and wall enough either side that the door is the shorter way.
+fn with_a_door_between(
+    u: &mut arbitrary::Unstructured,
+    terrain: &Terrain,
+    home: Vec3f,
+    player: Vec3f,
+) -> arbitrary::Result<Terrain> {
+    let (dx, dz) = (player.x - home.x, player.z - home.z);
+    if u.len() < DOOR_BYTES || dx.hypot(dz) < 4.0 || !u.ratio(3u8, 4u8)? {
+        return Ok(terrain.clone());
+    }
+    let along_x = dz.abs() > dx.abs();
+    let part = f32::from(u.int_in_range(4..=12u8)?) / 16.0;
+    let aside = f32::from(u.int_in_range(-12..=12i8)?) * 0.25;
+    let (cx, cz) = (home.x + dx * part, home.z + dz * part);
+    let wall = DoorWall {
+        at: if along_x {
+            (cx + aside, cz)
+        } else {
+            (cx, cz + aside)
+        },
+        way: *u.choose(&[0.55f32, 0.55, 1.0, 1.7])?,
+        wings: f32::from(u.int_in_range(4..=16u8)?) * 0.5,
+        along_x,
+    };
+    Ok(with_door_walls(terrain, &[wall]))
+}
+
 /// Whether a land mob's feet at `pos` are in swimming depth.
 pub(super) fn in_swimming_depth(terrain: &Terrain, pos: Vec3f) -> bool {
     terrain
@@ -176,6 +219,8 @@ struct Chase {
     chase_since: Option<(u32, f32)>,
     /// When the present walk home began, and how far off home was then.
     leash_since: Option<(u32, f32)>,
+    /// The doors standing open, and the tick each was opened on.
+    open_since: HashMap<u16, u32>,
     report: ChaseReport,
 }
 
@@ -196,7 +241,37 @@ impl Chase {
         }
     }
 
+    /// The doors that have stood open long enough shut, or wait for whoever is
+    /// in the doorway; and none shuts on the mob or the player.
+    fn shut_doors(&mut self) {
+        let obstacles = self.terrain.obstacles();
+        let bodies = [self.mob.pos, self.player];
+        let free = |at: Vec3f| obstacles.is_free_at(P2::of(at), BODY_RADIUS, Span::on_foot(at.y));
+        let (tick, was_free) = (self.tick, bodies.map(free));
+        let mut shut = 0;
+        self.open_since.retain(|&id, since| {
+            let open_for = (tick - *since) as f32 * TICK_DT.as_secs_f32();
+            if open_for < DOOR_CLOSE_SECS
+                || doorway_held(obstacles, id, &bodies.map(Passer::standing))
+            {
+                return true;
+            }
+            assert!(obstacles.set_open(id, false), "door {id} was shut already");
+            shut += 1;
+            false
+        });
+        self.report.doors_shut += shut;
+        for (at, was) in bodies.into_iter().zip(was_free) {
+            assert!(
+                !was || free(at),
+                "a door shut on a body at {at:?}\non {:?}",
+                self.terrain
+            );
+        }
+    }
+
     fn step(&mut self) {
+        self.shut_doors();
         let terrain = &self.terrain;
         let before = self.mob.pos;
         let state_before = self.mob.state;
@@ -205,6 +280,19 @@ impl Chase {
                 .obstacles()
                 .is_free_at(P2::of(before), BODY_RADIUS, Span::on_foot(before.y));
         let now = self.now();
+        // No door is wall to a mob that stands in its doorway, wherever the
+        // player has just gone: its next step would put it out of the leaf
+        // as out of any solid, further than it steps.
+        assert!(
+            !matches!(state_before, EnemyState::Chase | EnemyState::Attack)
+                || !self.mob.walled_in_a_doorway(terrain, self.player),
+            "tick {}: a door is wall to a mob standing in its doorway at {before:?} \
+             ({state_before:?}, shunning {:?}), the player at {:?}\non {:?}",
+            self.tick,
+            self.mob.shuns,
+            self.player,
+            self.terrain
+        );
         // How long the mob's stuck clock had run: a walk home held for
         // MOB_STUCK_SECS warps it home (`tick_leash`).
         let stuck_for = self
@@ -222,6 +310,29 @@ impl Chase {
         let after = self.mob.pos;
         let state = self.mob.state;
         self.report.ticks += 1;
+        if let Some(door) = self.mob.held_at_door.take() {
+            assert!(
+                self.mob.mob.opens_doors(),
+                "a mob that opens no doors asked for door {door}"
+            );
+            // Held at it: its leaf is within a step of a body's width.
+            assert!(
+                terrain
+                    .obstacles()
+                    .door(door)
+                    .is_some_and(|d| after.xz_distance_to(d.middle) < 3.0),
+                "the mob at {after:?} asked for door {door}, which it is not at"
+            );
+            assert!(
+                terrain.obstacles().set_open(door, true),
+                "the mob was held at door {door}, which stands open"
+            );
+            self.open_since.insert(door, self.tick);
+            self.report.doors_opened += 1;
+        }
+        if in_an_open_doorway(terrain, after) {
+            self.report.mob_in_a_doorway += 1;
+        }
         if !self.terrain.on_plate(after.x, after.z) {
             self.report.off_plate += 1;
             self.tick = MAX_CHASE_TICKS;
@@ -429,8 +540,26 @@ pub fn mob_chase(data: &[u8]) -> ChaseReport {
     let Ok(player) = draw_player(&mut input, &terrain) else {
         return ChaseReport::default();
     };
+    // The doors last, so an input from before there were any plays out as it
+    // did; and only where neither of them stands in the new walls.
+    let Ok(opens_doors) = input.ratio(1u8, 2u8) else {
+        return ChaseReport::default();
+    };
+    let Ok(walled) = with_a_door_between(&mut input, &terrain, home, player) else {
+        return ChaseReport::default();
+    };
+    let clear = [home, player].into_iter().all(|at| {
+        walled
+            .obstacles()
+            .is_free_at(P2::of(at), BODY_RADIUS, Span::on_foot(at.y))
+    });
+    let terrain = if clear { walled } else { terrain };
     let start = Instant::now();
-    let mut mob = Entity::from_spawn(0, home, template(speed, aggro), start);
+    let template = MobTemplate {
+        opens_doors: Some(opens_doors),
+        ..template(speed, aggro)
+    };
+    let mut mob = Entity::from_spawn(0, home, template, start);
     // Wounded, and pulled: the player hit it.
     mob.hp = mob.max_hp * 0.5;
     mob.threat.insert(PLAYER, 10.0);
@@ -445,6 +574,7 @@ pub fn mob_chase(data: &[u8]) -> ChaseReport {
         tick: 0,
         chase_since: None,
         leash_since: None,
+        open_since: HashMap::new(),
         report: ChaseReport {
             chases: 1,
             ..ChaseReport::default()
@@ -476,7 +606,12 @@ mod tests {
         //
         // Held along a wall, a metre closer, back out and held again, a lap
         // of five seconds that cleared the stuck clock every time.
-        const FOUND: [&[u8]; 3] = [
+        //
+        // Through a door to somebody, who leaves; back through it after them,
+        // standing open; and they are back where they stood with the mob in
+        // the doorway: the door it had gone through was wall to it again, and
+        // one step put it out of the leaf, 0.9 m up a steep bank (2026-12-24).
+        const FOUND: [&[u8]; 4] = [
             &[
                 0x00, 0x52, 0x09, 0x00, 0x00, 0x01, 0x29, 0x00, 0xc9, 0xfe, 0xff, 0xff, 0xff, 0x09,
                 0x7c, 0x50, 0x21,
@@ -488,6 +623,14 @@ mod tests {
             &[
                 0xcb, 0xda, 0x25, 0x25, 0xb5, 0xb5, 0xb5, 0xb5, 0xbd, 0x5b, 0x09, 0x00, 0x00, 0xff,
                 0x17, 0xff, 0x27, 0x61, 0xe4, 0x01, 0xc2, 0xff,
+            ],
+            &[
+                0x5a, 0x41, 0xbe, 0xc9, 0x04, 0x04, 0xc9, 0x5a, 0x09, 0x3a, 0x00, 0x50, 0xf6, 0xff,
+                0xf5, 0xf6, 0x00, 0x5a, 0x09, 0x3a, 0x00, 0x00, 0x09, 0x3a, 0x00, 0x40, 0xf6, 0xff,
+                0xff, 0xff, 0xf6, 0xf5, 0x00, 0x28, 0xff, 0xff, 0xff, 0xff, 0xaf, 0xff, 0x00, 0x03,
+                0x09, 0x4e, 0xff, 0xff, 0xff, 0xff, 0x3a, 0x00, 0x40, 0xf6, 0x00, 0x00, 0x09, 0x6e,
+                0xff, 0xff, 0xff, 0x43, 0x09, 0x00, 0x00, 0xf6, 0xff, 0x40, 0xf6, 0xff, 0xff, 0xff,
+                0xf5, 0xf6, 0x03,
             ],
         ];
         for bytes in FOUND {
@@ -545,6 +688,9 @@ mod tests {
             total.player_on_top += r.player_on_top;
             total.mob_on_top += r.mob_on_top;
             total.off_plate += r.off_plate;
+            total.doors_opened += r.doors_opened;
+            total.doors_shut += r.doors_shut;
+            total.mob_in_a_doorway += r.mob_in_a_doorway;
         }
         // The soak means nothing if the mobs never reached anyone, never
         // gave up and never went home: it has to have swung, been held and
@@ -557,7 +703,10 @@ mod tests {
             && total.healed_home > 250
             && total.evading > 50_000
             && total.player_on_top > 30_000
-            && total.mob_on_top > 3_000;
+            && total.mob_on_top > 3_000
+            && total.doors_opened > 40
+            && total.doors_shut > 40
+            && total.mob_in_a_doorway > 1_500;
         assert!(
             enough,
             "the chases did not go where the rules bite: {total:?}"

@@ -352,3 +352,95 @@ async fn a_login_in_a_shut_room_stays_in_the_room() {
         "moved out of its room: {stood:?}"
     );
 }
+
+/// A door never shuts on a vehicle, and nobody works one from aboard (vehicles,
+/// the client repo's docs/design/vehicles.md). A gate four metres wide in a
+/// wall along x = 10, with no lintel. Its owner stands 0.6 m short of it, out
+/// of the gateway, and puts a gyrocopter down there: its hull reaches into the
+/// open gateway and nobody's body does. The gate stands open past its ten
+/// seconds and is not shut by hand: shut, its leaf would be a solid inside the
+/// hull, and the gyrocopter could not move again until somebody opened it.
+/// From the seat the gate is not worked at all. The gyrocopter put away, the
+/// gate shuts by itself. On the server before this the gate shut on the hull at
+/// its ten seconds, and the rider was told they were flying.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_door_does_not_shut_on_a_vehicle_and_is_not_worked_from_one() {
+    use crate::vehicles::{says, until_says, vehicle_spawns};
+    const GYRO_KEY: &str = "res://data/loot/items/gyrocopter_key.tres";
+    const PUT_AWAY: &str = "You put your Gnomish Gyrocopter away.";
+    let gate = Obstacles::from_prisms(&[
+        Prism::rect(OUTER, Z - 8.0, INNER, Z - 2.0, 0.0, 5.0),
+        Prism::rect(OUTER, Z + 2.0, INNER, Z + 8.0, 0.0, 5.0),
+        Prism::door(OUTER, Z - 2.0, INNER, Z + 2.0, 0.0, 5.0),
+    ])
+    .expect("valid test obstacles");
+    let h = start_with_obstacles(gate).await;
+    let (session, a_id, _stale) =
+        provision_client(&h.auth_url, "gatekeeper", "gatekeepera", "Human", "Warrior").await;
+    seed_position(&h.db_url, a_id, OUTER - 0.6, Z).await;
+    give_char_item(&h.db_url, a_id, "base", 0, GYRO_KEY, 1).await;
+    let token = request_world_token(&h.auth_url, &session, a_id).await;
+    let mut a = WorldClient::start(token, &session, a_id).await;
+    a.pump_for(Duration::from_millis(300)).await;
+    let (mut b, _b_id) = player_at(&h, "gatewatch", OUTER - 2.0, Z + 1.5).await;
+
+    // The gate opened, and the gyrocopter under its owner beside it.
+    a.send_use_door(0, true);
+    assert!(wait_door(&mut a, true, Duration::from_secs(2)).await);
+    a.send_use_consumable_base(0);
+    let (msgs, _) = tokio::join!(
+        until_says(&mut a, "You take the helm of your Gnomish Gyrocopter"),
+        heard(&mut b, Duration::from_millis(500)),
+    );
+    assert_eq!(
+        vehicle_spawns(&msgs).len(),
+        1,
+        "the gyrocopter is put down: {msgs:?}"
+    );
+
+    // From the seat a door is not worked, and the rider is told why in a
+    // rider's words.
+    a.send_use_door(0, false);
+    let ((doors, lines), _) = tokio::join!(
+        heard(&mut a, Duration::from_millis(600)),
+        heard(&mut b, Duration::from_millis(600)),
+    );
+    assert!(
+        doors.is_empty()
+            && lines
+                .iter()
+                .any(|l| l == "You cannot do that while aboard."),
+        "worked from a seat: {doors:?} {lines:?}"
+    );
+
+    // Past its ten seconds the gate stands open: nobody's body is in the
+    // gateway, the hull is.
+    let long = Duration::from_secs_f32(DOOR_CLOSE_SECS + 2.0);
+    let ((a_doors, _), (b_doors, _)) = tokio::join!(heard(&mut a, long), heard(&mut b, long));
+    assert!(
+        a_doors.is_empty() && b_doors.is_empty(),
+        "the gate shut on the hull: {a_doors:?} {b_doors:?}"
+    );
+    // Nor is it shut by hand, from the ground beside it.
+    b.send_use_door(0, false);
+    let ((doors, lines), _) = tokio::join!(
+        heard(&mut b, Duration::from_millis(600)),
+        heard(&mut a, Duration::from_millis(600)),
+    );
+    assert!(
+        doors.is_empty() && lines.iter().any(|l| l == "Something is in the doorway."),
+        "shut by hand on the hull: {doors:?} {lines:?}"
+    );
+
+    // The gyrocopter put away, the gate shuts by itself.
+    a.send_use_consumable_base(0);
+    let (msgs, (b_doors, _)) = tokio::join!(
+        until_says(&mut a, PUT_AWAY),
+        heard(&mut b, Duration::from_secs(3)),
+    );
+    assert!(says(&msgs, PUT_AWAY), "{msgs:?}");
+    assert!(
+        b_doors.contains(&(0, false)),
+        "with the hull gone the gate shuts: {b_doors:?}"
+    );
+}

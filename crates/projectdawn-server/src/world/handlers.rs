@@ -776,8 +776,10 @@ pub fn handle_message(
                 send_refusal(server, client_id, refusal);
                 return Outcome::Continue;
             }
+            // Nor a door: a flier passes through walls and is in no
+            // doorway, and nobody works the world from a seat or a deck.
             ClientWorldMsg::UseDoor { .. } => {
-                send_refusal(server, client_id, FLYING_REFUSAL);
+                send_refusal(server, client_id, refusal);
                 return Outcome::Continue;
             }
             _ => {}

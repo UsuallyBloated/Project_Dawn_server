@@ -928,6 +928,25 @@ impl Obstacles {
             && self.segment_gap(i, a, b) < radius - FREE_SLACK
     }
 
+    /// Whether a body of `radius` standing at `p` with its feet at `feet` is in
+    /// a doorway: the leaf of some door, shut, would touch it there
+    /// (`leaf_meets`), whether that door stands open or shut now. Doors are the
+    /// one thing among the solids that moves, so what is asked of a place that
+    /// must answer the same later (where a vehicle sets a body down:
+    /// `vehicles::landing_spot`) is asked only of places in no doorway.
+    pub fn in_doorway(&self, p: P2, feet: f32, radius: f32) -> bool {
+        if self.doors.is_empty() || !(p.is_finite() && feet.is_finite() && radius.is_finite()) {
+            return false;
+        }
+        self.walk_near(p, radius).into_iter().any(|i| {
+            let k = i as usize;
+            self.flags[k] & FLAG_DOOR != 0
+                && self.base[k] < feet + BODY_HEIGHT
+                && self.top[k] > feet
+                && self.blocks(i, p, radius - FREE_SLACK)
+        })
+    }
+
     /// The first shut door whose leaf stops a body filling `span` that goes
     /// straight from `a` to `b`, if one does. None of those `span` leaves
     /// shut whatever else it asks (`Span::but`): they are wall, and no door
@@ -1082,6 +1101,7 @@ impl Obstacles {
             if self.flags[k] & FLAG_STAND == 0
                 || self.top[k] > max_y
                 || !self.blocks(i, p, radius - FREE_SLACK)
+                || self.is_open_leaf(i)
             {
                 continue;
             }

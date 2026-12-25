@@ -933,8 +933,11 @@ pub fn pose_ok(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> bool {
 /// (`FlightMap::landable`, ground a foot reaches from the town), dry, bare
 /// (no top of a standable solid there: a crag, a roof or a tor's tier may be
 /// one no foot reaches, and the proof that nobody climbs out of the zone
-/// covers only tops reached from the ground), and room for a body. The spot
-/// is on the ground. Everyone who leaves a vehicle goes to a spot this
+/// covers only tops reached from the ground), room for a body, and in no
+/// doorway, whether its door stands open or shut (`Obstacles::in_doorway`: a
+/// vehicle remembers the last spot that answered, `Vehicle::set_down`, and a
+/// door shut on it since would leave everyone aboard nowhere to be put). The
+/// spot is on the ground. Everyone who leaves a vehicle goes to a spot this
 /// answered for, never to wherever their seat happened to be
 /// (`Obstacles::place` is not the tool: it climbs onto tops and searches
 /// through walls).
@@ -952,7 +955,10 @@ pub fn landing_spot(terrain: &Terrain, x: f32, z: f32) -> Option<Vec3f> {
         && bare
         && terrain
             .obstacles()
-            .is_free_at(P2::new(x, z), BODY_RADIUS, Span::on_foot(ground)))
+            .is_free_at(P2::new(x, z), BODY_RADIUS, Span::on_foot(ground))
+        && !terrain
+            .obstacles()
+            .in_doorway(P2::new(x, z), ground, BODY_RADIUS))
     .then_some(Vec3f { x, y: ground, z })
 }
 
@@ -960,7 +966,8 @@ pub fn landing_spot(terrain: &Terrain, x: f32, z: f32) -> Option<Vec3f> {
 /// it may: water a swimmer reaches from the town (`FlightMap::landable`),
 /// with room for a body where it would float there (its feet `FLOAT_DRAFT`
 /// under the surface) or, where the water is waded, stand on the bed. Water
-/// is a road: from there the body swims or wades ashore like anyone.
+/// is a road: from there the body swims or wades ashore like anyone. Never in
+/// a doorway (a water gate), as on the ground (`landing_spot`).
 pub fn water_spot(terrain: &Terrain, x: f32, z: f32) -> Option<Vec3f> {
     if !(x.is_finite() && z.is_finite()) {
         return None;
@@ -972,7 +979,10 @@ pub fn water_spot(terrain: &Terrain, x: f32, z: f32) -> Option<Vec3f> {
     (terrain.flight_map().landable(x, z)
         && terrain
             .obstacles()
-            .is_free_at(P2::new(x, z), BODY_RADIUS, Span::in_air(y)))
+            .is_free_at(P2::new(x, z), BODY_RADIUS, Span::in_air(y))
+        && !terrain
+            .obstacles()
+            .in_doorway(P2::new(x, z), y, BODY_RADIUS))
     .then_some(Vec3f { x, y, z })
 }
 

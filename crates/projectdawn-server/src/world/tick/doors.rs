@@ -5,17 +5,21 @@
 use super::movement::run_speed;
 use super::*;
 use crate::world::doors::{
-    can_touch, doorway_held, within_reach, Passer, DOORWAY_LEAD_SECS, DOOR_CLOSE_SECS,
+    can_touch, doorway_held, doorway_held_by_hull, within_reach, Passer, DOORWAY_LEAD_SECS,
+    DOOR_CLOSE_SECS,
 };
 use crate::world::obstacles::P2;
 
 /// A player's body as a closing door sees it, with the way it goes in the next
 /// `DOORWAY_LEAD_SECS` at the pace it has now: the direction the movement step
 /// takes this tick (`PerConnection::acting_direction`), so none for a body that
-/// stands still, is held or dead, or whose player has gone.
+/// stands still, is held or dead, or whose player has gone. A body aboard a
+/// vehicle is where its seat or its place on the deck is, and goes where the
+/// vehicle goes: its own direction is the helm's, or a walk across the deck,
+/// in the vehicle's frame (the hull answers for the vehicle: `hull_in`).
 fn passer(c: &PerConnection, now: Instant) -> Passer {
     let dir = c.acting_direction(now);
-    if dir.x == 0.0 && dir.z == 0.0 {
+    if c.aboard.is_some() || (dir.x == 0.0 && dir.z == 0.0) {
         return Passer::standing(c.pos);
     }
     let reach = run_speed(c) * DOORWAY_LEAD_SECS;
@@ -37,6 +41,7 @@ pub(super) fn run_doors(
         enemies,
         terrain,
         open_since,
+        vehicles,
         ..
     } = world;
     let obstacles = terrain.obstacles();
@@ -76,6 +81,13 @@ pub(super) fn run_doors(
         });
         doorway_held(obstacles, door, bodies)
     };
+    // A vehicle's hull in the doorway, where it is now (this step runs before
+    // the vehicles'): nobody need be aboard it.
+    let hull_in = |door: u16| {
+        vehicles
+            .values()
+            .any(|v| doorway_held_by_hull(obstacles, door, v.kind, v.pose))
+    };
 
     for (client_id, id, open) in q.use_door_intents.drain(..) {
         let Some(conn) = connections.get(&client_id).filter(|c| c.in_world) else {
@@ -110,6 +122,10 @@ pub(super) fn run_doors(
             handlers::send_refusal(&mut *server, client_id, "Someone is in the doorway.");
             continue;
         }
+        if !open && hull_in(id) {
+            handlers::send_refusal(&mut *server, client_id, "Something is in the doorway.");
+            continue;
+        }
         if obstacles.set_open(id, open) {
             if open {
                 open_since.insert(id, now);
@@ -124,7 +140,7 @@ pub(super) fn run_doors(
     // Open long enough: it shuts, or waits for whoever is in the doorway and
     // tries again next tick.
     open_since.retain(|&id, since| {
-        if now.duration_since(*since).as_secs_f32() < DOOR_CLOSE_SECS || held(id) {
+        if now.duration_since(*since).as_secs_f32() < DOOR_CLOSE_SECS || held(id) || hull_in(id) {
             return true;
         }
         if obstacles.set_open(id, false) {

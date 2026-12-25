@@ -262,8 +262,10 @@ pub(in crate::world) fn water_refusal(
 /// of use: the spot of the vehicle's medium when it is known, an air
 /// vehicle's on the ground and a boat's in the water; either when it is
 /// not), else the town's arrival point with an error in the log: the ground
-/// and the water do not change, so a spot that answered once answers again,
-/// and this is a guard against a bug, not a path a player can take.
+/// and the water do not change, and a spot is in no doorway (doors are the
+/// one thing among the solids that moves: `rules::landing_spot`), so a spot
+/// that answered once answers again, and this is a guard against a bug, not
+/// a path a player can take.
 fn checked_set_down(terrain: &Terrain, medium: Option<Medium>, spot: Vec3f) -> Vec3f {
     let found = match medium {
         Some(m) => rules::set_down_spot(terrain, m, spot.x, spot.z),

@@ -299,6 +299,30 @@ mod tests {
         assert!(held > 1_000 && clear > 1_000, "{held} held, {clear} clear");
     }
 
+    /// The same of a leaf hung over open ground, with nothing else over the
+    /// spot under it (a door at the head of an outside stair): open, it was
+    /// not there and the ground below was bare; shut, it was a top over that
+    /// ground. The ground under it is no spot either way.
+    #[test]
+    fn the_ground_under_a_hung_leaf_answers_the_same_open_or_shut() {
+        use crate::world::vehicles::landing_spot;
+        let solids = [Prism::door(-0.5, -0.1, 0.5, 0.1, 2.5, 4.5)];
+        let t = Terrain::flat(20, 20.0, 0.0)
+            .with_obstacles(Arc::new(Obstacles::from_prisms(&solids).unwrap()));
+        let o = t.obstacles();
+        for open in [false, true] {
+            o.set_open(0, open);
+            assert!(
+                landing_spot(&t, 0.0, 0.0).is_none(),
+                "under the leaf, open {open}"
+            );
+            assert!(
+                landing_spot(&t, 0.0, 1.0).is_some(),
+                "beside it, open {open}"
+            );
+        }
+    }
+
     /// A doorway is no place to set a body down from a vehicle, nor to put a
     /// vehicle down, whether its door stands open or shut; and whatever the
     /// door does, a spot answers as it did. A vehicle remembers the last spot

@@ -554,6 +554,25 @@ pub const FLYING_REFUSAL: &str = "You cannot do that while flying.";
 /// first with the same words.
 pub const ABOARD_REFUSAL: &str = "You cannot do that while aboard.";
 
+/// The line a body that can touch nothing is refused with (`untouchable`: a
+/// GM in flight, anyone aboard a vehicle), `None` for a body that may act.
+/// Asked here when a message arrives, and again by every tick step that acts
+/// on a queued message after the step that takes people aboard
+/// (`vehicles::apply_requests`): a `Board` and a `LootAll` or a `UseDoor`
+/// drained in one tick were both let through here, with the body still on
+/// foot, and the second was then carried out from the seat the first had
+/// given it, measured from where the vehicle had put the body (the review of
+/// 2026-12-24).
+pub fn untouchable_refusal(conn: &PerConnection) -> Option<&'static str> {
+    if conn.aboard.is_some() {
+        Some(ABOARD_REFUSAL)
+    } else if conn.flight.is_some() {
+        Some(FLYING_REFUSAL)
+    } else {
+        None
+    }
+}
+
 /// The speed a `GmCommand` `fly` argument asks for: `Some(None)` to land,
 /// `Some(Some(speed))` to fly, `None` for anything else (a speed that is not
 /// a finite number inside [`MIN_FLY_SPEED`, `MAX_FLY_SPEED`], rule A3). An
@@ -749,13 +768,8 @@ pub fn handle_message(
     // skill is told privately (the client drops what it began); a swing is
     // dropped silently, as under a mez or a stun, since it arrives at the
     // swing rate. The honest client refuses all three first.
-    if conn.untouchable() {
+    if let Some(refusal) = untouchable_refusal(conn) {
         let caster = conn.char_id as u64;
-        let refusal = if conn.aboard.is_some() {
-            ABOARD_REFUSAL
-        } else {
-            FLYING_REFUSAL
-        };
         match &msg {
             ClientWorldMsg::Attack { .. } => return Outcome::Continue,
             ClientWorldMsg::CastStartBroadcast { .. } | ClientWorldMsg::CastSpell { .. } => {

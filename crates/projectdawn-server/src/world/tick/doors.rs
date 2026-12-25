@@ -93,6 +93,13 @@ pub(super) fn run_doors(
         let Some(conn) = connections.get(&client_id).filter(|c| c.in_world) else {
             continue;
         };
+        // Asked again here: a door use let through with the body on foot is
+        // not carried out from the seat a `Board` of the same tick gave it
+        // (`handlers::untouchable_refusal`).
+        if let Some(refusal) = handlers::untouchable_refusal(conn) {
+            handlers::send_refusal(&mut *server, client_id, refusal);
+            continue;
+        }
         let Some(door) = obstacles.door(id) else {
             // No honest client names a door that is not there.
             tracing::info!(char_id = conn.char_id, door = id, "UseDoor names no door");

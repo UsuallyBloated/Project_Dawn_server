@@ -1061,15 +1061,17 @@ fn wrong_on_deck(kind: &VehicleKind, deck: &Deck, body: &OnDeck) -> Option<Strin
 }
 
 /// Whether a body may be set down at `p`, by the soak's own reading of the
-/// design: on the ground, dry, bare (no standable top over the ground
-/// there), room for a body, and ground a foot reaches from the town.
+/// design: on the ground, dry, bare (no standable top over the ground under
+/// any part of the body: under a roof's edge is not bare, and a crack between
+/// two roofs that a point fits through is no way down for a body), room for
+/// a body, and ground a foot reaches from the town.
 fn is_landing(terrain: &Terrain, p: Vec3f) -> bool {
     let ground = terrain.ground(p.x, p.z);
     (p.y - ground).abs() <= EPS
         && terrain.water_level(p.x, p.z).is_none()
         && terrain
             .obstacles()
-            .stand_top(P2::new(p.x, p.z), f32::MAX)
+            .top_under(P2::new(p.x, p.z), BODY_RADIUS, f32::MAX)
             .is_none_or(|top| top <= ground)
         && terrain
             .obstacles()

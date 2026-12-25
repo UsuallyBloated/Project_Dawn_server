@@ -947,6 +947,28 @@ impl Obstacles {
         })
     }
 
+    /// Whether nothing that is stood on is over any part of a body of
+    /// `radius` at `p` above `ground`: no top of a standable solid, and no
+    /// door's leaf either, open or shut. What a vehicle asks of a place before
+    /// it sets a body down there (`vehicles::landing_spot`). Asked of the
+    /// body's whole width and not of the point under its middle: between the
+    /// two halves of a roof there can be a crack of sky a point fits through
+    /// and a body does not, and the ground under it is the inside of a house.
+    /// And asked of a leaf however it stands, so that what a place answers
+    /// does not change when a door moves (a leaf hung over open ground, at the
+    /// top of an outside stair, is over the ground below it either way).
+    pub fn bare_over(&self, p: P2, ground: f32, radius: f32) -> bool {
+        if !(p.is_finite() && ground.is_finite() && radius.is_finite()) {
+            return false;
+        }
+        !self.walk_near(p, radius).into_iter().any(|i| {
+            let k = i as usize;
+            self.flags[k] & FLAG_STAND != 0
+                && self.top[k] > ground
+                && self.blocks(i, p, radius - FREE_SLACK)
+        })
+    }
+
     /// The first shut door whose leaf stops a body filling `span` that goes
     /// straight from `a` to `b`, if one does. None of those `span` leaves
     /// shut whatever else it asks (`Span::but`): they are wall, and no door

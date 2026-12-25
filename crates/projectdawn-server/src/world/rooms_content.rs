@@ -726,3 +726,90 @@ fn with_the_doors_shut_nobody_leaves_a_room_by_walking_and_jumping() {
     assert!(bad.is_empty(), "{} {bad:#?}", bad.len());
     assert!(places > 100_000, "the search went nowhere");
 }
+
+/// A vehicle is no way into a house. Wherever in or about a building of
+/// Coldrun the landing rule would set a body down (`vehicles::landing_spot`),
+/// a foot walks to that ground with every door in the town shut: the real
+/// step, from the streets about the building, comes to it. So nobody is set
+/// down in a room: not through a crack of sky between the halves of its roof
+/// (a point fits through one, a body does not, and the rule asks of a body's
+/// whole width), nor through a hole in it.
+#[test]
+fn a_vehicle_sets_nobody_down_where_no_foot_comes_with_the_doors_shut() {
+    use super::vehicles::landing_spot;
+    /// How far round a building the streets are walked, m.
+    const ABOUT: f32 = 4.0;
+    /// How near a landing spot a foot must have come, across and in height.
+    const NEAR: f32 = 0.45;
+    const NEAR_UP: f32 = 0.5;
+    /// How finely each building and a pace round it are asked, m.
+    const GRID: f32 = 0.2;
+    let t = town_shut();
+    let all = buildings();
+    let out_of_doors: Vec<Vec3f> = streets(&t, &all).values().map(|&(p, _)| p).collect();
+    let asked = AtomicUsize::new(0);
+    let bad = over_cores(all.len(), |n| {
+        let b = &all[n];
+        let within = |p: Vec3f, by: f32| {
+            p.x >= b.lo.x - by && p.x <= b.hi.x + by && p.z >= b.lo.z - by && p.z <= b.hi.z + by
+        };
+        let seeds: Vec<Vec3f> = out_of_doors
+            .iter()
+            .copied()
+            .filter(|p| within(*p, ABOUT))
+            .collect();
+        let mut w = Walker::new(&t);
+        let walked = Reach::from(&mut w, &seeds, |p| within(p, ABOUT), 0.25, 8);
+        let mut by_cell: HashMap<(i32, i32), Vec<Vec3f>> = HashMap::new();
+        for p in &walked.at {
+            by_cell
+                .entry((p.x.floor() as i32, p.z.floor() as i32))
+                .or_default()
+                .push(*p);
+        }
+        let came_to = |s: Vec3f| {
+            let (cx, cz) = (s.x.floor() as i32, s.z.floor() as i32);
+            (-1..=1).any(|dx| {
+                (-1..=1).any(|dz| {
+                    by_cell.get(&(cx + dx, cz + dz)).is_some_and(|ps| {
+                        ps.iter()
+                            .any(|p| p.xz_distance_to(s) <= NEAR && (p.y - s.y).abs() <= NEAR_UP)
+                    })
+                })
+            })
+        };
+        let mut bad = Vec::new();
+        if seeds.is_empty() {
+            bad.push(format!("{}: no street about it", b.name));
+        }
+        let mut x = b.lo.x - 1.0;
+        while x <= b.hi.x + 1.0 {
+            let mut z = b.lo.z - 1.0;
+            while z <= b.hi.z + 1.0 {
+                if let Some(spot) = landing_spot(&t, x, z) {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    if !came_to(spot) {
+                        bad.push(format!(
+                            "{}: set down at ({:.1}, {:.2}, {:.1})",
+                            b.name, spot.x, spot.y, spot.z
+                        ));
+                    }
+                }
+                z += GRID;
+            }
+            x += GRID;
+        }
+        bad
+    });
+    println!(
+        "{} landing spots in and about {} buildings, {} of them no foot comes to",
+        asked.load(Ordering::Relaxed),
+        all.len(),
+        bad.len()
+    );
+    assert!(
+        bad.is_empty(),
+        "a vehicle would set a body down where no foot walks with the doors shut: {:#?}",
+        &bad[..bad.len().min(60)]
+    );
+}

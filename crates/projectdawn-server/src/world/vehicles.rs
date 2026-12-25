@@ -931,9 +931,12 @@ pub fn pose_ok(terrain: &Terrain, kind: &VehicleKind, pose: Pose) -> bool {
 
 /// Where a body over `(x, z)` may be set down, when it may: landable ground
 /// (`FlightMap::landable`, ground a foot reaches from the town), dry, bare
-/// (no top of a standable solid there: a crag, a roof or a tor's tier may be
-/// one no foot reaches, and the proof that nobody climbs out of the zone
-/// covers only tops reached from the ground), room for a body, and in no
+/// (no top of a standable solid over any part of the body there,
+/// `Obstacles::bare_over`: a crag, a roof or a tor's tier may be one no foot
+/// reaches, and the proof that nobody climbs out of the zone covers only
+/// tops reached from the ground; and under a roof is the inside of a house,
+/// which a crack of sky between the roof's halves is no way into), room for
+/// a body, and in no
 /// doorway, whether its door stands open or shut (`Obstacles::in_doorway`: a
 /// vehicle remembers the last spot that answered, `Vehicle::set_down`, and a
 /// door shut on it since would leave everyone aboard nowhere to be put). The
@@ -948,8 +951,7 @@ pub fn landing_spot(terrain: &Terrain, x: f32, z: f32) -> Option<Vec3f> {
     let ground = terrain.ground(x, z);
     let bare = terrain
         .obstacles()
-        .stand_top(P2::new(x, z), f32::MAX)
-        .is_none_or(|top| top <= ground);
+        .bare_over(P2::new(x, z), ground, BODY_RADIUS);
     (terrain.flight_map().landable(x, z)
         && terrain.water_level(x, z).is_none()
         && bare
@@ -1114,12 +1116,14 @@ const BETWEEN_INSET: f32 = 0.05;
 
 /// Whether no floor or roof stands between a body's feet at `feet` and a
 /// hull's base at `base` over `p`: with the hull above, no underside of a
-/// solid over the point below the base; with it below, no top stood on over
-/// the point above the base (the top the body stands on, when there is one).
+/// solid over a body's width about the point below the base (not over the
+/// point alone: a crack between the halves of a roof is no way aboard from
+/// inside the house); with it below, no top stood on over the point above
+/// the base (the top the body stands on, when there is one).
 fn nothing_between(obstacles: &super::obstacles::Obstacles, p: P2, feet: f32, base: f32) -> bool {
     if base > feet {
         obstacles
-            .ceiling(p, 0.0, feet)
+            .ceiling(p, BODY_RADIUS, feet)
             .is_none_or(|under| under >= base)
     } else {
         obstacles.stand_top(p, feet).is_none_or(|top| top <= base)
@@ -1986,6 +1990,59 @@ seats = [[0.0, 0.0, 0.0]]
         assert!(
             landing_spot(&walled, -90.0, -90.0).is_none(),
             "the mountains are no landing"
+        );
+    }
+
+    /// Under a roof is the inside of a house, and a crack of sky between the
+    /// two halves of the roof is no way in or out: nobody is set down
+    /// through it, and nobody under it goes aboard a hull that rests on the
+    /// roof. A point fits through such a crack; a body does not, and both
+    /// rules ask of a body's whole width. Nor is a body set down under a
+    /// roof's edge, with its middle under the sky and its side under the
+    /// eaves. (Coldrun's roofs have such cracks: with the rule asked of the
+    /// point under a body's middle, fourteen spots along one waterfront house
+    /// were ground no foot comes to with the doors shut.)
+    #[test]
+    fn a_crack_between_two_roofs_is_no_way_down_and_no_way_aboard() {
+        // Two halves of a roof 3 m up, a hand's breadth of sky between them
+        // along x = 0.
+        let t = flat_with(&[
+            floor_prism(-6.0, -6.0, -0.1, 6.0, 3.0, 3.3),
+            floor_prism(0.1, -6.0, 6.0, 6.0, 3.0, 3.3),
+        ]);
+        assert!(
+            t.obstacles()
+                .stand_top(P2::new(0.0, 0.0), f32::MAX)
+                .is_none(),
+            "the crack is open sky over the point"
+        );
+        assert!(
+            landing_spot(&t, 0.0, 0.0).is_none(),
+            "set down through a crack in the roof"
+        );
+        assert!(landing_spot(&t, -3.0, 0.0).is_none(), "under the roof");
+        // Outside the eaves: no nearer than a body's width.
+        assert!(
+            landing_spot(&t, 6.0 + BODY_RADIUS * 0.5, 0.0).is_none(),
+            "set down with its side under the eaves"
+        );
+        assert!(
+            landing_spot(&t, 6.0 + BODY_RADIUS + 0.05, 0.0).is_some(),
+            "clear of the eaves is bare ground"
+        );
+        // A gyrocopter at rest on the roof, over the crack; a body in the
+        // house, under the crack.
+        let gyro = gyrocopter();
+        let on_the_roof = at(0.0, 3.3, 0.0, 0.0);
+        assert!(air_pose_ok(&t, gyro, on_the_roof));
+        let in_the_house = V(0.0, 0.0, 0.0);
+        assert!(
+            in_boarding_reach(&flat_with(&[]), gyro, on_the_roof, in_the_house),
+            "in reach with no roof between"
+        );
+        assert!(
+            !in_boarding_reach(&t, gyro, on_the_roof, in_the_house),
+            "boarded through a crack in the roof"
         );
     }
 

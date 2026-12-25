@@ -444,3 +444,87 @@ async fn a_door_does_not_shut_on_a_vehicle_and_is_not_worked_from_one() {
         "with the hull gone the gate shuts: {b_doors:?}"
     );
 }
+
+/// What is asked in the very tick of boarding is not carried out from the
+/// seat. A `Board`, a `UseDoor` and a `LootAll` that reach the server together
+/// are all read with the body still on foot, so the gate that refuses a rider
+/// lets all three by; the body is then seated, and the door and the loot were
+/// worked from where the vehicle had put it. The steps that act ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_asked_in_the_tick_of_boarding_is_not_done_from_the_seat() {
+    use crate::vehicles::{says, until_says, vehicle_spawns};
+    const GYRO_KEY: &str = "res://data/loot/items/gyrocopter_key.tres";
+    const BREAD: &str = "res://data/loot/items/bread_loaf.tres";
+    const ABOARD: &str = "You cannot do that while aboard.";
+    let gate = Obstacles::from_prisms(&[
+        Prism::rect(OUTER, Z - 8.0, INNER, Z - 2.0, 0.0, 5.0),
+        Prism::rect(OUTER, Z + 2.0, INNER, Z + 8.0, 0.0, 5.0),
+        Prism::door(OUTER, Z - 2.0, INNER, Z + 2.0, 0.0, 5.0),
+    ])
+    .expect("valid test obstacles");
+    let h = start_with_obstacles(gate).await;
+    let (session, a_id, _stale) =
+        provision_client(&h.auth_url, "boarder", "boardera", "Human", "Warrior").await;
+    // (Far enough from the shut gate for the hull to lie beside it, near
+    // enough for a hand to reach it from the ground and from the seat.)
+    seed_position(&h.db_url, a_id, OUTER - 2.6, Z).await;
+    give_char_item(&h.db_url, a_id, "base", 0, GYRO_KEY, 1).await;
+    give_char_item(&h.db_url, a_id, "base", 1, BREAD, 1).await;
+    let token = request_world_token(&h.auth_url, &session, a_id).await;
+    let mut a = WorldClient::start(token, &session, a_id).await;
+    a.pump_for(Duration::from_millis(300)).await;
+
+    // A loaf dropped at the owner's feet, the gyrocopter put down beside the
+    // shut gate, and its owner on foot again beside both.
+    a.send_drop_item("base", 1, 1);
+    let bag = a
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(2), |m| {
+            matches!(m, ServerWorldMsg::LootBagSpawn { .. })
+        })
+        .await
+        .and_then(|m| match m {
+            ServerWorldMsg::LootBagSpawn { bag_id, .. } => Some(bag_id),
+            _ => None,
+        })
+        .expect("the loaf lies on the ground");
+    a.send_use_consumable_base(0);
+    let msgs = until_says(&mut a, "You take the helm of your Gnomish Gyrocopter").await;
+    let spawns = vehicle_spawns(&msgs);
+    assert_eq!(spawns.len(), 1, "the gyrocopter is put down: {msgs:?}");
+    let vehicle = spawns[0].0;
+    // (A body waits a moment between two places, each way.)
+    a.pump_for(Duration::from_millis(2500)).await;
+    a.send_disembark();
+    let msgs = until_says(&mut a, "You step down.").await;
+    assert!(says(&msgs, "You step down."), "{msgs:?}");
+    a.pump_for(Duration::from_millis(2500)).await;
+
+    // All three in one batch: aboard, and neither the gate nor the loaf moved.
+    a.send_board(vehicle, protocol::world::ANY_SEAT);
+    a.send_use_door(0, true);
+    a.send_loot_all(bag);
+    let msgs = a.collect_for(Duration::from_millis(900)).await;
+    let lines = system_lines(&msgs);
+    assert!(
+        lines.iter().any(|l| l.starts_with("You take the helm")),
+        "the boarding itself went through: {lines:?}"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, ServerWorldMsg::DoorState { .. })),
+        "the gate was worked from the seat: {msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(|m| matches!(
+            m,
+            ServerWorldMsg::LootGranted { .. } | ServerWorldMsg::InventoryDelta { .. }
+        )) && !crate::vehicles::despawned(&msgs, bag),
+        "the loaf was taken from the seat: {msgs:?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|l| *l == ABOARD).count(),
+        2,
+        "each was refused in a rider's words: {lines:?}"
+    );
+}

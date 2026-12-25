@@ -54,6 +54,13 @@ pub(super) async fn apply_loot_intents(
             let Some(looter_conn) = connections.get(&(intent.looter as ClientId)) else {
                 continue;
             };
+            // Asked again here: loot let through with the body on foot is not
+            // taken from the seat a `Board` of the same tick gave it
+            // (`handlers::untouchable_refusal`).
+            if let Some(refusal) = handlers::untouchable_refusal(looter_conn) {
+                handlers::send_refusal(&mut *server, intent.looter as ClientId, refusal);
+                continue;
+            }
             let looter_pos = looter_conn.pos;
 
             // Corpse / resurrection Slice 2 — corpse loot. Corpses share the
@@ -725,9 +732,14 @@ pub(super) async fn apply_loot_intents(
     if !loot_to_cursor_intents.is_empty() {
         for (looter, bag_id) in loot_to_cursor_intents.drain(..) {
             let looter_cid = looter as ClientId;
-            let Some(looter_pos) = connections.get(&looter_cid).map(|c| c.pos) else {
+            let Some(looter_conn) = connections.get(&looter_cid) else {
                 continue;
             };
+            if let Some(refusal) = handlers::untouchable_refusal(looter_conn) {
+                handlers::send_refusal(&mut *server, looter_cid, refusal);
+                continue;
+            }
+            let looter_pos = looter_conn.pos;
             let (stack, dropped_by_a_player) = {
                 let Some(bag) = loot_bags.get_mut(&bag_id) else {
                     handlers::send_refusal(&mut *server, looter_cid, "That isn't there any more.");

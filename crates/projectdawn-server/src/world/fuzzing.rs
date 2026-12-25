@@ -1886,7 +1886,22 @@ on {:?}",
         // footing (the ground or a top), out of swimming depth, that asked
         // for one with a Move's rising `jumping` flag; and from no other.
         let wanted_jump = self.conn.jump_wanted;
-        let floor_before = body_floor_at(terrain, before.x, before.z, before.y, ON_TOP);
+        // The floor at its feet: a top as near as `ON_TOP` over them is one it
+        // stands on, but no nearer than its head has room for. A top its head
+        // would not fit on is not under the body: the body is in it. (A GM
+        // who had flown into a rock was flung, in there, up to where a slab's
+        // underside stopped his head, a centimetre short of the rock's top.
+        // Counted as standing on that top, he was a free body, and every rule
+        // for a free body was asked of one the server rightly let back down
+        // into the rock: the fuzzer's find of 2026-12-24, the eighth of the
+        // found walks.)
+        let head_room = bases_over_its_rim(terrain, before.x, before.z)
+            .into_iter()
+            .filter(|base| *base >= before.y + BODY_HEIGHT - WALK_EPS)
+            .fold(f32::INFINITY, f32::min)
+            - (before.y + BODY_HEIGHT);
+        let on_top = ON_TOP.min(head_room.max(0.0) + WALK_EPS);
+        let floor_before = body_floor_at(terrain, before.x, before.z, before.y, on_top);
         let jumps = wanted_jump
             && !dead
             && flight_before.is_none()
@@ -3013,7 +3028,18 @@ mod tests {
         // (room for its head on the top it would step onto), so it held the
         // body up a tread higher, on a tread the server lets it down from
         // (2026-12-24).
-        const FOUND: [&[u8]; 7] = [
+        // The eighth was the soak's as well: a GM who had flown into a rock
+        // was flung, in there, up to where a slab's underside stopped his
+        // head, a centimetre short of the rock's top. The soak counts a top
+        // within two centimetres over a body's feet as the floor it stands
+        // on, so it took him for a free body standing on the rock and asked
+        // of him what it asks of one: not to fall through that floor, and to
+        // have room where he came to. The server could not stand him on a top
+        // his head has no room on, and let him back down into the rock he was
+        // in. A top is a body's floor only as far over its feet as its head
+        // has room (2026-12-24; found on the vehicles branch's corpus, in the
+        // open doors build as shipped).
+        const FOUND: [&[u8]; 8] = [
             &[
                 0xc6, 0xc6, 0x7e, 0x10, 0xf2, 0x00, 0x99, 0x21, 0x00, 0x9b, 0x89, 0x00, 0x00, 0x00,
                 0x31, 0xff, 0x21, 0x9d, 0xb1, 0xb1, 0x67, 0x69, 0x76, 0x65, 0x20, 0xce, 0x45, 0x2b,
@@ -3117,6 +3143,17 @@ mod tests {
                 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x60, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
                 0xff, 0xff, 0x0f, 0x00, 0x00, 0x67, 0x65, 0x8b, 0x25, 0x8b, 0x00, 0x00, 0x0a, 0x67,
                 0xff, 0x65, 0x41, 0x2b, 0x10, 0xf1, 0xff, 0x68, 0xff, 0x0d, 0xa8, 0x98, 0x21,
+            ],
+            &[
+                0x0a, 0x67, 0xff, 0x65, 0x69, 0x01, 0xf2, 0x57, 0x67, 0xde, 0x78, 0xf3, 0x8c, 0x71,
+                0xff, 0xff, 0x59, 0x71, 0x71, 0x9d, 0x71, 0x71, 0x71, 0xd6, 0x8d, 0x71, 0x71, 0xef,
+                0xff, 0x71, 0x70, 0x9d, 0x71, 0x71, 0x71, 0xd6, 0x97, 0x71, 0x71, 0xf4, 0xbf, 0xff,
+                0x00, 0x00, 0x60, 0xad, 0x00, 0xff, 0x35, 0x2e, 0x65, 0x08, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x4e,
+                0x01, 0x00, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x4e, 0x44, 0x4e, 0x4e,
+                0x4e, 0x4e, 0x4e, 0x4e, 0x4e, 0x71, 0x71, 0xd6, 0x03, 0x3a, 0x00, 0x00, 0x00, 0x08,
+                0x71, 0x71, 0xa8, 0x71, 0x71, 0xd6, 0x84, 0x97, 0x71, 0x71, 0xa8, 0x71, 0x71, 0xd6,
+                0x84, 0x97, 0x6a, 0x71, 0x0d, 0x5c, 0xd6, 0x84, 0x97, 0x2e, 0xff,
             ],
         ];
         for bytes in FOUND {

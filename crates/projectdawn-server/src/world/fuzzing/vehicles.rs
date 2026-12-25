@@ -2692,16 +2692,43 @@ impl Voyage {
                             self.report.put_aside += 1;
                         }
                         // The soak's own book of where a body in the air left
-                        // its footing: in the air, or come to stand again, it
-                        // is never more than a jump over there.
+                        // its footing. In the air it goes up by its own speed,
+                        // or is carried onto a top no more than a step over
+                        // that footing and rises on from there: the ground's
+                        // rule since the interiors, a jump up a step is taken
+                        // as a jump (`fall::vertical_step`), and a deck is
+                        // walked by the ground's rule. (Before, a top met on
+                        // the way up was landed on, and this book said "never
+                        // more than a jump over there": the long run of
+                        // 2026-12-24, voyage 684, was that rule and not the
+                        // deck.) What must never come back is the step going
+                        // up with the body: carried onto a top a step over its
+                        // feet at every height of a jump, it mounted what
+                        // stood a jump and a step up (the review of
+                        // 2026-12-22). The first of the two asks that.
                         if !from.vertical.airborne {
                             self.left_at[who] = body.vertical.airborne.then_some(from.pos.y);
                         }
                         if let Some(left) = self.left_at[who] {
+                            let speed = if from.vertical.airborne {
+                                from.vertical.vy
+                            } else {
+                                crate::world::fall::JUMP_SPEED
+                            };
                             assert!(
-                                body.pos.y <= left + JUMP_RISE + 2e-3,
+                                rise <= speed.max(0.0) * dt + EPS
+                                    || body.pos.y <= left + STEP_UP + EPS,
+                                "player {cid} in the air was carried {rise:.3} m up in a tick, \
+                                 to {:.3} m over where it left its footing: more than its own \
+                                 speed ({speed}) takes it, and onto more than a step over \
+                                 there, from {from:?} to {body:?}, {}",
+                                body.pos.y - left,
+                                self.what()
+                            );
+                            assert!(
+                                body.pos.y <= left + STEP_UP + JUMP_RISE + 2e-3,
                                 "player {cid} is {:.3} m over where it left its footing, more \
-                                 than a jump, at {body:?}, {}",
+                                 than a step and a jump, at {body:?}, {}",
                                 body.pos.y - left,
                                 self.what()
                             );

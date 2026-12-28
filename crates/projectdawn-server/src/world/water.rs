@@ -33,9 +33,11 @@ pub const FLOAT_DRAFT: f32 = 1.3;
 /// nothing. Shallower water does not, and the fall goes on to the bed.
 pub const CUSHION_DEPTH: f32 = 2.0;
 /// A swimmer's speed as a share of its run speed (so a snare or a heavy pack
-/// slows it too). The design's figure with no Swimming skill; the skill that
-/// raises it to 0.70 comes with slice 2. Lockstep with `player.gd`.
-pub const SWIM_SPEED_SHARE: f32 = 0.35;
+/// slows it too), with no Swimming skill: Monsters and Memories' minimum
+/// ("Raise minimum swimming speed to 40% of run speed", patch notes 4; the
+/// user, 2026-12-17; it was 0.35). The skill raises it to
+/// `SWIM_SPEED_SHARE_MASTER`. Lockstep with `utility_skill_definitions.gd`.
+pub const SWIM_SPEED_SHARE: f32 = 0.40;
 /// A water is looked for this many radii from its centre (its outline
 /// wobbles, and the terrain author blends the shore back into the ground
 /// past the radius). Lockstep with `ZoneLayout.WATER_REACH`.
@@ -136,12 +138,17 @@ pub struct River {
 
 /// Where a point lies against a river: the level and the current mid-stream
 /// at the nearest point of its line, the way the line runs there (a unit
-/// vector, source to mouth), and how far the point is from the line.
+/// vector, source to mouth), how steeply the surface falls there (metres
+/// down for each metre along; where the nearest point is a point of the
+/// line, the wedge outside a bend, as steeply as the steeper of the
+/// stretches that meet there, so a bend in a rapid is part of the rapid),
+/// and how far the point is from the line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RiverAt {
     level: f32,
     speed: f32,
     along: (f32, f32),
+    grade: f32,
     off: f32,
     half: f32,
 }
@@ -150,8 +157,8 @@ impl River {
     /// The nearest point of the line to (x, z), within its reach.
     fn at(&self, x: f32, z: f32) -> Option<RiverAt> {
         let half = self.width * 0.5;
-        let mut best: Option<RiverAt> = None;
-        for pair in self.points.windows(2) {
+        let mut best: Option<(usize, f32, RiverAt)> = None;
+        for (i, pair) in self.points.windows(2).enumerate() {
             let (a, b) = (&pair[0], &pair[1]);
             let (abx, abz) = (b.at[0] - a.at[0], b.at[1] - a.at[1]);
             let len_sq = abx * abx + abz * abz;
@@ -159,18 +166,45 @@ impl River {
             let (px, pz) = (a.at[0] + abx * t, a.at[1] + abz * t);
             let off = ((x - px).powi(2) + (z - pz).powi(2)).sqrt();
             // Keep-only-when-nearer: NaN compares false and is no river.
-            if off <= half * RIVER_REACH && best.is_none_or(|b| off < b.off) {
+            if off <= half * RIVER_REACH && best.is_none_or(|(_, _, b)| off < b.off) {
                 let len = len_sq.sqrt();
-                best = Some(RiverAt {
-                    level: a.level + (b.level - a.level) * t,
-                    speed: a.speed + (b.speed - a.speed) * t,
-                    along: (abx / len, abz / len),
-                    off,
-                    half,
-                });
+                best = Some((
+                    i,
+                    t,
+                    RiverAt {
+                        level: a.level + (b.level - a.level) * t,
+                        speed: a.speed + (b.speed - a.speed) * t,
+                        along: (abx / len, abz / len),
+                        grade: self.grade_of(i),
+                        off,
+                        half,
+                    },
+                ));
             }
         }
-        best
+        best.map(|(i, t, mut at)| {
+            // At a point of the line the stretch on its other side meets it
+            // too (none past the source or the mouth).
+            let other = if t <= 0.0 {
+                i.checked_sub(1)
+            } else if t >= 1.0 && i + 2 < self.points.len() {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(j) = other {
+                at.grade = at.grade.max(self.grade_of(j));
+            }
+            at
+        })
+    }
+
+    /// How steeply stretch `i` (point `i` to point `i + 1`) falls, metres
+    /// down for each metre along.
+    fn grade_of(&self, i: usize) -> f32 {
+        let (a, b) = (&self.points[i], &self.points[i + 1]);
+        let (abx, abz) = (b.at[0] - a.at[0], b.at[1] - a.at[1]);
+        (a.level - b.level) / (abx * abx + abz * abz).sqrt()
     }
 
     /// The design's rules for one river, against the still waters it may end
@@ -255,8 +289,9 @@ pub struct Water {
 /// outline, a polygon (world x and z) that closes past the plate's edge, so
 /// the sea is open there and nowhere else (the terrain author's report and
 /// `the_compiled_sea_is_closed_on_the_plate_and_open_past_it` hold that).
-/// Inside its `open_sea` outline a swimmer is fatigued: the far water, where
-/// the plate's hold waits behind a cost that turns swimmers back.
+/// Its `open_sea` outline marks the far water, deeper than a corpse is kept
+/// reachable, where the sea meets the plate's edge (the plate's hold stops a
+/// swimmer there). Nothing tires a swimmer in it (2026-12-17).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Sea {
     pub name: String,
@@ -314,6 +349,19 @@ fn inside_polygon(poly: &[[f32; 2]], x: f32, z: f32) -> bool {
         }
     }
     inside
+}
+
+/// How far (x, z) is from the line between two points.
+fn off_line(a: [f32; 2], b: [f32; 2], x: f32, z: f32) -> f32 {
+    let (abx, abz) = (b[0] - a[0], b[1] - a[1]);
+    let len_sq = abx * abx + abz * abz;
+    let t = if len_sq > 0.0 {
+        (((x - a[0]) * abx + (z - a[1]) * abz) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (dx, dz) = (x - (a[0] + abx * t), z - (a[1] + abz * t));
+    (dx * dx + dz * dz).sqrt()
 }
 
 #[derive(Deserialize)]
@@ -435,6 +483,34 @@ impl Waters {
         })
     }
 
+    /// Whether any water comes within `r` of (x, z): a river's or a lake's
+    /// reach, or a sea's outline. Where none does, every point within `r` is
+    /// dry whatever the ground is, so somebody with many points to ask about
+    /// asks this once for all of them (a river's line is a hundred stretches
+    /// long, and `level_over` measures to each). A point or an `r` that is not
+    /// a number is told there may be.
+    pub fn near(&self, x: f32, z: f32, r: f32) -> bool {
+        if !(x.is_finite() && z.is_finite() && r.is_finite()) {
+            return true;
+        }
+        let far = |dx: f32, dz: f32| (dx * dx + dz * dz).sqrt();
+        self.rivers.iter().any(|river| {
+            let reach = river.width * 0.5 * RIVER_REACH + r;
+            river
+                .points
+                .windows(2)
+                .any(|pair| off_line(pair[0].at, pair[1].at, x, z) <= reach)
+        }) || self
+            .list
+            .iter()
+            .any(|w| far(x - w.center[0], z - w.center[1]) <= w.radius * WATER_REACH + r)
+            || self.seas.iter().any(|s| {
+                let n = s.outline.len();
+                s.contains(x, z)
+                    || (0..n).any(|i| off_line(s.outline[i], s.outline[(i + 1) % n], x, z) <= r)
+            })
+    }
+
     /// Whether (x, z) is in a sea's open water: inside a sea's outline and
     /// its open-sea outline (wet or not; the caller asks whether a body
     /// swims there).
@@ -464,6 +540,14 @@ impl Waters {
             }
             _ => (0.0, 0.0),
         }
+    }
+
+    /// How steeply the water's surface falls over (x, z), given the ground
+    /// there: a river's fall along its line, metres down for each metre.
+    /// Nothing in still water or on dry ground. What holds a boat at the
+    /// head of a rapid (`vehicles::BOAT_MAX_GRADE`).
+    pub fn grade_at(&self, x: f32, z: f32, ground: f32) -> f32 {
+        self.river_over(x, z, ground).map_or(0.0, |at| at.grade)
     }
 
     /// The height a floating body's feet ride at over (x, z): `Some` where
@@ -554,6 +638,50 @@ mod tests {
         assert!(w.in_open_sea(50.0, 80.0));
         assert!(!w.in_open_sea(150.0, 80.0), "open water is inside the sea");
         assert!(!w.in_open_sea(50.0, f32::NAN));
+    }
+
+    /// Where `near` says no water comes, there is none, on the zone's own
+    /// waters: every point within that far is dry, on the lowest ground there
+    /// is. And it says so over most of the zone, or nobody would ask it.
+    #[test]
+    fn no_water_near_is_no_water_anywhere_near() {
+        use rand::{Rng, SeedableRng};
+        let w = compiled();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(20261222);
+        let (mut dry, mut wet, mut missed) = (0, 0, 0);
+        for _ in 0..3_000 {
+            let (x, z) = (
+                rng.gen_range(-2000.0..2000.0f32),
+                rng.gen_range(-2000.0..2000.0f32),
+            );
+            let r = rng.gen_range(0.0..40.0f32);
+            let near = w.near(x, z, r);
+            // The edge of the circle, where a reach left out would show, and
+            // its inside.
+            let any = (0..48).any(|k| {
+                let (sin, cos) = (k as f32 / 32.0 * std::f32::consts::TAU).sin_cos();
+                let off = if k < 32 {
+                    r
+                } else {
+                    r * rng.gen_range(0.0..1.0f32)
+                };
+                w.level_over(x + cos * off, z + sin * off, -1_000.0)
+                    .is_some()
+            });
+            if near {
+                wet += 1;
+                missed += usize::from(!any);
+            } else {
+                dry += 1;
+                assert!(!any, "water within {r} m of ({x}, {z})");
+            }
+        }
+        assert!(dry > 1_500 && wet > 200, "{dry} dry, {wet} near water");
+        assert!(missed * 10 < wet, "{missed} of {wet} near nothing");
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert!(w.near(bad, 0.0, 1.0) && w.near(0.0, bad, 1.0) && w.near(0.0, 0.0, bad));
+        }
+        assert!(!Waters::empty().near(0.0, 0.0, 40.0));
     }
 
     #[test]
@@ -746,6 +874,42 @@ mod tests {
         assert_eq!(w.float_height(150.0, 0.0, 12.0), None);
         // Not a number is dry.
         assert_eq!(w.level_over(f32::NAN, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_bend_falls_as_steeply_as_its_steeper_stretch() {
+        // A gentle stretch south, then a rapid east: the wedge outside the
+        // bend is part of the rapid, the source's and the mouth's ends are
+        // their own stretches'.
+        let river = River {
+            name: "the bend".into(),
+            width: 12.0,
+            points: vec![
+                RiverPoint {
+                    at: [0.0, 0.0],
+                    level: 10.0,
+                    speed: 0.5,
+                },
+                RiverPoint {
+                    at: [0.0, -20.0],
+                    level: 9.9,
+                    speed: 0.5,
+                },
+                RiverPoint {
+                    at: [20.0, -20.0],
+                    level: 8.0,
+                    speed: 0.5,
+                },
+            ],
+        };
+        let (gentle, steep) = (0.1 / 20.0, 1.9 / 20.0);
+        let near = |v: f32, want: f32| (v - want).abs() < 1e-6;
+        assert!(near(river.at(1.0, -10.0).expect("in reach").grade, gentle));
+        assert!(near(river.at(10.0, -21.0).expect("in reach").grade, steep));
+        let wedge = river.at(-3.0, -23.0).expect("in reach");
+        assert!(near(wedge.grade, steep), "{wedge:?}");
+        assert!(near(river.at(-2.0, 3.0).expect("in reach").grade, gentle));
+        assert!(near(river.at(23.0, -18.0).expect("in reach").grade, steep));
     }
 
     #[test]

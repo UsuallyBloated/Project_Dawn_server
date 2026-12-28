@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) fn run_enemy_ai(
     world: &mut WorldState,
-    _q: &mut Intents,
+    q: &mut Intents,
     now: Instant,
     dt: f32,
     in_world_recipients_now: &[ClientId],
@@ -42,12 +42,13 @@ pub(super) fn run_enemy_ai(
         // Dropping the dead from the list makes an enemy lose its target the
         // moment you die, so it leashes home instead of beating your body
         // (playtest 2026-08-12).
-        // A GM in flight is left out as well: no mob notices, chases or
-        // swings at one (docs/design/handoff_gm_flight.md), as no mob could
-        // reach one.
+        // A GM in flight and anyone aboard a vehicle are left out as well
+        // (`PerConnection::untouchable`): no mob notices, chases or swings
+        // at one (docs/design/handoff_gm_flight.md; the vehicle design's
+        // section 3.8), as no mob could reach one.
         let player_snapshots: Vec<(EntityId, Vec3f)> = connections
             .values()
-            .filter(|c| c.in_world && c.hp > 0.0 && !c.is_flying())
+            .filter(|c| c.in_world && c.hp > 0.0 && !c.untouchable())
             .map(|c| (c.char_id as u64, c.pos))
             .collect();
         // Track 11.4 — enemies aggro on pets too. Build a combined
@@ -57,12 +58,13 @@ pub(super) fn run_enemy_ai(
         // enemy's POV; the new enemy→pet hit dispatch below
         // applies damage to pets.
         // Players a Hide holds (active skills): an idle mob's proximity
-        // scan passes over them; a provoked mob still finds them. A GM in
-        // flight counts as hidden here too, so their pet's hits put no owner
-        // token on a mob's hate list for a body it could never reach.
+        // scan passes over them; a provoked mob still finds them. Someone
+        // nothing can touch (a GM in flight, anyone aboard a vehicle) counts
+        // as hidden here too, so their pet's hits put no owner token on a
+        // mob's hate list for a body it could never reach.
         let hidden_players: Vec<EntityId> = connections
             .values()
-            .filter(|c| c.in_world && (buffs::is_hidden(&c.active_buffs) || c.is_flying()))
+            .filter(|c| c.in_world && (buffs::is_hidden(&c.active_buffs) || c.untouchable()))
             .map(|c| c.char_id as u64)
             .collect();
         let mut targets_for_enemy_ai: Vec<(EntityId, Vec3f)> = player_snapshots.clone();
@@ -153,6 +155,33 @@ pub(super) fn run_enemy_ai(
         for (pet_id, target) in pet_target_updates {
             if let Some(pet) = enemies.get_mut(&pet_id) {
                 pet.target = target;
+            }
+        }
+        // A pet whose owner is where nothing can reach them (a GM in flight,
+        // anyone aboard a vehicle) does nothing for them: it takes no target
+        // (here, every tick), does not hit back, lands no blow, and its
+        // damage shield does not bite (below). The takeoff stood it down
+        // (`settle_takeoffs`), but a pet left on guard took a target again
+        // the moment a mob hit it and fought on with its owner safe in a
+        // seat; what it did was written down to the owner, who stepped off
+        // before the last blow and was paid for the kill, XP, quest credit
+        // and loot (`kill_pays` asks only who is out of reach when the mob
+        // dies). The review of 2026-12-22.
+        let out_of_reach: Vec<EntityId> = connections
+            .values()
+            .filter(|c| c.in_world && c.untouchable())
+            .map(|c| c.char_id as u64)
+            .collect();
+        let stood_down = |pet: &Entity| pet.owner.is_some_and(|o| out_of_reach.contains(&o));
+        for pet in enemies.values_mut().filter(|e| stood_down(e)) {
+            pet.command_at = None;
+            if pet.target.take().is_some() {
+                handlers::fan_out_entity_target(
+                    &mut *server,
+                    in_world_recipients_now,
+                    pet.id,
+                    None,
+                );
             }
         }
         // Drop expired command stickiness so a stale Attack
@@ -332,6 +361,9 @@ pub(super) fn run_enemy_ai(
                 now,
                 terrain,
             );
+            // Held at a shut door it can open: opened by the door step below,
+            // this tick (tick/doors.rs).
+            q.mob_door_intents.extend(entity.held_at_door.take());
             // A wanderer (wandering wildlife). One that was idle and now
             // chases picked its target this tick (the idle scan's two paths
             // are the only way from Idle to Chase inside `tick_ai`; a charm
@@ -502,9 +534,12 @@ pub(super) fn run_enemy_ai(
                     let new_hp = pet.hp;
                     let max_hp = pet.max_hp;
                     let died = new_hp <= 0.0;
-                    pet_shield = buffs::damage_shield_total(&pet.active_buffs);
-                    pet_shield_name =
-                        buffs::first_damage_shield_name(&pet.active_buffs).map(|s| s.to_string());
+                    // (Nothing bites for an owner out of reach: `stood_down`.)
+                    if !stood_down(pet) {
+                        pet_shield = buffs::damage_shield_total(&pet.active_buffs);
+                        pet_shield_name = buffs::first_damage_shield_name(&pet.active_buffs)
+                            .map(|s| s.to_string());
+                    }
                     if died {
                         pet.transition(EnemyState::Dead, now);
                     }
@@ -514,7 +549,11 @@ pub(super) fn run_enemy_ai(
                     // target via the owner-inheritance pre-pass
                     // (or by being commanded); Sit ignores
                     // incoming damage on purpose.
-                    if !died && pet.stance == entity::PetStance::Guard && pet.target.is_none() {
+                    if !died
+                        && pet.stance == entity::PetStance::Guard
+                        && pet.target.is_none()
+                        && !stood_down(pet)
+                    {
                         pet.target = Some(attacker);
                         pet.command_at = Some(now);
                     }
@@ -637,6 +676,10 @@ pub(super) fn run_enemy_ai(
                 && matches!(IdKind::of(hit.target), IdKind::Enemy | IdKind::Pet)
             {
                 let owner_id_opt = enemies.get(&attacker).and_then(|p| p.owner);
+                // (A pet whose owner is out of reach lands no blow.)
+                if owner_id_opt.is_some_and(|o| out_of_reach.contains(&o)) {
+                    continue;
+                }
                 let amount = hit.amount.max(0);
                 if let Some(target_entity) = enemies.get_mut(&hit.target) {
                     if !target_entity.is_alive() {
@@ -791,8 +834,13 @@ pub(super) fn run_enemy_ai(
                                 );
                             }
                         }
-                        // An owned victim drops nothing (see kill_enemy).
-                        if let Some(mob_name) = mob_name_dead.as_ref().filter(|_| !victim_owned) {
+                        // An owned victim drops nothing (see kill_enemy),
+                        // and a kill credited to someone nothing can touch
+                        // pays nothing (`kill_pays`).
+                        let pays = kill_pays(connections, credit_id_opt);
+                        if let Some(mob_name) =
+                            mob_name_dead.as_ref().filter(|_| !victim_owned && pays)
+                        {
                             let loot_items = loot::roll_for_mob(mob_name).unwrap_or_default();
                             let loot_coins = loot::roll_coin_for_mob(mob_name, mob_level);
                             if !loot_items.is_empty() || loot_coins != protocol::world::Coins::ZERO

@@ -866,6 +866,7 @@ pub(super) fn apply_consumables(
     let Intents {
         use_consumable_intents,
         eat_emotes,
+        vehicle_requests,
         ..
     } = q;
     // 4hh-tris. Track 15.2 — apply use-consumable intents. Looks
@@ -915,6 +916,16 @@ pub(super) fn apply_consumables(
                 handlers::send_refusal(&mut *server, owner_cid, "You can't use that.");
                 continue;
             };
+            // A vehicle's deed is used, not eaten: the vehicle step decides
+            // (`vehicles.rs`: it summons the vehicle or puts it away), and
+            // nothing leaves the slot.
+            if item.vehicle().is_some() {
+                vehicle_requests.push(VehicleRequest::UseDeed {
+                    cid: owner_cid,
+                    item,
+                });
+                continue;
+            }
             let is_heal_potion = item.heal_on_use > 0.0 || item.mp_on_use > 0.0;
             if !item.is_food && !item.is_drink && !is_heal_potion {
                 tracing::debug!(

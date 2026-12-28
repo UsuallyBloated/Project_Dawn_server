@@ -18,11 +18,25 @@ use std::time::Instant;
 
 const ZONE_ROAM_TOML: &str = include_str!("../../data/zone_roam.toml");
 
-/// No wanderer chooses ground this close to the town's middle (the origin):
-/// not a spawn spot, not the end of a leg, and no leg's line crosses the
-/// circle. The flat town's edge on the 4 km plate; past the 60 m safe area
-/// plus any aggro radius in the table (a test holds that).
+/// No wanderer chooses ground this close to the middle of a settlement
+/// (`SETTLEMENTS`): not a spawn spot, not the end of a leg, and no leg's line
+/// crosses the circle. Past each settlement's safe area plus any aggro radius
+/// in the table (a test holds that).
 pub const ROAM_TOWN_CLEARANCE: f32 = 150.0;
+/// The settlements wildlife keeps clear of and whose distance sets the level
+/// bands (world x and z): Coldrun, the harbour town (the middle of its safe
+/// area, which a test holds to `data/safe_areas.toml`). A region's
+/// `min_from_town` is measured from the nearest, so the weak animals live round
+/// a town and the strong ones far from any.
+pub const SETTLEMENTS: [(f32, f32); 1] = [(-820.0, 730.0)];
+
+/// How far a point is from the nearest settlement, on the ground.
+pub fn from_settlement(x: f32, z: f32) -> f32 {
+    SETTLEMENTS
+        .iter()
+        .map(|&(sx, sz)| ((x - sx).powi(2) + (z - sz).powi(2)).sqrt())
+        .fold(f32::INFINITY, f32::min)
+}
 /// A wanderer never appears this close to a player's body (living, dead or
 /// linkdead): past every aggro radius, so nothing pops onto a fight, and a
 /// camper cannot hold a spawn point.
@@ -55,15 +69,15 @@ pub const PACK_SOLO_SECS: f32 = 30.0;
 /// be on its list, less than any real hit.
 pub const PACK_JOIN_THREAT: f32 = 1.0;
 
-/// Where a wanderer lives: a circle, optionally cut down to a ring round the
-/// town and to a band of z (so a region can stay on one side of the ridge).
+/// Where a wanderer lives: a circle, optionally cut down to ground at least so
+/// far from any settlement and to a band of z.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Region {
     /// World x and z of the circle's middle.
     pub center: [f32; 2],
     pub radius: f32,
-    /// Nothing nearer the town's middle than this is in the region (the
+    /// Nothing nearer a settlement's middle than this is in the region (the
     /// level bands follow the camp rings). The town clearance always applies.
     #[serde(default)]
     pub min_from_town: f32,
@@ -79,7 +93,7 @@ impl Region {
     /// Keep-only-when-inside, so a point that is not finite is outside.
     pub fn contains(&self, x: f32, z: f32) -> bool {
         let (dx, dz) = (x - self.center[0], z - self.center[1]);
-        let from_town = (x * x + z * z).sqrt();
+        let from_town = from_settlement(x, z);
         (dx * dx + dz * dz).sqrt() <= self.radius
             && from_town >= self.min_from_town.max(ROAM_TOWN_CLEARANCE)
             && self.z_min.is_none_or(|lo| z >= lo)
@@ -219,18 +233,21 @@ impl Roam {
     }
 }
 
-/// Whether the straight line from `a` to `b` stays out of the town's circle.
+/// Whether the straight line from `a` to `b` stays out of every
+/// settlement's circle.
 pub fn segment_clears_town(a: (f32, f32), b: (f32, f32)) -> bool {
     let (dx, dz) = (b.0 - a.0, b.1 - a.1);
     let len2 = dx * dx + dz * dz;
-    // The point of the segment nearest the origin.
-    let t = if len2 > 0.0 {
-        (-(a.0 * dx + a.1 * dz) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let (nx, nz) = (a.0 + dx * t, a.1 + dz * t);
-    (nx * nx + nz * nz).sqrt() >= ROAM_TOWN_CLEARANCE
+    SETTLEMENTS.iter().all(|&(sx, sz)| {
+        // The point of the segment nearest the settlement's middle.
+        let t = if len2 > 0.0 {
+            (-((a.0 - sx) * dx + (a.1 - sz) * dz) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (nx, nz) = (a.0 + dx * t - sx, a.1 + dz * t - sz);
+        (nx * nx + nz * nz).sqrt() >= ROAM_TOWN_CLEARANCE
+    })
 }
 
 /// Whether a point is `ROAM_POP_CLEARANCE` clear of every body, on the ground.
@@ -258,9 +275,9 @@ pub fn pick_spot(
     rng: &mut impl Rng,
 ) -> Option<(f32, f32)> {
     // Nothing nearer the circle's middle than this can be far enough from the
-    // town, so the draws skip that disc (for a ring about the town itself,
-    // exactly the hole in it).
-    let centre_from_town = (region.center[0].powi(2) + region.center[1].powi(2)).sqrt();
+    // settlements, so the draws skip that disc (for a ring about a settlement
+    // itself, exactly the hole in it).
+    let centre_from_town = from_settlement(region.center[0], region.center[1]);
     let inner = (region.min_from_town.max(ROAM_TOWN_CLEARANCE) - centre_from_town)
         .clamp(0.0, region.radius);
     for _ in 0..32 {
@@ -367,14 +384,25 @@ mod tests {
     use crate::world::{loot, safe_areas, zones};
     use rand::SeedableRng;
 
+    /// The town these tests stand round: every point below is measured from it.
+    const TOWN: (f32, f32) = SETTLEMENTS[0];
+
+    /// A point so far east and south of the town.
+    fn from_town(x: f32, z: f32) -> [f32; 2] {
+        [TOWN.0 + x, TOWN.1 + z]
+    }
+
     fn plate() -> RoamMap {
         // 800 m across, so there is ground outside the town clearance.
-        RoamMap::build(&Terrain::flat(40, 20.0, 0.0), (0.0, 0.0))
+        let heights = vec![0.0; 41 * 41];
+        let ground = Terrain::from_heights(40, 20.0, [TOWN.0, 0.0, TOWN.1], 0.0, heights)
+            .expect("a flat plate round the town");
+        RoamMap::build(&ground, TOWN)
     }
 
     fn ring() -> Region {
         Region {
-            center: [0.0, 0.0],
+            center: from_town(0.0, 0.0),
             radius: 390.0,
             min_from_town: 200.0,
             z_min: None,
@@ -383,26 +411,31 @@ mod tests {
     }
 
     fn at(x: f32, z: f32) -> Vec3f {
+        let [x, z] = from_town(x, z);
         Vec3f { x, y: 0.0, z }
     }
 
     #[test]
     fn a_region_is_its_circle_less_the_town_and_outside_its_band() {
         let r = Region {
-            center: [300.0, 0.0],
+            center: from_town(300.0, 0.0),
             radius: 200.0,
             min_from_town: 0.0,
-            z_min: Some(-50.0),
-            z_max: Some(120.0),
+            z_min: Some(TOWN.1 - 50.0),
+            z_max: Some(TOWN.1 + 120.0),
         };
-        assert!(r.contains(300.0, 0.0));
-        assert!(r.contains(160.0, 0.0), "151 m and more from the town");
-        assert!(!r.contains(140.0, 0.0), "inside the town clearance");
-        assert!(!r.contains(510.0, 0.0), "outside the circle");
-        assert!(!r.contains(300.0, -60.0) && !r.contains(300.0, 130.0));
-        assert!(!r.contains(f32::NAN, 0.0));
+        let holds = |region: &Region, x: f32, z: f32| {
+            let [x, z] = from_town(x, z);
+            region.contains(x, z)
+        };
+        assert!(holds(&r, 300.0, 0.0));
+        assert!(holds(&r, 160.0, 0.0), "151 m and more from the town");
+        assert!(!holds(&r, 140.0, 0.0), "inside the town clearance");
+        assert!(!holds(&r, 510.0, 0.0), "outside the circle");
+        assert!(!holds(&r, 300.0, -60.0) && !holds(&r, 300.0, 130.0));
+        assert!(!r.contains(f32::NAN, TOWN.1));
         // A ring: nothing nearer the town than its inner edge.
-        assert!(!ring().contains(180.0, 0.0) && ring().contains(210.0, 0.0));
+        assert!(!holds(&ring(), 180.0, 0.0) && holds(&ring(), 210.0, 0.0));
     }
 
     /// The town rule (invariant: a wanderer never chooses ground inside the
@@ -416,14 +449,14 @@ mod tests {
         // Regions that cover the town, about it and beside it: the rule must
         // hold anyway.
         let over_town = Region {
-            center: [0.0, 0.0],
+            center: from_town(0.0, 0.0),
             radius: 390.0,
             min_from_town: 0.0,
             z_min: None,
             z_max: None,
         };
         let beside_town = Region {
-            center: [180.0, 0.0],
+            center: from_town(180.0, 0.0),
             radius: 200.0,
             ..over_town
         };
@@ -435,7 +468,7 @@ mod tests {
                 continue;
             };
             spots += 1;
-            assert!((x * x + z * z).sqrt() >= ROAM_TOWN_CLEARANCE, "({x}, {z})");
+            assert!(from_settlement(x, z) >= ROAM_TOWN_CLEARANCE, "({x}, {z})");
             assert!(map.roamable(x, z));
             assert!(clear_of_bodies(x, z, &bodies), "({x}, {z}) is on a body");
         }
@@ -458,18 +491,25 @@ mod tests {
                 here.x,
                 here.z
             );
-            here = at(goal.0, goal.1);
+            here = Vec3f {
+                x: goal.0,
+                y: 0.0,
+                z: goal.1,
+            };
         }
         assert!(legs > 2000, "most draws find a leg ({legs})");
     }
 
     #[test]
     fn a_line_through_the_town_is_refused_and_one_round_it_is_not() {
-        assert!(!segment_clears_town((-300.0, 0.0), (300.0, 0.0)));
-        assert!(!segment_clears_town((-300.0, 100.0), (300.0, 100.0)));
-        assert!(segment_clears_town((-300.0, 160.0), (300.0, 160.0)));
-        assert!(segment_clears_town((200.0, 0.0), (260.0, 30.0)));
-        assert!(!segment_clears_town((100.0, 0.0), (100.0, 0.0)));
+        let clears = |a: (f32, f32), b: (f32, f32)| {
+            segment_clears_town(from_town(a.0, a.1).into(), from_town(b.0, b.1).into())
+        };
+        assert!(!clears((-300.0, 0.0), (300.0, 0.0)));
+        assert!(!clears((-300.0, 100.0), (300.0, 100.0)));
+        assert!(clears((-300.0, 160.0), (300.0, 160.0)));
+        assert!(clears((200.0, 0.0), (260.0, 30.0)));
+        assert!(!clears((100.0, 0.0), (100.0, 0.0)));
     }
 
     /// A wanderer that finds itself outside its region walks back toward it.
@@ -478,7 +518,7 @@ mod tests {
         let map = plate();
         let mut rng = rand::rngs::StdRng::seed_from_u64(3);
         let far = Region {
-            center: [300.0, 300.0],
+            center: from_town(300.0, 300.0),
             radius: 60.0,
             min_from_town: 0.0,
             z_min: None,
@@ -495,13 +535,14 @@ mod tests {
     fn a_pack_member_appears_beside_its_leader() {
         let map = plate();
         let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+        let leader: (f32, f32) = from_town(300.0, 0.0).into();
         for _ in 0..500 {
-            let (x, z) = pick_near(&map, &ring(), (300.0, 0.0), &[], &mut rng).expect("a spot");
-            let d = ((x - 300.0).powi(2) + z.powi(2)).sqrt();
+            let (x, z) = pick_near(&map, &ring(), leader, &[], &mut rng).expect("a spot");
+            let d = ((x - leader.0).powi(2) + (z - leader.1).powi(2)).sqrt();
             assert!((PACK_SPREAD * 0.2 - 0.01..=PACK_SPREAD + 0.01).contains(&d));
         }
         // With a body on the leader there is no spot.
-        assert!(pick_near(&map, &ring(), (300.0, 0.0), &[at(300.0, 10.0)], &mut rng).is_none());
+        assert!(pick_near(&map, &ring(), leader, &[at(300.0, 10.0)], &mut rng).is_none());
     }
 
     /// Pack social aggro: a member joins a packmate's fight only when it is
@@ -548,8 +589,8 @@ mod tests {
         let day: usize = defs.iter().filter(|d| !d.night_only).map(|d| d.pack).sum();
         let night: usize = defs.iter().filter(|d| d.night_only).map(|d| d.pack).sum();
         // If these change, change them on purpose (the design's section 6).
-        assert_eq!(day, 70, "day animals");
-        assert_eq!(night, 14, "night animals");
+        assert_eq!(day, 96, "day animals");
+        assert_eq!(night, 17, "night animals");
         for d in &defs {
             assert!(
                 d.pack == 1 || d.mob.name.contains("Wolf"),
@@ -702,9 +743,17 @@ mod tests {
                 "a dev spawn of {} takes its faction",
                 d.mob.name
             );
+            for &(sx, sz) in &SETTLEMENTS {
+                assert!(
+                    safe_areas::areas()
+                        .iter()
+                        .any(|a| (a.center[0] - sx).abs() < 1e-3 && (a.center[2] - sz).abs() < 1e-3),
+                    "the settlement at ({sx}, {sz}) is the middle of no safe area"
+                );
+            }
             for area in safe_areas::areas() {
                 let c = area.center();
-                let from_town = (c.x * c.x + c.z * c.z).sqrt();
+                let from_town = from_settlement(c.x, c.z);
                 assert!(
                     from_town + area.radius + d.mob.aggro < ROAM_TOWN_CLEARANCE,
                     "{}'s aggro reaches {} from the town clearance",
@@ -715,13 +764,11 @@ mod tests {
         }
     }
 
-    /// Every region has ground: its middle band lies on the compiled zone's
-    /// roam map with room for its animals (a few thousand square metres
-    /// each), and its basin is the one it is meant for (a region with a z
-    /// band holds no ground on the far side of the ridge by construction).
+    /// Every region has ground: its band lies on the compiled zone's roam map
+    /// with room for its animals (a few thousand square metres each).
     #[test]
     fn every_region_has_room_on_the_compiled_ground() {
-        let map = RoamMap::build(crate::world::terrain::compiled(), (0.0, 0.0));
+        let map = RoamMap::build(crate::world::terrain::compiled(), SETTLEMENTS[0]);
         let defs = load(None);
         let mut seen: Vec<(String, Region)> = Vec::new();
         for d in &defs {
@@ -751,7 +798,7 @@ mod tests {
     #[test]
     #[ignore = "an authoring aid; prints a map"]
     fn print_the_roam_map() {
-        let map = RoamMap::build(crate::world::terrain::compiled(), (0.0, 0.0));
+        let map = RoamMap::build(crate::world::terrain::compiled(), SETTLEMENTS[0]);
         let camps = zones::load_camps();
         let step = 40.0;
         let n = 100;
@@ -760,7 +807,7 @@ mod tests {
             let line: String = (0..n)
                 .map(|col| {
                     let x = -2000.0 + (col as f32 + 0.5) * step;
-                    if x.abs() < step && z.abs() < step {
+                    if from_settlement(x, z) < step {
                         return 'T';
                     }
                     let camp = camps.iter().find(|c| {

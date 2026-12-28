@@ -74,14 +74,68 @@ pub enum DevCmdAuth {
 /// (an item name, a mob name), so it is cut here rather than trusted.
 pub const GM_AUDIT_ARGS_MAX: usize = 200;
 
-/// A GM in flight (docs/design/handoff_gm_flight.md): the speed `fly <m/s>`
-/// set, and the ground under the body as of the last movement step, which is
-/// where a flier is saved (a body saved in the air would read as a walk-off at
-/// the next login and fall). Never persisted: every login starts on foot.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A GM in flight (docs/design/handoff_gm_flight.md): the speed it flies at,
+/// and the ground under the body as of the last movement step, which is where
+/// a GM in flight is saved (a body saved in the air would read as a walk-off
+/// at the next login and fall). Never persisted: every login starts on foot.
+/// A player who flies does it aboard a vehicle (`Aboard`), not with this.
+#[derive(Debug, Clone, Copy)]
 pub struct Flight {
     pub speed: f32,
     pub ground_y: f32,
+}
+
+/// Where aboard a vehicle a body is: in one of its seats (0 is the helm,
+/// whose occupant drives), or on its deck (`world/decks.rs`), at a place in
+/// the vehicle's own frame.
+#[derive(Debug, Clone, Copy)]
+pub enum Place {
+    Seat(u8),
+    Deck(super::decks::OnDeck),
+}
+
+/// A body aboard a vehicle (the client repo's docs/design/vehicles.md): which
+/// vehicle, and where on it. The body's `pos` (and on a deck its `yaw`) stays
+/// its place in the world, set from the vehicle every tick, so everything
+/// that reads a position keeps working. Never persisted: every login starts
+/// on foot, at `set_down`.
+#[derive(Debug, Clone, Copy)]
+pub struct Aboard {
+    pub vehicle: protocol::world::EntityId,
+    pub place: Place,
+    /// The vehicle's own position as of the last vehicle step. The AOI reads
+    /// it in place of the seat's, so a vehicle and everyone aboard it change
+    /// cell in the same tick.
+    pub vehicle_pos: Vec3f,
+    /// Where this body is put when something other than itself takes it off
+    /// the vehicle, and what a save writes (never a seat in the air), as of
+    /// the last vehicle step: the ground an air vehicle that is low has landed
+    /// on, else the vehicle's set-down spot. Bare ground a foot reaches, or
+    /// off a boat water a swimmer does.
+    pub set_down: Vec3f,
+}
+
+impl Aboard {
+    /// The seat the body is in, unless it is on the deck.
+    pub fn seat(&self) -> Option<u8> {
+        match self.place {
+            Place::Seat(n) => Some(n),
+            Place::Deck(_) => None,
+        }
+    }
+
+    /// The body on the deck, unless it is in a seat.
+    pub fn on_deck(&self) -> Option<&super::decks::OnDeck> {
+        match &self.place {
+            Place::Seat(_) => None,
+            Place::Deck(body) => Some(body),
+        }
+    }
+
+    /// The seat as the wire says it: its number, or `ON_DECK`.
+    pub fn told_as(&self) -> u8 {
+        self.seat().unwrap_or(protocol::world::ON_DECK)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -276,6 +330,12 @@ pub struct PerConnection {
     /// application sites in the tick loop; never cleared (it's a monotonic
     /// last-hit marker, only meaningful relative to `camp_since`).
     pub last_damaged_at: Option<Instant>,
+    /// When a blow last landed on this player: damage somebody or something
+    /// dealt (a mob's swing, a player's, a spell, a damage-over-time tick, a
+    /// damage shield), and not what the world does to a body (a fall,
+    /// drowning). What "in a fight" asks (a seat on a vehicle is refused
+    /// inside `VEHICLE_COMBAT_LOCKOUT` of it): `note_damage_taken`.
+    pub last_struck_at: Option<Instant>,
     /// Falls (`fall.rs`): on the ground, or in the air with a vertical
     /// speed. The movement step moves it; every teleport, port, respawn and
     /// load lands the body standing (a move onto lower ground is never a
@@ -296,9 +356,8 @@ pub struct PerConnection {
     /// the air ran out or the last of them.
     pub drown_step: u32,
     pub drown_clock: f32,
-    /// The air last told to the owner, whether it was fatigue, and when
-    /// (`BreathUpdate`).
-    pub air_sent: Option<(f32, bool, Instant)>,
+    /// The air last told to the owner, and when (`BreathUpdate`).
+    pub air_sent: Option<(f32, Instant)>,
     /// Seconds of swimming that moved the body since the last Swimming
     /// skill roll (`water::SWIM_TRAIN_SECS` buys one).
     pub swim_train_secs: f32,
@@ -313,6 +372,14 @@ pub struct PerConnection {
     /// regen bonus is suppressed mid-fight (see `regen::sitting_bonus_applies`).
     /// Hand-agnostic on purpose — it is a combat marker, not a rate limit.
     pub last_attack_at: Option<Instant>,
+
+    /// When this player last had a hostile spell accepted (a nuke, a DoT, an
+    /// AoE, a charm), on a mob or a player. A vehicle's combat lockout
+    /// (`tick/vehicles.rs::board_refusal`) reads it beside `last_attack_at`
+    /// and `last_damaged_at`: a caster who struck a player from range, took
+    /// no blow and swung nothing was otherwise free to fly off at once (a
+    /// review finding, 2026-12-12).
+    pub last_hostile_cast_at: Option<Instant>,
 
     /// Server-authoritative bind point: where `Respawn` teleports this player.
     /// `None` = never bound, which respawns them at the starter spawn instead.
@@ -418,8 +485,18 @@ pub struct PerConnection {
     /// (`take_jump_relay`), so peers are cued only for a jump the server
     /// made, never for one it turned down.
     pub jump_taken: bool,
+    /// Where the movement step last looked for a way out of a solid for this
+    /// body and was given the place it stood at (`Obstacles::way_out`), and
+    /// how many times a door had moved by then (`Obstacles::door_moves`).
+    /// From there, until a door moves, the same search finds the same
+    /// nothing, and the step does not make it again: the search costs up to
+    /// its allowance, and a body nothing frees would pay it on every tick
+    /// for as long as it stood there.
+    pub no_way_out: Option<(f32, f32, f32, u32)>,
     /// When this player's last jump was relayed (`JUMP_RELAY_MIN_INTERVAL`).
     pub last_jump_relayed_at: Option<Instant>,
+    /// When this player last worked a door (`may_use_door`).
+    pub last_door_use: Option<Instant>,
     /// The `crouching` flag of the last accepted Move (PD_W0033). Read into
     /// the pose other players are told and into nothing else.
     pub crouching: bool,
@@ -428,6 +505,23 @@ pub struct PerConnection {
     /// and the pose relay tells everyone when the real pose has moved off it.
     pub pose_told: protocol::world::Pose,
     pub pose_told_at: Option<Instant>,
+    /// Vehicles: `Some` while this body is aboard one. Set and cleared by
+    /// the vehicle step (tick/vehicles.rs) and by `teleport_to`: every server
+    /// move of the body takes it off the vehicle first.
+    pub aboard: Option<Aboard>,
+    /// The vehicle and seat (or `ON_DECK`) the player and the players in view
+    /// were last told (`PlayerAboard`), and when this player last took or
+    /// left a place aboard (a new change waits `VEHICLE_CHANGE_COOLDOWN`).
+    pub aboard_told: Option<(protocol::world::EntityId, u8)>,
+    pub vehicle_changed_at: Option<Instant>,
+    /// When a deed of this player's last found no place for its vehicle: the
+    /// next is not looked for until `VEHICLE_PLACE_COOLDOWN` has gone by
+    /// (the search is the dearest thing a vehicle request costs).
+    pub summon_refused_at: Option<Instant>,
+    /// Where on a deck the players in view were last told this one is
+    /// (`PassengerPosition`), and when: the next telling waits for a move or
+    /// the keepalive.
+    pub deck_sent: Option<(Vec3f, f32, Instant)>,
 
     /// Track 6: authoritative resources. Seeded from DB at spawn, mutated
     /// by the regen tick + future combat / heal / damage paths, fanned out
@@ -600,14 +694,15 @@ pub struct PerConnection {
     /// Track 17.2 — per-spell cooldown map. CastSpell rejects a cast
     /// whose entry is in the future; a successful cast writes the
     /// next-ready instant from `spells.toml::cooldown`. Spell-name
-    /// keyed (matches `cast_spell_name`); cleared on disconnect via
-    /// `connections.remove(&cid)`.
+    /// keyed (matches `cast_spell_name`). What is still running when the
+    /// character leaves is kept for its return (`tick/cooldown_ledger.rs`):
+    /// a relog is no fresh set of cooldowns.
     pub spell_cooldowns: HashMap<String, Instant>,
 
     /// Active skills (client-authority audit item 6): the instant each used
     /// skill is ready again, by name. A `UseSkill` inside it (less
-    /// `active_skills::COOLDOWN_GRACE`) is refused at no cost. Cleared on
-    /// disconnect with the connection, as the spell cooldowns are.
+    /// `active_skills::COOLDOWN_GRACE`) is refused at no cost. Kept across
+    /// a relog as the spell cooldowns are (`tick/cooldown_ledger.rs`).
     pub skill_cooldowns: HashMap<String, Instant>,
 
     /// Bard songs (the rework of 2026-10-20): the one song being sung, if
@@ -821,6 +916,7 @@ impl PerConnection {
             linkdead_since: None,
             camp_since: None,
             last_damaged_at: None,
+            last_struck_at: None,
             vertical: super::fall::Vertical::default(),
             flight: None,
             swimming: false,
@@ -830,6 +926,7 @@ impl PerConnection {
             air_sent: None,
             swim_train_secs: 0.0,
             last_attack_at: None,
+            last_hostile_cast_at: None,
             bind: spawn.bind,
             last_swing_at: [None, None],
             last_swing_haste: [[0.0; 2]; 2],
@@ -856,10 +953,17 @@ impl PerConnection {
             last_move_jumping: false,
             jump_wanted: false,
             jump_taken: false,
+            no_way_out: None,
             last_jump_relayed_at: None,
+            last_door_use: None,
             crouching: false,
             pose_told: protocol::world::Pose::Standing,
             pose_told_at: None,
+            aboard: None,
+            aboard_told: None,
+            deck_sent: None,
+            vehicle_changed_at: None,
+            summon_refused_at: None,
             hp: spawn.hp,
             max_hp: spawn.max_hp,
             mp: spawn.mp,
@@ -1147,6 +1251,10 @@ impl PerConnection {
             Pose::Standing
         } else if self.is_flying() {
             Pose::Flying
+        } else if self.aboard.is_some_and(|a| a.seat().is_some()) {
+            // A seat is a seat on every screen. (On a deck a body sits,
+            // crouches and stands as it does on the ground.)
+            Pose::Sitting
         } else if self.swimming {
             Pose::Swimming
         } else if super::buffs::is_feigning(&self.active_buffs) {
@@ -1211,6 +1319,18 @@ impl PerConnection {
         due
     }
 
+    /// Whether a door may be worked now, noted if so: at most one use every
+    /// [`super::doors::DOOR_USE_INTERVAL`].
+    pub fn may_use_door(&mut self, now: Instant) -> bool {
+        let due = self
+            .last_door_use
+            .is_none_or(|t| now.duration_since(t) >= super::doors::DOOR_USE_INTERVAL);
+        if due {
+            self.last_door_use = Some(now);
+        }
+        due
+    }
+
     pub fn touch(&mut self, now: Instant) {
         self.last_packet = now;
     }
@@ -1263,15 +1383,101 @@ impl PerConnection {
         self.last_persisted_yaw = self.yaw;
     }
 
-    /// True while this GM flies.
+    /// True while this body flies as a GM does (`GmCommand` `fly`).
     pub fn is_flying(&self) -> bool {
         self.flight.is_some()
     }
 
-    /// The position a save writes: where the body is, except that a flier is
-    /// saved on the ground under them. Every login starts on foot, and a body
-    /// saved in the air would read to the movement step as a walk-off.
+    /// True while nothing can touch this body and it can touch nothing: a GM
+    /// in flight, or anyone aboard a vehicle. THE one question every immunity
+    /// asks (the design's section 3.8): no mob or player targets it, it deals
+    /// no swing, cast or skill, and it takes no share of XP, coin, quest
+    /// credit or faction. A site that asked `is_flying()` for this would miss
+    /// a passenger, who is not flying.
+    pub fn untouchable(&self) -> bool {
+        self.flight.is_some() || self.aboard.is_some()
+    }
+
+    /// Whether this body is seated as `/camp` asks: sitting on the ground or
+    /// on a deck, or in a seat aboard a vehicle.
+    pub fn seated_for_camp(&self) -> bool {
+        self.is_sitting || self.aboard.is_some_and(|a| a.seat().is_some())
+    }
+
+    /// True while this body sits at a vehicle's helm: its Move steers.
+    pub fn at_helm(&self) -> bool {
+        self.aboard
+            .is_some_and(|a| a.seat() == Some(super::vehicles::HELM))
+    }
+
+    /// What this body's Move is measured against: where the server has it. A
+    /// Move made for anywhere else (`ClientWorldMsg::Move::frame`) is for a
+    /// place the body has left or not yet reached.
+    pub fn move_frame(&self) -> protocol::world::MoveFrame {
+        use protocol::world::MoveFrame;
+        match self.aboard.map(|a| a.place) {
+            None => MoveFrame::World,
+            Some(Place::Seat(_)) => MoveFrame::Seat,
+            Some(Place::Deck(_)) => MoveFrame::Deck,
+        }
+    }
+
+    /// The direction this body acts on this tick: what its last Move asked
+    /// for, or nothing. Nothing for a body whose link has dropped or whose
+    /// last Move is older than `STALE_MOVE_THRESHOLD` (one that dropped
+    /// mid-run would keep drifting for the whole linger window), for the
+    /// dead, and for one that is held: rooted, stunned or mesmerized.
+    ///
+    /// The hold is read here, every tick, by everything that moves a body on
+    /// its direction (the walk on the ground, the walk on a deck, a helm),
+    /// and not only where a Move arrives (the handler stores no direction for
+    /// a held body). Read only there, a direction stored the moment before a
+    /// root landed was walked until the body's next Move came: a client that
+    /// held its Moves back walked on for up to half a second (2.5 m at a run)
+    /// under every root, stun and mez.
+    pub fn acting_direction(&self, now: Instant) -> Vec3f {
+        let fresh = self.linkdead_since.is_none()
+            && self
+                .last_move_received
+                .is_some_and(|t| now.saturating_duration_since(t) < super::STALE_MOVE_THRESHOLD);
+        let held = self.hp <= 0.0
+            || self.death_processed
+            || super::buffs::is_rooted(&self.active_buffs)
+            || super::buffs::is_stunned(&self.active_buffs)
+            || super::buffs::is_mezzed(&self.active_buffs);
+        if fresh && !held {
+            self.latest_direction
+        } else {
+            Vec3f::ZERO
+        }
+    }
+
+    /// True while this body, at a vehicle's helm, asks the vehicle to go
+    /// somewhere: its last Move carries a direction. A camp is thirty seconds
+    /// of sitting still, and a helm that flies is not that (`tick/camp.rs`);
+    /// a passenger is carried and steers nothing (one who walks the deck is
+    /// not sitting at all).
+    pub fn steering(&self) -> bool {
+        let d = self.latest_direction;
+        self.at_helm() && (d.x != 0.0 || d.y != 0.0 || d.z != 0.0)
+    }
+
+    /// The position the AOI files this body under: its own, or the vehicle's
+    /// while it is aboard one (`Aboard::vehicle_pos`).
+    pub fn aoi_pos(&self) -> Vec3f {
+        self.aboard.map_or(self.pos, |a| a.vehicle_pos)
+    }
+
+    /// The position a save writes: where the body is, except that nobody is
+    /// saved in the air or in a seat: a GM in flight on the ground under them,
+    /// a body aboard a vehicle where that would set it down (`Aboard::set_down`,
+    /// wherever the vehicle was when the save came). Every login starts on
+    /// foot, and a body saved in the air would read to the movement step as a
+    /// walk-off.
     pub fn saved_pos(&self) -> Vec3f {
+        if let Some(a) = self.aboard {
+            return a.set_down;
+        }
         match self.flight {
             Some(f) => Vec3f {
                 x: self.pos.x,
@@ -1283,12 +1489,25 @@ impl PerConnection {
     }
 
     /// The server moves the body to `pos` (a respawn, a port, a resurrection
-    /// summon): standing, any fall already settled by the caller, and no
-    /// longer flying. The caller sends the `Teleport`, which is also what ends
-    /// flight on the client (docs/design/handoff_gm_flight.md, section 3).
+    /// summon, a set-down from a vehicle): standing, any fall already settled
+    /// by the caller, no longer flying and no longer aboard anything (left
+    /// aboard, the next vehicle step would put the body back in its seat and
+    /// undo the move). The caller sends the `Teleport`, which is also what
+    /// ends flight and a seat on the client.
     pub fn teleport_to(&mut self, pos: Vec3f) {
+        // A direction and a jump asked for aboard were made for the vehicle
+        // (a deck's own frame, a helm's steer): on the ground they are
+        // nothing. (Kept, a body set down from a deck walked the deck's
+        // direction as the world's until its next Move came, up to half a
+        // second from a client that held its Moves back, and jumped where it
+        // was put.)
+        if self.aboard.is_some() {
+            self.latest_direction = Vec3f::ZERO;
+            self.jump_wanted = false;
+        }
         self.pos = pos;
         self.vertical = super::fall::Vertical::default();
+        self.aboard = None;
         self.end_flight();
     }
 
@@ -1297,6 +1516,9 @@ impl PerConnection {
     /// last sent is cut back to a walk (no vertical, at most a full run), or
     /// the on-foot step would integrate a boosted, climbing direction for the
     /// stale-move window after the flight ended. A review finding, 2026-11-15.
+    /// A driver's direction (it carries a vertical too) is cut the same way
+    /// when they leave the helm, which every way off a vehicle does through
+    /// `teleport_to`.
     pub fn end_flight(&mut self) {
         self.flight = None;
         self.latest_direction = Vec3f {
@@ -1340,9 +1562,14 @@ impl PerConnection {
     /// least `window`, i.e. the reaper should remove it now. A live connection
     /// (`linkdead_since == None`) is never expired. The tick loop's reaper
     /// sweep uses this with [`super::LINKDEAD_SECS`].
+    ///
+    /// Somebody who had not entered the world has no body in it to linger, and
+    /// goes at once. (A window closed on the character screen held the account
+    /// for half a minute more, for "a character in this world" nobody had left
+    /// there; the review of 2026-12-23.)
     pub fn linkdead_expired(&self, now: Instant, window: std::time::Duration) -> bool {
         self.linkdead_since
-            .is_some_and(|t| now.duration_since(t) >= window)
+            .is_some_and(|t| !self.in_world || now.duration_since(t) >= window)
     }
 
     /// Record that incoming damage just landed on this player. Two things ride
@@ -1354,7 +1581,18 @@ impl PerConnection {
     /// receives, since nothing on the wire carries the flag. Called at every
     /// player-damage application site in the tick loop (melee, spells, DoT
     /// ticks, damage shields): one home for what taking damage does to you.
+    /// A blow is also a fight (`last_struck_at`).
     pub fn note_damage_taken(&mut self, now: Instant) {
+        self.last_struck_at = Some(now);
+        self.note_hurt(now);
+    }
+
+    /// Record damage the world did to this player, with nobody behind it: a
+    /// fall, drowning. Everything a blow does (`note_damage_taken`) but the
+    /// fight: nobody struck, so nothing is fled by taking a seat. (Counted as
+    /// a fight, a swimmer out of air was refused the boat beside them for ten
+    /// seconds, "in the middle of a fight", and drowned there.)
+    pub fn note_hurt(&mut self, now: Instant) {
         self.last_damaged_at = Some(now);
         self.is_sitting = false;
     }
@@ -1415,7 +1653,7 @@ impl PerConnection {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // The seated-combat rule's stand half: any damage stands a seated player.
@@ -1460,7 +1698,7 @@ mod tests {
 
     /// Minimal spawn for connection-state tests. Field values are arbitrary;
     /// only the lifecycle flags under test matter.
-    fn test_spawn() -> crate::db::CharacterSpawn {
+    pub(crate) fn test_spawn() -> crate::db::CharacterSpawn {
         crate::db::CharacterSpawn {
             hunger: crate::world::hunger::FULLNESS_CAP_SECS,
             thirst: crate::world::hunger::FULLNESS_CAP_SECS,
@@ -1788,6 +2026,9 @@ mod tests {
         let mut conn = PerConnection::from_spawn(test_spawn(), base);
         conn.linkdead_since = Some(base);
         let window = Duration::from_secs(30);
+        // Gone from the lobby: there is no body in the world to wait for.
+        assert!(conn.linkdead_expired(base, window));
+        conn.in_world = true;
         // Still inside the window: not yet reapable.
         assert!(!conn.linkdead_expired(base + Duration::from_secs(29), window));
         // At and past the window: reapable.

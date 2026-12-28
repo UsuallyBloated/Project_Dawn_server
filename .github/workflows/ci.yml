@@ -46,6 +46,12 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      # The fuzz/ crate is outside the workspace and builds the library with
+      # this feature and without `cfg(test)`: a helper gated to tests alone
+      # breaks every fuzz target and nothing above notices (2026-12-17 to 22).
+      - name: the library as the fuzz targets build it
+        run: cargo check --locked -p projectdawn-server --lib --features fuzzing
+
       # The default members only: the gdext-net crate builds against Godot
       # and is built by hand on the dev box. --locked: test exactly the
       # dependency set in Cargo.lock, the one the R720 builds.

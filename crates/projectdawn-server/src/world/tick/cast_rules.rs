@@ -279,8 +279,10 @@ fn resolve_cast_target(
             // and never the caster's own.
             if let Some(owner_id) = e.owner {
                 let owner_cid = owner_id as ClientId;
-                let allowed =
-                    owner_cid != caster_cid && connections.get(&owner_cid).is_some_and(attackable);
+                let allowed = owner_cid != caster_cid
+                    && connections
+                        .get(&owner_cid)
+                        .is_some_and(|o| combat::can_attack_pet_of(caster, o));
                 if !allowed {
                     return Err("You cannot attack that pet.".to_string());
                 }
@@ -320,7 +322,7 @@ fn resolve_cast_target(
                 return Ok(ResolvedTarget::Pet(raw));
             }
             match IdKind::of(raw) {
-                IdKind::Bag => return Err("Cannot heal that target.".to_string()),
+                IdKind::Bag | IdKind::Vehicle => return Err("Cannot heal that target.".to_string()),
                 IdKind::Enemy => return Err("Cannot heal enemies.".to_string()),
                 IdKind::Player | IdKind::Pet => {}
             }
@@ -403,6 +405,13 @@ fn resolve_cast_target(
             };
             if t.hp <= 0.0 || t.death_processed {
                 return Err("That target is no longer here.".to_string());
+            }
+            // Nobody is bound in a seat or in the air: the bind written is
+            // the target's own position, and a seat aboard a vehicle (or a
+            // GM's flight) can be over anything (the vehicle design's
+            // section 3.7).
+            if t.untouchable() {
+                return Err("They must be on the ground to be bound.".to_string());
             }
             if crate::world::safe_areas::containing(t.pos).is_none() {
                 return Err(
@@ -617,12 +626,15 @@ pub(super) fn song_pulse(
     if effects.attack_slow > 0.0 {
         let target_stands = match target.and_then(|t| enemies.get_mut(&t)) {
             Some(e) if e.is_alive() => {
-                // A pulse out of reach or out of sight is skipped, the
-                // song goes on (a targeted effect, the spell rule).
+                // A pulse out of reach or out of sight, or at a mob that
+                // evades, is skipped, the song goes on (a targeted effect,
+                // the spell rule). One that lands is resented as a spell is.
                 if e.pos.distance_to(singer_pos) <= spell.reach()
                     && terrain.can_see(singer_pos, e.pos)
+                    && !e.is_evading(now)
                 {
                     e.apply_cc(ActiveCc::new_attack_slow(effects.attack_slow, linger));
+                    e.resent(cid as EntityId, 0.0);
                 }
                 true
             }
@@ -774,13 +786,55 @@ mod tests {
             e
         }
 
+        /// A pulse of the slowing song that lands is resented as a spell is.
+        /// A mob that evades is touched by none of it, and the song goes on.
+        #[test]
+        fn a_song_is_resented_and_leaves_a_mob_that_evades_alone() {
+            let ground = crate::world::terrain::Terrain::flat(40, 20.0, 10.0);
+            let at = |x: f32| Vec3f { x, y: 10.0, z: 0.0 };
+            let song = spells::lookup("Aria of Dismay").expect("the song");
+            let singer: ClientId = 1;
+            for evades in [false, true] {
+                let now = Instant::now();
+                let mut mob = mob_at(at(12.0), None);
+                if evades {
+                    mob.transition(crate::world::entity::EnemyState::Leash, now);
+                }
+                assert_eq!(mob.is_evading(now), evades);
+                let id = mob.id;
+                let mut conn = conn_at(1, at(0.0), false);
+                conn.class = "Bard".into();
+                conn.current_target = Some(id);
+                conn.active_song = Some(song.name.clone());
+                let mut connections = HashMap::from([(singer, conn)]);
+                let mut enemies = HashMap::from([(id, mob)]);
+                super::super::song_pulse(
+                    &mut renet::RenetServer::new(crate::world::connection_config()),
+                    &[],
+                    &mut connections,
+                    &mut enemies,
+                    singer,
+                    song,
+                    now,
+                    &ground,
+                );
+                let mob = &enemies[&id];
+                assert_eq!(mob.active_cc.is_empty(), evades, "slowed: {evades}");
+                assert_eq!(
+                    mob.threat.get(&singer).is_none_or(|hate| *hate < 1.0),
+                    evades,
+                    "{:?}",
+                    mob.threat
+                );
+                assert!(connections[&singer].active_song.is_some());
+            }
+        }
+
         #[test]
         fn resolves_each_target_kind_to_the_variant_its_arm_consumes() {
-            let at = |x: f32| Vec3f {
-                x,
-                y: crate::world::TOWN_LEVEL,
-                z: 0.0,
-            };
+            // An open, level plate of the test's own: nothing hides anyone.
+            let ground = crate::world::terrain::Terrain::flat(40, 20.0, 10.0);
+            let at = |x: f32| Vec3f { x, y: 10.0, z: 0.0 };
             let caster: ClientId = 1;
             let friend: ClientId = 2;
             let rival: ClientId = 3;
@@ -831,7 +885,7 @@ mod tests {
                     &enemies,
                     &corpses,
                     &groups,
-                    crate::world::terrain::compiled(),
+                    &ground,
                     Instant::now(),
                 )
             };

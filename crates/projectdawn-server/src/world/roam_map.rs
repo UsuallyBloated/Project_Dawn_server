@@ -43,6 +43,24 @@ impl RoamMap {
     /// town), over shared edges only. A `from` that is off the grid or on a
     /// face gives an empty map: nothing roams.
     pub fn build(terrain: &Terrain, from: (f32, f32)) -> Self {
+        Self::build_from(terrain, &[from])
+    }
+
+    /// As `build`, flooding from every point of `froms` (the settlements,
+    /// `roam::SETTLEMENTS`): the floors reachable from any of them. A point
+    /// off the grid or on a face adds nothing.
+    pub fn build_from(terrain: &Terrain, froms: &[(f32, f32)]) -> Self {
+        Self::build_floors(terrain, froms, false)
+    }
+
+    /// The same flood, with swimming-depth water counted as floor when
+    /// `water_is_floor` (water is a road to a body that swims or flies over
+    /// it: `flight_map.rs` reads where a rider may land so).
+    pub(crate) fn build_floors(
+        terrain: &Terrain,
+        froms: &[(f32, f32)],
+        water_is_floor: bool,
+    ) -> Self {
         let gs = terrain.grid_size();
         let cell = terrain.cell_size();
         let (min_x, min_z) = terrain.min_corner();
@@ -58,18 +76,25 @@ impl RoamMap {
             .map(|tri| {
                 let (x, z) = map.centre(tri);
                 // Swimming-depth water is no floor to a land animal: nothing
-                // roams there and nothing is put there (world/water.rs).
-                fall::is_floor(terrain.gradient(x, z)) && terrain.float_height(x, z).is_none()
+                // roams there and nothing is put there (world/water.rs). To a
+                // rider over it, it is: a rider lands in it and swims.
+                let wet = terrain.float_height(x, z).is_some();
+                if wet {
+                    water_is_floor
+                } else {
+                    fall::is_floor(terrain.gradient(x, z))
+                }
             })
             .collect();
-        let Some(start) = map.triangle_at(from.0, from.1) else {
-            return map;
-        };
-        if !floor[start] {
-            return map;
+        let mut queue = VecDeque::new();
+        for from in froms {
+            if let Some(start) = map.triangle_at(from.0, from.1) {
+                if floor[start] && !map.roamable[start] {
+                    map.roamable[start] = true;
+                    queue.push_back(start);
+                }
+            }
         }
-        let mut queue = VecDeque::from([start]);
-        map.roamable[start] = true;
         while let Some(tri) = queue.pop_front() {
             for next in map.edge_neighbours(tri).into_iter().flatten() {
                 if floor[next] && !map.roamable[next] {
@@ -147,6 +172,12 @@ impl RoamMap {
                 crate::world::obstacles::P2::new(x, z),
                 crate::world::obstacles::BODY_RADIUS,
             )
+    }
+
+    /// Whether either triangle of grid cell `(cx, cz)` was reached.
+    pub(crate) fn cell_reached(&self, cx: usize, cz: usize) -> bool {
+        let tri = (cz * self.gs + cx) * 2;
+        self.roamable[tri] || self.roamable[tri + 1]
     }
 
     /// The roamable share of the whole grid, for the boot line.

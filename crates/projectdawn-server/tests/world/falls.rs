@@ -81,7 +81,7 @@ async fn system_messages(c: &mut WorldClient, d: Duration) -> Vec<ServerWorldMsg
                 out.push(msg);
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     out
 }
@@ -115,7 +115,7 @@ async fn walk_east_until_airborne(c: &mut WorldClient, char_id: i64, plateau: f3
                 return pos;
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -365,7 +365,7 @@ async fn walk_reading(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: u32)
         *seq += 1;
         tick_one(&mut c.client, &mut c.transport);
         c.drain_positions();
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 

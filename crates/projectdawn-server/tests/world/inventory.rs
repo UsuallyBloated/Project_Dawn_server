@@ -75,7 +75,7 @@ async fn split_stack_carves_off_count() {
     a.send_split_stack("base", 0, "base", 5, 3);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Two Deltas land: slot 0 with residual count 7, slot 5 with
@@ -150,7 +150,7 @@ async fn drop_item_creates_loot_bag_at_player_pos() {
     a.send_drop_item("base", 0, 0);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let delta = a
@@ -211,7 +211,7 @@ async fn equip_item_moves_base_to_paperdoll() {
     a.send_equip_item("base", 0, 0); // weapon slot
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let mut saw_base_clear = false;
@@ -265,6 +265,7 @@ async fn buy_item_charges_coins_and_grants_stack() {
         .execute(&pool)
         .await
         .expect("seed coins");
+    stand_beside(&h.db_url, a_char_id, "elara").await;
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
     let _ = a
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
@@ -277,7 +278,7 @@ async fn buy_item_charges_coins_and_grants_stack() {
     a.send_buy_item(0, POTION_NAME, 3);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Inventory delta: base[0] = potion x3.
@@ -344,7 +345,7 @@ async fn buy_item_rejected_when_no_vendor_in_range() {
     a.send_buy_item(0, POTION_NAME, 1);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // No coin change: the far buy is refused before charging.
@@ -371,11 +372,12 @@ async fn buy_item_succeeds_at_the_town_vendor() {
         .await
         .expect("open pool");
     // At spawn (0,0,0), ~8 m from Brom â€” inside service range.
-    sqlx::query("UPDATE characters SET copper = 1000, pos_x = 0.0, pos_z = 0.0 WHERE id = ?1")
+    sqlx::query("UPDATE characters SET copper = 1000 WHERE id = ?1")
         .bind(a_char_id)
         .execute(&pool)
         .await
         .expect("seed");
+    stand_beside(&h.db_url, a_char_id, "elara").await;
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
     let _ = a
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
@@ -409,6 +411,7 @@ async fn buy_item_rejects_insufficient_coins() {
         .execute(&pool)
         .await
         .expect("seed coins");
+    stand_beside(&h.db_url, a_char_id, "elara").await;
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
     let _ = a
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
@@ -429,7 +432,7 @@ async fn buy_item_rejects_insufficient_coins() {
     a.send_buy_item(0, POTION_NAME, 1);
     for _ in 0..6 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // No InventoryDelta and no CoinsUpdate should land for a rejected buy.
@@ -472,6 +475,7 @@ async fn sell_item_credits_coins_and_removes_stack() {
         .execute(&pool)
         .await
         .expect("seed coins=0");
+    stand_beside(&h.db_url, a_char_id, "elara").await;
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
     let _ = a
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
@@ -484,7 +488,7 @@ async fn sell_item_credits_coins_and_removes_stack() {
     a.send_sell_item(SlotRef::BaseSlot { idx: 0 }, 4);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let delta = a
@@ -556,7 +560,7 @@ async fn equip_increases_max_hp() {
     a.send_equip_item("base", 0, 3); // chest slot
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let post = a
@@ -596,7 +600,7 @@ async fn equip_item_empty_source_drops_silently() {
     a.send_equip_item("base", 0, 0);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let stray = a
@@ -642,7 +646,7 @@ async fn move_item_empty_source_corrects_client() {
     a.send_move_item("base", 0, "base", 3);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     let mut corrected: Vec<(String, u32, bool)> = Vec::new();
@@ -700,7 +704,7 @@ async fn dead_players_cannot_loot_or_touch_inventory() {
     a.send_death();
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // Inventory intent while dead: refused with the line.
@@ -741,7 +745,7 @@ async fn dead_players_cannot_loot_or_touch_inventory() {
     a.send_death();
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.send_loot_all(999_999);
     let refusal2 = a
@@ -795,6 +799,7 @@ async fn a_priced_item_no_merchant_stocks_cannot_be_bought() {
             .await
             .expect("fund the shopper");
     }
+    stand_beside(&h.db_url, char_id, "elara").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::InventorySnapshot { .. })
@@ -841,13 +846,14 @@ async fn the_bank_and_the_merchant_take_what_you_hold() {
         let pool = projectdawn_server::db::open(&h.db_url)
             .await
             .expect("open pool");
-        sqlx::query("UPDATE characters SET copper = 0, pos_x = 0.0, pos_z = 0.0 WHERE id = ?1")
+        sqlx::query("UPDATE characters SET copper = 0 WHERE id = ?1")
             .bind(char_id)
             .execute(&pool)
             .await
             .expect("seed");
     }
     seed_ledger_openings(&h.db_url).await;
+    stand_beside(&h.db_url, char_id, "thalia").await;
     let mut a = WorldClient::start(token, &session, char_id).await;
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::InventorySnapshot { .. })
@@ -898,6 +904,9 @@ async fn the_bank_and_the_merchant_take_what_you_hold() {
     })
     .await
     .expect("lifted again");
+    // The merchants are along the quay from the bank: walk to Hadrik's forge.
+    let mut seq = 0u32;
+    walk_beside(&mut a, &mut seq, char_id, "thalia", "hadrik").await;
     a.send_sell_item(SlotRef::Cursor, 2);
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::InventoryDelta { location, item_path: Some(p), count: 1, .. }
@@ -934,6 +943,7 @@ async fn the_bank_and_the_merchant_take_what_you_hold() {
     })
     .await
     .expect("the merchant refuses the full pouch");
+    walk_beside(&mut a, &mut seq, char_id, "hadrik", "thalia").await;
     a.send_bank_store_item("cursor", 0);
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::BankRejected { reason } if reason == "Pick the bag up and place it in the vault by hand.")
@@ -977,22 +987,14 @@ async fn a_new_character_is_born_dressed_and_the_kit_cannot_leave() {
         provision_client_dressed(&h.auth_url, "kita", "Kitwiz", "Human", "Wizard").await;
     let (b_session, b_char, b_token) =
         provision_client(&h.auth_url, "kitb", "Kitbee", "Elf", "Cleric").await;
-    {
-        // At the spawn, in reach of the merchant and the banker.
-        let pool = db::open(&h.db_url).await.expect("open pool");
-        sqlx::query("UPDATE characters SET pos_x = 0.0, pos_z = 0.0 WHERE id IN (?1, ?2)")
-            .bind(a_char)
-            .bind(b_char)
-            .execute(&pool)
-            .await
-            .expect("seed positions");
-    }
     assert!(
         ledger_mismatches(&h.db_url).await.is_empty(),
         "the kit's ledger rows balance at birth"
     );
 
+    stand_beside(&h.db_url, a_char, "hadrik").await;
     let mut a = WorldClient::start(a_token, &a_session, a_char).await;
+    stand_beside(&h.db_url, b_char, "thalia").await;
     let mut b = WorldClient::start(b_token, &b_session, b_char).await;
     let snap = a
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
@@ -1046,6 +1048,9 @@ async fn a_new_character_is_born_dressed_and_the_kit_cannot_leave() {
         .await;
     assert!(bag.is_none(), "nothing reaches the ground: {bag:?}");
 
+    // The bank is along the quay, where the partner waits.
+    let mut seq = 0u32;
+    walk_beside(&mut a, &mut seq, a_char, "hadrik", "thalia").await;
     send_msg(
         &mut a.client,
         CHANNEL_SYSTEM,

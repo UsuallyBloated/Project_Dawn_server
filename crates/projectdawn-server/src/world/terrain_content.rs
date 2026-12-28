@@ -1,6 +1,6 @@
 //! The zone's compiled ground held to the content that stands on it (the first
 //! hills, `first_hills_plan.md` in the client repo): every camp spawn and NPC
-//! on a floor, the town flat on its level, and the zone closed: the mountains outside the
+//! on a floor, the town flat on its terraces, and the zone closed: the mountains outside the
 //! walkable edge are a face at their foot, so nobody walks out.
 //! The client's `tools/author_terrain.gd` reports the same before it writes the
 //! heights; these hold it on the server side, so a hand edit of `terrain.toml`
@@ -49,53 +49,64 @@ fn every_camp_spawns_on_a_floor() {
     );
 }
 
+/// The heights of Coldrun's three terraces (the client's
+/// data/terrain_features.toml `[[terrace]]`s): the quay, the market and the
+/// upper town. Every NPC stands on one of them.
+const COLDRUN_LEVELS: [f32; 3] = [2.5, super::ARRIVAL_LEVEL, 15.0];
+
 #[test]
 fn every_npc_stands_on_flat_ground() {
     let t = compiled();
     for n in npcs::all() {
         let (x, z) = (n.pos[0], n.pos[2]);
-        assert!(
-            fall::is_floor(t.gradient(x, z)),
+        assert_eq!(
+            t.gradient(x, z),
+            (0.0, 0.0),
             "{} stands on {:.1} deg",
             n.name,
             slope_deg(t, x, z)
         );
-        assert_eq!(
-            t.ground(x, z),
-            super::TOWN_LEVEL,
-            "{} is not on the town's level",
-            n.name
+        assert!(
+            COLDRUN_LEVELS.contains(&t.ground(x, z)),
+            "{} is on none of Coldrun's terraces ({:.2} m)",
+            n.name,
+            t.ground(x, z)
         );
     }
 }
 
+/// Every arrival point (where a port lands) is flat within a body's reach of
+/// it; Coldrun's, the starter spawn, on the market's level.
 #[test]
-fn the_town_square_is_flat() {
+fn every_arrival_is_flat() {
     let t = compiled();
-    for area in safe_areas::areas() {
-        let c = area.center();
-        let r = area.radius.ceil() as i32;
+    let flat_round = |c: Vec3f, radius: f32, level: f32, what: &str| {
+        let r = radius.ceil() as i32;
         for dx in -r..=r {
             for dz in -r..=r {
                 let (x, z) = (c.x + dx as f32, c.z + dz as f32);
-                if ((dx * dx + dz * dz) as f32).sqrt() > area.radius {
+                if ((dx * dx + dz * dz) as f32).sqrt() > radius {
                     continue;
                 }
-                assert_eq!(
-                    t.ground(x, z),
-                    super::TOWN_LEVEL,
-                    "{} is not flat on the town's level at ({x}, {z})",
-                    area.name
-                );
-                assert_eq!(
-                    t.gradient(x, z),
-                    (0.0, 0.0),
-                    "{} slopes at ({x}, {z})",
-                    area.name
-                );
+                assert_eq!(t.ground(x, z), level, "{what} is not flat at ({x}, {z})");
+                assert_eq!(t.gradient(x, z), (0.0, 0.0), "{what} slopes at ({x}, {z})");
             }
         }
+    };
+    for area in safe_areas::areas() {
+        let a = area.arrival();
+        flat_round(
+            a,
+            3.0,
+            t.ground(a.x, a.z),
+            &format!("{}'s arrival", area.name),
+        );
     }
+    assert_eq!(
+        t.ground(super::STARTER_SPAWN.x, super::STARTER_SPAWN.z),
+        super::ARRIVAL_LEVEL,
+        "the starter spawn is not on Coldrun's market"
+    );
 }
 
 /// The ground as the client's collider splits it: two triangles a cell, the
@@ -215,7 +226,17 @@ fn walk_from_town(t: &Terrain) -> Walk {
             walk.mid[tri + 1] = (h10 + h11 + h01) / 3.0;
         }
     }
-    let start = walk.triangle_at(0.0, 0.0);
+    // From the market of Coldrun, or from the middle of a test's small plate.
+    let town = if half > 1000.0 {
+        super::STARTER_SPAWN
+    } else {
+        Vec3f {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }
+    };
+    let start = walk.triangle_at(town.x, town.z);
     walk.reached[start] = true;
     let mut queue = std::collections::VecDeque::from([start]);
     while let Some(tri) = queue.pop_front() {
@@ -253,17 +274,17 @@ fn ways_out(t: &Terrain) -> Vec<String> {
 
     let reached = walk.reached.iter().filter(|r| **r).count();
     let share = reached as f32 / walk.reached.len() as f32;
-    // The two basins are about half the plate and the Sundered Bay (swum, so
-    // reached) about a tenth more (docs/design/coast_and_ocean.md).
-    if !(0.55..0.66).contains(&share) {
+    // The valley is a little over half the plate and the Sundered Bay (swum,
+    // so reached) about a tenth more.
+    if !(0.55..0.70).contains(&share) {
         out.push(format!(
-            "a walk from the town reaches {:.1}% of the plate (the two basins and the bay are about 60% of it)",
+            "a walk from the town reaches {:.1}% of the plate (the valley and the bay are about 64% of it)",
             share * 100.0
         ));
     }
     // The sea reaches the plate's edge on purpose: an outer cell reached in
     // the open sea at swimming depth is held by the plate's hold
-    // (`nobody_swims_off_the_plate`) behind fatigue. Any other is a way out.
+    // (`nobody_swims_off_the_plate`). Any other is a way out.
     let half = gs as f32 * walk.cell * 0.5;
     let mut edge_cells = 0usize;
     let mut by_sea = 0usize;
@@ -374,7 +395,7 @@ fn nobody_jumps_out_of_the_zone() {
     const LEDGE_MOST: usize = 8;
     let t = compiled()
         .clone()
-        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
     let walk = walk_from_town(&t);
     let mut server = renet::RenetServer::new(crate::world::connection_config());
     server.add_connection(1);
@@ -521,7 +542,7 @@ fn ways_up(t: &Terrain) -> (Vec<String>, usize) {
     const SPEED: f32 = 5.0 * 1.65;
     // The tops are found through a grid of this size, in metres.
     const GRID: f32 = 8.0;
-    let lift = fall::JUMP_SPEED * fall::JUMP_SPEED / (2.0 * fall::GRAVITY);
+    let lift = fall::JUMP_LIFT;
     // How far a jump carries a body, edge to edge, from feet at `from` to feet
     // at `to` (no higher than `from + lift`).
     let carry = |from: f32, to: f32| -> f32 {
@@ -626,8 +647,7 @@ fn ways_up(t: &Terrain) -> (Vec<String>, usize) {
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut out = Vec::new();
     // Whether a top is jumped onto from floor in the cells round it: up from
-    // floor at most a lift below, or down from floor up to 60 m above (the
-    // tallest drop off walked ground, the Wraith Gate's cliff, is 58 m).
+    // floor at most a lift below, or down from floor up to 60 m above.
     let from_floor = |i: usize, cell_high: &[f32]| -> bool {
         let top = tops[i].top;
         let reach = carry(top + 60.0, top);
@@ -787,12 +807,12 @@ fn outline_gap(a: &[super::obstacles::P2], b: &[super::obstacles::P2]) -> f32 {
     best
 }
 
-/// Nobody climbs out of the zone over its scenery (`ways_up`).
+/// Nobody climbs out of the zone over its scenery (`ways_up`), every door open.
 #[test]
 fn nobody_climbs_out_of_the_zone() {
     let t = compiled()
         .clone()
-        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
     let (found, reached) = ways_up(&t);
     assert!(
         found.is_empty(),
@@ -1026,7 +1046,7 @@ fn nobody_is_put_out_of_the_zone() {
     use crate::world::obstacles::{FLAG_WALK, P2};
     let t = compiled()
         .clone()
-        .with_obstacles(std::sync::Arc::clone(crate::world::obstacles::compiled()));
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
     let walk = walk_from_town(&t);
     let obs = t.obstacles();
     let near_the_edge = |q: P2| {
@@ -1074,4 +1094,109 @@ fn nobody_is_put_out_of_the_zone() {
     }
     assert!(tried > 1000, "only {tried} placements near the zone's edge");
     assert!(out.is_empty(), "bodies put out of the zone: {out:#?}");
+}
+
+/// Nobody the placement puts down stays inside a solid (`Obstacles::place_player`,
+/// and the movement step's `way_out` after it). A body put at the middle of every
+/// walk solid on ground the walk from the town reaches, at the ground, at the
+/// solid's foot and a metre under its top (a character saved before the scenery
+/// changed, a flight ended in a rock or a wall), and then left to the real
+/// movement step with no key held: within forty ticks it is free of every
+/// solid, and a way out is looked for once at most, never again from where it
+/// stands. `PD_ZONE_PLACEMENTS=all cargo test a_body_put_in_any_solid` tries the
+/// points just inside every corner as well: 1,042,578 placements, half a minute
+/// on fourteen threads; none stuck and 244 looked for once (2026-12-24).
+#[test]
+fn a_body_put_in_any_solid_comes_free_and_is_looked_for_once() {
+    use crate::world::connection::PerConnection;
+    use crate::world::obstacles::{ways_out_looked_for, Span, BODY_RADIUS, FLAG_WALK, P2};
+    use crate::world::tick::run_body_step;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+    const TICKS: u32 = 40;
+    let corners_too = std::env::var("PD_ZONE_PLACEMENTS").is_ok_and(|asked| asked == "all");
+    let t = compiled()
+        .clone()
+        .with_obstacles(crate::world::obstacles::compiled_doors_open());
+    let walk = walk_from_town(&t);
+    let obs = t.obstacles();
+    let dt = crate::world::TICK_DT.as_secs_f32();
+    let began = Instant::now();
+    let (tried, looked_for) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let bad = super::rooms_content::over_cores(obs.len(), |i| {
+        let mut bad = Vec::new();
+        let Some(p) = obs.prism(i).filter(|p| p.flags & FLAG_WALK != 0) else {
+            return bad;
+        };
+        let n = p.corners.len() as f32;
+        let mid = P2::new(
+            p.corners.iter().map(|c| c.x).sum::<f32>() / n,
+            p.corners.iter().map(|c| c.z).sum::<f32>() / n,
+        );
+        let inner = p
+            .corners
+            .iter()
+            .filter(|_| corners_too)
+            .map(|c| P2::new(mid.x + (c.x - mid.x) * 0.8, mid.z + (c.z - mid.z) * 0.8));
+        let mut server = renet::RenetServer::new(crate::world::connection_config());
+        server.add_connection(1);
+        for q in std::iter::once(mid).chain(inner) {
+            if !walk.reached[walk.triangle_at(q.x, q.z)] {
+                continue;
+            }
+            for y in [t.ground(q.x, q.z), p.base, p.top - 1.0] {
+                tried.fetch_add(1, Ordering::Relaxed);
+                let asked = Vec3f { x: q.x, y, z: q.z };
+                let put = obs.place_player(&t, asked);
+                let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), began);
+                conn.ready = true;
+                conn.in_world = true;
+                (conn.max_hp, conn.hp) = (1.0e9, 1.0e9);
+                conn.teleport_to(put);
+                let mut looked = Vec::new();
+                for tick in 0..TICKS {
+                    let before = ways_out_looked_for();
+                    let now = began + crate::world::TICK_DT * tick;
+                    run_body_step(&mut server, 1, &mut conn, &t, now, dt);
+                    if ways_out_looked_for() != before {
+                        looked.push(tick);
+                    }
+                }
+                looked_for.fetch_add(usize::from(!looked.is_empty()), Ordering::Relaxed);
+                let end = conn.pos;
+                let free = conn.vertical.airborne
+                    || obs.is_free_at(P2::of(end), BODY_RADIUS, Span::on_foot(end.y));
+                if !free || looked.len() > 1 {
+                    bad.push(format!(
+                        "put at ({:.2}, {:.2}, {:.2}), set at ({:.2}, {:.2}, {:.2}), after \
+                         {TICKS} ticks at ({:.2}, {:.2}, {:.2}), {}; a way out looked for \
+                         in ticks {looked:?}",
+                        asked.x,
+                        asked.y,
+                        asked.z,
+                        put.x,
+                        put.y,
+                        put.z,
+                        end.x,
+                        end.y,
+                        end.z,
+                        if free { "free" } else { "inside a solid" }
+                    ));
+                }
+            }
+        }
+        bad
+    });
+    let (tried, looked_for) = (tried.into_inner(), looked_for.into_inner());
+    println!("{tried} bodies put in solids; a way out looked for after it for {looked_for}");
+    assert!(
+        tried > 100_000,
+        "only {tried} placements in the zone's solids"
+    );
+    assert!(
+        bad.is_empty(),
+        "{} bodies stuck or looked for twice: {:#?}",
+        bad.len(),
+        &bad[..bad.len().min(12)]
+    );
 }

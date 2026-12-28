@@ -166,7 +166,7 @@ async fn dead_group_member_gets_no_xp_share() {
     a.send_group_invite("Xpdead");
     for _ in 0..3 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     b.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::GroupInvited { from_id, .. }
@@ -179,7 +179,7 @@ async fn dead_group_member_gets_no_xp_share() {
     // the client it is called on).
     for _ in 0..4 {
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.wait_for(
         CHANNEL_SYSTEM,
@@ -194,7 +194,7 @@ async fn dead_group_member_gets_no_xp_share() {
     b.send_death();
     for _ in 0..6 {
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // A conjures a level-1 dummy that walks to A on its own (aggro 12,
@@ -235,7 +235,7 @@ async fn dead_group_member_gets_no_xp_share() {
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(adjacent, "the dummy walks into melee and swings");
 
@@ -246,7 +246,7 @@ async fn dead_group_member_gets_no_xp_share() {
         while Instant::now() < until {
             tick_one(&mut a.client, &mut a.transport);
             tick_one(&mut b.client, &mut b.transport);
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
     }
 
@@ -350,7 +350,7 @@ async fn looting_your_own_corpse_puts_your_gear_back_on() {
                 msgs.push(msg);
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let equip_delta = |slot: u32, path: &str| {
         msgs.iter().any(|m| {
@@ -468,7 +468,7 @@ async fn an_accepted_resurrection_leaves_its_sickness() {
                 msgs.push(msg);
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert!(
         msgs.iter()
@@ -678,7 +678,7 @@ async fn a_mob_whose_target_dies_turns_on_the_next_hater() {
             }
         }
         while a.client.receive_message(CHANNEL_SYSTEM).is_some() {}
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     assert_eq!(
         last_target,

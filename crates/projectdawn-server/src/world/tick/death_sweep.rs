@@ -28,6 +28,9 @@ pub(super) async fn run_death_sweep(
     //     re-firing every tick while hp stays 0; the Respawn handler clears
     //     it. The client's DeathBroadcast still covers death causes the
     //     server doesn't simulate (e.g. client-side fall damage).
+    // A body dying aboard a vehicle is set down first: the corpse lies where
+    // the body is, and a seat in the air is over anything.
+    vehicles::set_down_the_dying(&mut *server, &mut *connections, terrain);
     let death_recipients: Vec<ClientId> = connections
         .iter()
         .filter(|(_, c)| c.in_world)

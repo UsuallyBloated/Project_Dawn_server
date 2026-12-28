@@ -48,9 +48,47 @@ use std::env;
 /// no Mere Outflow, and speaks PD_W0033: it would stand on rock over water this
 /// server swims it through, and never be told it is tiring in the open sea.
 ///
-/// 0.8.0: the public host (the hosting branch): the auth socket behind TLS
+/// 0.9.0: Coldrun, the harbour town under the Anvil (2026-12-17); 0.8.0 is
+/// the hosting branch's, for TLS and invites. A 0.7.0 client draws the town
+/// at the crossroads and open shore where this server stands Coldrun's walls,
+/// terraces and quay, and the starter spawn, every NPC and four camps where
+/// that build has none: it would walk into walls it cannot see.
+///
+/// 0.9.1: Coldrun's fixes (2026-12-17): its crates and barrels moved apart and
+/// the quay's and keep's steps rebuilt. A 0.9.0 client draws the cargo where
+/// this server no longer stands it: it would stop at crates it cannot see and
+/// walk through the ones it does.
+///
+/// 0.9.2: The Abstention, the merchant ship at Coldrun's middle pier
+/// (2026-12-18). A 0.9.1 client draws open water where this server stands her
+/// hull and decks.
+///
+/// 0.9.3: the fallen lie where they fell (2026-12-19): the skeletons and bone
+/// piles of the zone re-posed and laid along their slopes, the beach's boat out
+/// of the smithy's doorway, carts and lobster pots on the quay, milestones as
+/// slabs. A 0.9.2 client draws the old ones where this server has none.
+///
+/// 0.9.4: the camps, dens and lairs rebuilt (2026-12-20): caves a body walks
+/// into, the bandits' palisade, the Festering Mound, the spiders' catch and the
+/// Crawler's burrow. A 0.9.3 client draws solid heaps where this server has a
+/// way in, and open ground where it has walls.
+///
+/// 0.10.0: the valley, a whole new zone round Coldrun (2026-12-22). A 0.9.4
+/// client draws the old hills, roads, rivers and camps where this server has
+/// other ground altogether: it would walk through the air and into cliffs.
+///
+/// 0.11.0: Coldrun's insides and its doors (2026-12-22, `PD_W0035`). A 0.10.0
+/// client draws shut shells where this server has rooms, floors and stairs,
+/// and has no way to open a door.
+///
+/// 0.12.0: vehicles (`PD_W0036`). A client before it has no vehicle in it: it
+/// would draw a rider standing in the air, and its wire layer reads the breath
+/// message as the old one.
+///
+/// 0.13.0: the public host (the hosting branch): the auth socket behind TLS
 /// (`wss://` for any server that is not local) and registration by invite
-/// code. A 0.7.0 client speaks plain `ws://` to a host name and sends no
+/// code. The branch took 0.8.0 first, and the deploy branch has since passed
+/// it. A 0.12.0 client speaks plain `ws://` to a host name and sends no
 /// invite, so it can neither reach the auth service through the TLS proxy nor
 /// make an account; turned away at login with the out-of-date line instead.
 ///
@@ -58,7 +96,7 @@ use std::env;
 /// build away at login with a line it can show; it is not a security control.
 /// A client that lies about its version meets what a stale wire layer meets:
 /// it cannot get into the world.
-pub const MIN_CLIENT_VERSION: &str = "0.8.0";
+pub const MIN_CLIENT_VERSION: &str = "0.13.0";
 
 /// The minimum client version in force: the compiled [`MIN_CLIENT_VERSION`],
 /// or the host's setting when that is higher. A host setting that is not a
@@ -126,6 +164,11 @@ pub struct Config {
     /// The roam table to run in place of the compiled `zone_roam.toml`. None
     /// for a running server; only the integration harness hands one in.
     pub roam_table: Option<String>,
+    /// Where the world loop also writes how long each tick's work took, in
+    /// microseconds, beside its own once-a-minute report (`world::health`).
+    /// None for a running server; only the integration harness hands one in,
+    /// to time a crowded ship with real clients aboard.
+    pub tick_times: Option<std::sync::Arc<std::sync::Mutex<Vec<u32>>>>,
 }
 
 /// The 32-byte renet netcode private key. A newtype so its `Debug` can never
@@ -206,6 +249,7 @@ impl Config {
             obstacles: None,
             roamers: env::var("PD_NO_ROAMERS").as_deref() != Ok("1"),
             roam_table: None,
+            tick_times: None,
         })
     }
 }
@@ -256,6 +300,7 @@ mod tests {
             obstacles: None,
             roamers: true,
             roam_table: None,
+            tick_times: None,
         };
         let shown = format!("{cfg:?}");
         assert!(shown.contains("<redacted>"), "{shown}");
@@ -353,13 +398,97 @@ mod tests {
         assert!(!v("0.6.0").at_least(&compiled), "0.6.0 would still log in");
     }
 
-    /// The last build without TLS and invite codes says 0.7.0; the compiled
+    /// The last build without Coldrun, the harbour town, says 0.7.0 (0.8.0 is
+    /// the hosting branch's); the compiled minimum has to be above both, or
+    /// that build logs in and draws the old town at the crossroads where this
+    /// server stands the Old Watch, and no town by the sea.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_coldrun() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.0")), "{compiled}");
+        assert!(!v("0.7.0").at_least(&compiled), "0.7.0 would still log in");
+        assert!(!v("0.8.0").at_least(&compiled), "0.8.0 would still log in");
+    }
+
+    /// The first Coldrun build says 0.9.0; its cargo and steps are not where
+    /// this server stands them, so it must be turned away.
+    #[test]
+    fn the_compiled_minimum_is_above_the_first_coldrun_build() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.1")), "{compiled}");
+        assert!(!v("0.9.0").at_least(&compiled), "0.9.0 would still log in");
+    }
+
+    /// The last build without The Abstention says 0.9.1: it would swim and walk
+    /// into a ship it does not draw.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_the_ship() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.2")), "{compiled}");
+        assert!(!v("0.9.1").at_least(&compiled), "0.9.1 would still log in");
+    }
+
+    /// The last build with the old skeletons says 0.9.2: it would step round
+    /// bones this server does not have and stop at a cart it does not draw.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_with_the_old_bones() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.3")), "{compiled}");
+        assert!(!v("0.9.2").at_least(&compiled), "0.9.2 would still log in");
+    }
+
+    /// The last build with the old camps says 0.9.3: it would be stopped by a
+    /// palisade it does not draw and see a closed hill where there is a cave.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_with_the_old_camps() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.9.4")), "{compiled}");
+        assert!(!v("0.9.3").at_least(&compiled), "0.9.3 would still log in");
+    }
+
+    /// The last build with the old zone says 0.9.4: its whole ground is another
+    /// one than this server walks everyone over.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_with_the_old_zone() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.10.0")), "{compiled}");
+        assert!(!v("0.9.4").at_least(&compiled), "0.9.4 would still log in");
+    }
+
+    /// The last build without doors says 0.10.0: it would stand before a door
+    /// it cannot open and walk up stairs it does not draw.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_doors() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.11.0")), "{compiled}");
+        assert!(
+            !v("0.10.0").at_least(&compiled),
+            "0.10.0 would still log in"
+        );
+    }
+
+    /// The last build without vehicles says 0.11.0: it would log in and draw a
+    /// rider standing in the air, and read the breath message as the old one.
+    #[test]
+    fn the_compiled_minimum_is_above_the_last_build_without_vehicles() {
+        let compiled = v(MIN_CLIENT_VERSION);
+        assert!(compiled.at_least(&v("0.12.0")), "{compiled}");
+        assert!(
+            !v("0.11.0").at_least(&compiled),
+            "0.11.0 would still log in"
+        );
+    }
+
+    /// The last build without TLS and invite codes says 0.12.0; the compiled
     /// minimum has to be above it, or that build logs in over a socket the
     /// public host no longer serves in the clear, with no invite field.
     #[test]
     fn the_compiled_minimum_is_above_the_last_build_without_tls_and_invites() {
         let compiled = v(MIN_CLIENT_VERSION);
-        assert!(compiled.at_least(&v("0.8.0")), "{compiled}");
-        assert!(!v("0.7.0").at_least(&compiled), "0.7.0 would still log in");
+        assert!(compiled.at_least(&v("0.13.0")), "{compiled}");
+        assert!(
+            !v("0.12.0").at_least(&compiled),
+            "0.12.0 would still log in"
+        );
     }
 }

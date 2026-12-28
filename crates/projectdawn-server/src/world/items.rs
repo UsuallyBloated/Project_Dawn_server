@@ -169,6 +169,25 @@ pub struct Item {
     // starting kit (world/starter_kit.rs).
     #[serde(default)]
     pub no_drop: bool,
+
+    // A vehicle's deed (the client repo's docs/design/vehicles.md): the kind
+    // of vehicle it summons, a row of `data/vehicles.toml` ("griffon",
+    // "ornithopter", "gyrocopter"); empty for every other item. Using the
+    // item summons the vehicle or puts it away; it is not consumed.
+    #[serde(default)]
+    pub vehicle_kind: String,
+}
+
+impl Item {
+    /// The vehicle this item is the deed of, if it is one. A test holds
+    /// every `vehicle_kind` in the item table to a row of the vehicle table.
+    pub fn vehicle(&self) -> Option<&'static crate::world::vehicles::VehicleKind> {
+        if self.vehicle_kind.is_empty() {
+            None
+        } else {
+            crate::world::vehicles::kind(&self.vehicle_kind)
+        }
+    }
 }
 
 /// Whether the item at `path` is NO DROP. An unknown path is not.
@@ -282,6 +301,52 @@ pub fn bag_num_slots(path: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every item that names a vehicle kind names one the vehicle table
+    /// holds (a deed for nothing would be a dead item), is one to a stack (a
+    /// stack of deeds is still one vehicle) and is never a NO RENT conjure.
+    /// The three the zone sells are among them, and every kind has a deed.
+    #[test]
+    fn every_deed_names_a_vehicle_in_the_table() {
+        let deeds: Vec<&Item> = all_paths()
+            .into_iter()
+            .filter_map(lookup)
+            .filter(|i| !i.vehicle_kind.is_empty())
+            .collect();
+        for item in &deeds {
+            assert!(
+                item.vehicle().is_some(),
+                "{} names the vehicle {:?}, which is not in vehicles.toml",
+                item.name,
+                item.vehicle_kind
+            );
+            assert_eq!(item.stack_size, 1, "{} stacks", item.name);
+        }
+        for (name, kind) in [
+            ("Clockwork Ornithopter Key", "ornithopter"),
+            ("Griffon Feather", "griffon"),
+            ("Gyrocopter Key", "gyrocopter"),
+        ] {
+            assert_eq!(
+                lookup_by_name(name)
+                    .and_then(Item::vehicle)
+                    .map(|k| k.id.as_str()),
+                Some(kind),
+                "{name}"
+            );
+        }
+        for kind in crate::world::vehicles::kinds() {
+            assert!(
+                deeds.iter().any(|i| i.vehicle_kind == kind.id),
+                "no deed summons the {}",
+                kind.id
+            );
+        }
+        assert!(
+            lookup_by_name("Brown Steed Whistle").is_some_and(|i| i.vehicle().is_none()),
+            "a horse is no vehicle yet"
+        );
+    }
 
     // The two-handed flag follows the skill (2026-10-29): every 2h_ or archery
     // weapon carries it, and nothing else does. Both staves lacked it, so a

@@ -2,25 +2,6 @@
 
 use super::*;
 
-/// Award a kill to the creditor's group: split the XP pool (with
-/// GROUP_XP_BONUS when grouped) among online members and count the kill
-/// against each member's active quest objectives (PD_W0024 — the server
-/// counts kills now; each increment fans a private `QuestProgress`, which
-/// replaced the old `KillCredit`). EQ semantics: the group split applies
-/// regardless of HOW the mob died — melee, spell, or pet — so all three kill
-/// paths route here. Solo creditor = full base XP. Owned victims (pets /
-/// charmed mobs) award nothing — no XP and no quest credit (the warder is
-/// literally named "Wolf"). Non-player or fully-disconnected creditors award
-/// nothing.
-///
-/// Eligibility (decided 2026-09-19): an XP share goes only to members who
-/// are online, ALIVE, and within `GROUP_SHARE_RANGE` of the dying
-/// enemy — the coin split's range rule, plus the alive filter, because a
-/// corpse lying beside the mob would otherwise still collect under pure
-/// proximity, and classic EQ pays a corpse nothing. Alive means
-/// `!death_processed && hp > 0.0`: the death sweep runs at end of tick, so
-/// a member dropped by the mob's last swing in the SAME tick as the kill
-/// is a corpse by hp before the flag catches up. The kill-creditor is
 /// What a kill does to standings and alignment (factions, 2026-10-23), read
 /// off the dying entity before its borrow ends: its faction and alignment
 /// tier, the hit it is worth, and the players on its hate list.
@@ -42,14 +23,14 @@ impl FactionKill {
             named,
             haters: {
                 // Everyone the mob hates: whoever damaged it (`aggro`) and
-                // whoever it holds threat on (a miss adds a point; a healer's
-                // hate rides the threat map), as EQ's hate list.
+                // whoever it holds threat on (a miss or a root adds a point; a
+                // healer's hate rides the threat map), as EQ's hate list.
                 let mut ids: Vec<ClientId> = entity
                     .aggro
-                    .keys()
-                    .chain(entity.threat.keys())
-                    .filter(|&&id| IdKind::of(id) == IdKind::Player)
-                    .map(|&id| id as ClientId)
+                    .iter()
+                    .chain(entity.threat.iter())
+                    .filter(|(id, hate)| **hate > 0.0 && IdKind::of(**id) == IdKind::Player)
+                    .map(|(&id, _)| id as ClientId)
                     .collect();
                 ids.sort_unstable();
                 ids.dedup();
@@ -59,6 +40,45 @@ impl FactionKill {
     }
 }
 
+/// Whether a kill credited to `credit_id` pays anything at all: XP, quest
+/// credit, faction, alignment and loot. Not when the creditor is someone
+/// nothing can touch (a GM in flight, anyone aboard a vehicle;
+/// `PerConnection::untouchable`). They cannot swing, cast or use a skill, and
+/// taking to the air or a seat wiped them from every mob's ledger
+/// (`wipe_hate`), so a kill credited to them since is their pet's work or a
+/// damage shield's: done for an owner no mob could answer. Paid, a pet left
+/// at a camp's edge would farm for an owner sitting safe in a vehicle (the
+/// vehicle design's section 3.8). Every kill path asks before its loot roll,
+/// and `award_kill` asks for the rest.
+pub(super) fn kill_pays(
+    connections: &HashMap<ClientId, PerConnection>,
+    credit_id: Option<EntityId>,
+) -> bool {
+    credit_id
+        .filter(|id| IdKind::of(*id) == IdKind::Player)
+        .and_then(|id| connections.get(&(id as ClientId)))
+        .is_none_or(|c| !c.untouchable())
+}
+
+/// Award a kill to the creditor's group: split the XP pool (with
+/// GROUP_XP_BONUS when grouped) among online members and count the kill
+/// against each member's active quest objectives (PD_W0024 — the server
+/// counts kills now; each increment fans a private `QuestProgress`, which
+/// replaced the old `KillCredit`). EQ semantics: the group split applies
+/// regardless of HOW the mob died — melee, spell, or pet — so all three kill
+/// paths route here. Solo creditor = full base XP. Owned victims (pets /
+/// charmed mobs) award nothing — no XP and no quest credit (the warder is
+/// literally named "Wolf"). Non-player or fully-disconnected creditors award
+/// nothing.
+///
+/// Eligibility (decided 2026-09-19): an XP share goes only to members who
+/// are online, ALIVE, and within `GROUP_SHARE_RANGE` of the dying
+/// enemy — the coin split's range rule, plus the alive filter, because a
+/// corpse lying beside the mob would otherwise still collect under pure
+/// proximity, and classic EQ pays a corpse nothing. Alive means
+/// `!death_processed && hp > 0.0`: the death sweep runs at end of tick, so
+/// a member dropped by the mob's last swing in the SAME tick as the kill
+/// is a corpse by hp before the flag catches up. The kill-creditor is
 /// exempt from the RANGE half only (a pet owner may legitimately direct a
 /// kill from afar, and the coin analogue — the looter — always collects),
 /// never from the alive half. The pool divides among eligible members only.
@@ -88,6 +108,10 @@ pub(super) fn award_kill(
     if victim_owned {
         return;
     }
+    // Nor does a kill credited to someone nothing can touch (`kill_pays`).
+    if !kill_pays(connections, Some(credit_id)) {
+        return;
+    }
     let credit_cid = credit_id as ClientId;
     // Factions (2026-10-23, EQ's rule): the kill's hits go to every player
     // on the mob's hate list, grouped or not, in range or not, so a healer
@@ -113,12 +137,12 @@ pub(super) fn award_kill(
     // member the mob dropped in this same tick (death sweep runs at end
     // of tick).
     let alive = |c: &PerConnection| !c.death_processed && c.hp > 0.0;
-    // XP share: alive, on foot (a GM in flight earns nothing from the air,
-    // docs/design/handoff_gm_flight.md) and in range (the creditor is exempt
-    // from the range half only).
+    // XP share: alive, where a mob could answer (a GM in flight and anyone
+    // aboard a vehicle earn nothing, `PerConnection::untouchable`) and in
+    // range (the creditor is exempt from the range half only).
     let xp_eligible = |cid: ClientId, c: &PerConnection| -> bool {
         alive(c)
-            && !c.is_flying()
+            && !c.untouchable()
             && (cid == credit_cid || c.pos.distance_to(victim_pos) <= GROUP_SHARE_RANGE)
     };
     // The candidate set: the group, or the solo creditor. Liveness check on
@@ -309,8 +333,9 @@ pub(super) fn kill_enemy(
     // An owned victim (a pet, a charmed mob) drops nothing, as it pays no
     // XP: a warder is "Wolf" with a wolf's loot table and returns free every
     // 15 s, so two flagged accounts could farm its bag (the review of step 5
-    // found the melee path had always rolled it).
-    if victim_owned {
+    // found the melee path had always rolled it). And a kill credited to
+    // someone nothing can touch drops nothing either (`kill_pays`).
+    if victim_owned || !kill_pays(connections, credit_id_opt) {
         return;
     }
     let loot_items = loot::roll_for_mob(&mob_name).unwrap_or_default();
@@ -391,10 +416,13 @@ pub(super) fn apply_spell_damage_to_enemy(
         let hp_before = entity.hp;
         entity.hp = (entity.hp - dmg as f32).max(0.0);
         let damage_done = (hp_before - entity.hp).max(0.0);
-        *entity.aggro.entry(caster_id).or_insert(0.0) += dmg as f32;
-        // Track 12 Piece A2 — caster threat mirrors aggro for the
-        // re-target check.
-        *entity.threat.entry(caster_id).or_insert(0.0) += dmg as f32;
+        // What it did to it is the caster's credit for the kill; what it
+        // resents is that, or a missed swing's worth for a spell that does no
+        // damage (`Entity::resent`).
+        if dmg > 0 {
+            *entity.aggro.entry(caster_id).or_insert(0.0) += dmg as f32;
+        }
+        entity.resent(caster_id, dmg as f32);
         let entity_id = entity.id;
         let entity_hp = entity.hp;
         let entity_max_hp = entity.max_hp;
@@ -552,4 +580,87 @@ pub(super) fn wipe_hate(
         }
     }
     dropped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kill is answered for by everybody the mob hated: whoever hurt it,
+    /// swung at it and missed, or did something to it that does no damage.
+    /// Not by its pets' names, nor by an entry of nothing.
+    #[test]
+    fn whoever_a_mob_hated_answers_for_its_death() {
+        let mut mob = Entity::from_spawn(
+            0,
+            Vec3f::ZERO,
+            crate::world::zones::MobTemplate {
+                name: "Camp Mob".into(),
+                level: 5,
+                hp: 100.0,
+                dmg: 5,
+                xp: 0,
+                speed: 3.0,
+                aggro: 10.0,
+                leash: None,
+                melee_range: None,
+                attack_interval: None,
+                named_id: None,
+                faction: None,
+                alignment: None,
+                faction_hit: None,
+                opens_doors: None,
+            },
+            Instant::now(),
+        );
+        let (hurt_it, rooted_it, nobody, no_one): (EntityId, EntityId, EntityId, EntityId) =
+            (3, 5, 7, 8);
+        mob.aggro.insert(hurt_it, 12.0);
+        mob.resent(hurt_it, 12.0);
+        mob.resent(rooted_it, 0.0);
+        mob.threat.insert(nobody, 0.0);
+        mob.aggro.insert(no_one, 0.0);
+        mob.threat.insert(protocol::world::PET_ID_BASE + 1, 50.0);
+        assert_eq!(
+            FactionKill::of(&mob).haters,
+            vec![hurt_it as ClientId, rooted_it as ClientId]
+        );
+        assert_eq!(mob.threat[&hurt_it], 12.0);
+        assert!(mob.threat[&rooted_it] > 0.0);
+    }
+
+    /// A spell that does no damage is resented, and is no part of the kill:
+    /// nothing it leaves on the mob can answer for who killed it. One that
+    /// does some is both.
+    #[test]
+    fn a_spell_of_no_damage_is_no_credit_for_a_kill() {
+        let caster: EntityId = 1;
+        for (name, credit) in [("Slow", false), ("Smite", true)] {
+            let spell = spells::lookup(name).expect("the spell");
+            assert_eq!(spell.base_damage > 0.0, credit, "{name}");
+            let now = Instant::now();
+            let template = crate::world::pet_templates::lookup("skeleton").expect("a template");
+            let mut mob = Entity::from_spawn(0, Vec3f::ZERO, template, now);
+            (mob.hp, mob.max_hp) = (5_000.0, 5_000.0);
+            let id = mob.id;
+            let mut enemies = HashMap::from([(id, mob)]);
+            assert!(apply_spell_damage_to_enemy(
+                &mut RenetServer::new(crate::world::connection_config()),
+                &[],
+                &mut HashMap::new(),
+                &mut enemies,
+                &mut HashMap::new(),
+                &mut AoiGrid::default(),
+                &groups::GroupManager::new(),
+                caster,
+                id,
+                spell,
+                DamageType::Holy,
+                now,
+            ));
+            let mob = &enemies[&id];
+            assert!(mob.threat[&caster] >= 1.0, "{name}: {:?}", mob.threat);
+            assert_eq!(mob.aggro.contains_key(&caster), credit, "{name}");
+        }
+    }
 }

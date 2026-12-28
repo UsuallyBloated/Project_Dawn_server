@@ -6,7 +6,8 @@ pub use bincode::config::standard as bincode_cfg;
 pub use futures_util::{SinkExt, StreamExt};
 pub use projectdawn_server::{auth, char_data, db, world, Config};
 pub use protocol::world::{
-    ClientWorldMsg, DamageType, ServerWorldMsg, SlotRef, Vec3, ENEMY_ID_BASE, PET_ID_BASE,
+    ClientWorldMsg, DamageType, MoveFrame, ServerWorldMsg, SlotRef, Vec3, ENEMY_ID_BASE, ON_DECK,
+    PET_ID_BASE,
 };
 pub use renet::{ConnectionConfig, RenetClient};
 pub use renet_netcode::{ClientAuthentication, ConnectToken, NetcodeClientTransport};
@@ -22,6 +23,19 @@ pub use tokio_tungstenite::tungstenite::Message;
 pub const CHANNEL_SYSTEM: u8 = 0;
 pub const CHANNEL_POSITION: u8 = 1;
 pub const TICK_DT: Duration = Duration::from_millis(50);
+
+/// Until the next twentieth of a second by one clock for every test: what a loop that sends
+/// a Move or reads a socket waits for between two rounds. A game client sends twenty Moves a
+/// second and the server ticks twenty times; a plain sleep of `TICK_DT` is up to 16 ms longer
+/// on Windows, so the tests' clients sent sixteen, and every distance walked in so many Moves
+/// was as long as the machine's timers made it.
+pub async fn next_tick() {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(Instant::now);
+    let gone = start.elapsed().as_nanos() / TICK_DT.as_nanos();
+    let next = start + TICK_DT * (gone as u32 + 1);
+    tokio::time::sleep_until(next.into()).await;
+}
 
 pub struct Harness {
     pub auth_url: String,
@@ -44,20 +58,28 @@ pub async fn start_both() -> Harness {
 }
 
 pub async fn start_both_opts(fizzles: bool) -> Harness {
-    start_with(fizzles, None, None, None, None).await
+    start_with(fizzles, None, None, None, None, None).await
+}
+
+/// A server that also hands back how long each of its ticks' work took, in
+/// microseconds (`Config::tick_times`). Fizzles off, as `start_both`.
+pub async fn start_timed() -> (Harness, Arc<std::sync::Mutex<Vec<u32>>>) {
+    let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let h = start_with(false, None, None, None, None, Some(Arc::clone(&times))).await;
+    (h, times)
 }
 
 /// A server where saying `line` panics the speaker's message handler
 /// (`Config::panic_probe`), for the panic containment test.
 pub async fn start_with_panic_probe(line: &str) -> Harness {
-    start_with(false, Some(line.to_string()), None, None, None).await
+    start_with(false, Some(line.to_string()), None, None, None, None).await
 }
 
 /// A server on a ground of the test's own (`Config::terrain`, the height
 /// model): a ramp or a ridge in place of the flat default. Fizzles off, as
 /// `start_both`.
 pub async fn start_with_terrain(terrain: projectdawn_server::world::terrain::Terrain) -> Harness {
-    start_with(false, None, Some(Arc::new(terrain)), None, None).await
+    start_with(false, None, Some(Arc::new(terrain)), None, None, None).await
 }
 
 /// A server on a flat plate at the floor, height 0, the ground the tests
@@ -85,6 +107,23 @@ pub async fn start_with_obstacles(
         Some(Arc::new(floor_plate())),
         None,
         Some(Arc::new(obstacles)),
+        None,
+    )
+    .await
+}
+
+/// A server on the zone itself: the compiled ground with the compiled solids
+/// on it, the doors its own (every other test's stay as they are). Fizzles
+/// off, as `start_both`.
+pub async fn start_in_the_town() -> Harness {
+    use projectdawn_server::world::{obstacles, terrain};
+    start_with(
+        false,
+        None,
+        Some(Arc::new(terrain::compiled().clone())),
+        None,
+        Some(Arc::new((**obstacles::compiled()).clone())),
+        None,
     )
     .await
 }
@@ -104,6 +143,7 @@ pub async fn start_with_roamers(
         Some(Arc::new(terrain)),
         Some(roam_table.to_string()),
         None,
+        None,
     )
     .await
 }
@@ -114,6 +154,7 @@ async fn start_with(
     terrain: Option<Arc<projectdawn_server::world::terrain::Terrain>>,
     roam_table: Option<String>,
     obstacles: Option<Arc<projectdawn_server::world::obstacles::Obstacles>>,
+    tick_times: Option<Arc<std::sync::Mutex<Vec<u32>>>>,
 ) -> Harness {
     // Opt-in server tracing for triage: RUST_LOG=info cargo test ... --nocapture
     // makes the in-process server's tracing lines visible. try_init so the
@@ -155,15 +196,15 @@ async fn start_with(
             // because the tests run the zone's own camp file and walk to camps
             // where the zone has them, and a body is held to the plate it stands
             // on (`Terrain::hold_to_plate`). It was 400 m until that rule, when
-            // the walk from x = -200 to the Bonepile's spawn at -216 crossed its
+            // the walk from x = -200 to a camp's spawn at -216 crossed its
             // edge. The NPC and safe-area tables still stand on the compiled
-            // ground, whose town is flat on its rise, so the plate stands at
-            // the town's level (TOWN_LEVEL) and the town's people stand on it.
+            // ground, on Coldrun's terraces (2.5 to 15 m), so the plate stands
+            // between them (PLATE_LEVEL) and the town's people within reach.
             terrain: Some(terrain.unwrap_or_else(|| {
                 Arc::new(projectdawn_server::world::terrain::Terrain::flat(
                     200,
                     20.0,
-                    projectdawn_server::world::TOWN_LEVEL,
+                    PLATE_LEVEL,
                 ))
             })),
             // And with nothing standing on it: the zone's trees and walls have
@@ -173,6 +214,7 @@ async fn start_with(
             })),
             roamers: roam_table.is_some(),
             roam_table,
+            tick_times,
         });
 
     let pool = db::open(&url).await.expect("open pool");
@@ -249,6 +291,72 @@ pub async fn strip_starter_kit(db_url: &str, char_id: i64) {
         .execute(&pool)
         .await
         .expect("strip the kit's ledger rows");
+}
+
+/// The height of the harness's flat plate, between Coldrun's terraces (2.5 to
+/// 15 m), where the compiled tables stand the town's people.
+pub const PLATE_LEVEL: f32 = 10.0;
+
+/// Where every test character starts, and is bound: the middle of the
+/// harness's plate (the origin), open ground with no camp within 300 m, where
+/// every test was written to stand. A real character begins in Coldrun's
+/// market, 1.1 km away. A test that deals with one of the town's people stands
+/// beside them (`stand_beside`); the NPC table is the compiled one, so they
+/// stand in Coldrun in every test.
+pub const PLATE_STAND: Vec3 = Vec3 {
+    x: 0.0,
+    y: PLATE_LEVEL,
+    z: 0.0,
+};
+
+async fn stand_on_the_plate(db_url: &str, char_id: i64) {
+    let pool = db::open(db_url).await.expect("open pool");
+    // No saved height, as a character that has never been in the world has
+    // none: the login stands it on the ground (or holds it where a test's
+    // own seed says, over water).
+    sqlx::query(
+        "UPDATE characters SET pos_x = ?1, pos_y = NULL, pos_z = ?3, \
+         bind_x = ?1, bind_y = ?2, bind_z = ?3 WHERE id = ?4",
+    )
+    .bind(PLATE_STAND.x)
+    .bind(PLATE_STAND.y)
+    .bind(PLATE_STAND.z)
+    .bind(char_id)
+    .execute(&pool)
+    .await
+    .expect("stand the character on the plate");
+}
+
+/// Where a customer of one of the town's people stands: 2 m east of them
+/// (the harness's ground is flat and bare, so anywhere near is free), well
+/// inside the server's service range whatever terrace they stand on.
+pub fn beside(npc_id: &str) -> Vec3 {
+    let n = projectdawn_server::world::npcs::lookup(npc_id)
+        .unwrap_or_else(|| panic!("no NPC {npc_id}"))
+        .position();
+    Vec3 {
+        x: n.x + 2.0,
+        y: 0.0,
+        z: n.z,
+    }
+}
+
+/// Halfway between two of the town's people, in the service range of both
+/// when they stand near each other (Brom and Elara on the market).
+pub fn between(a: &str, b: &str) -> Vec3 {
+    let (a, b) = (beside(a), beside(b));
+    Vec3 {
+        x: (a.x + b.x) * 0.5,
+        y: 0.0,
+        z: (a.z + b.z) * 0.5,
+    }
+}
+
+/// Stand a character beside one of the town's people before it enters the
+/// world (`beside`).
+pub async fn stand_beside(db_url: &str, char_id: i64, npc_id: &str) {
+    let at = beside(npc_id);
+    seed_position(db_url, char_id, at.x, at.z).await;
 }
 
 /// Register + login + char-create + request-token for one client, the
@@ -333,6 +441,7 @@ async fn provision_client_with(
         if !dressed {
             strip_starter_kit(&db_url, char_id).await;
         }
+        stand_on_the_plate(&db_url, char_id).await;
     }
 
     let resp = rpc(
@@ -510,9 +619,30 @@ pub struct WorldClient {
     pub client: RenetClient,
     pub transport: NetcodeClientTransport,
     pub _char_id: i64,
+    /// Where this client believes its own body is, which is what its Moves are
+    /// measured against (PD_W0036): the last `PlayerAboard` it has read about
+    /// itself, as the game's client has it.
+    pub frame: MoveFrame,
 }
 
 impl WorldClient {
+    /// What a client takes from every system message it reads: a place taken
+    /// or left aboard a vehicle changes what its next Moves are made for.
+    pub fn note(&mut self, msg: &ServerWorldMsg) {
+        if let ServerWorldMsg::PlayerAboard {
+            id, vehicle, seat, ..
+        } = msg
+        {
+            if *id == self._char_id as u64 {
+                self.frame = match (vehicle, *seat) {
+                    (None, _) => MoveFrame::World,
+                    (Some(_), ON_DECK) => MoveFrame::Deck,
+                    (Some(_), _) => MoveFrame::Seat,
+                };
+            }
+        }
+    }
+
     /// Drive renet handshake + send app-layer Connect; spin until ConnectOk.
     /// Spin the renet handshake and send the app-layer Connect; the caller
     /// waits for the answer (ConnectOk, or a Kick for a refused login).
@@ -538,7 +668,7 @@ impl WorldClient {
             if Instant::now() > deadline {
                 panic!("renet handshake did not complete within 5 s");
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
 
         // App-layer Connect.
@@ -553,6 +683,7 @@ impl WorldClient {
             client,
             transport,
             _char_id: char_id,
+            frame: MoveFrame::World,
         }
     }
 
@@ -579,9 +710,37 @@ impl WorldClient {
         this.transport.disconnect();
         for _ in 0..4 {
             tick_one(&mut this.client, &mut this.transport);
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         answer
+    }
+
+    /// Connected and not yet in the world (the lobby): `enter_world` is the
+    /// rest of `start`.
+    pub async fn start_in_the_lobby(
+        token_bytes: Vec<u8>,
+        session_token_hex: &str,
+        char_id: i64,
+    ) -> Self {
+        let mut this = Self::handshake_and_connect(token_bytes, session_token_hex, char_id).await;
+        this.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::ConnectOk { .. })
+        })
+        .await
+        .expect("ConnectOk arrived");
+        this
+    }
+
+    pub async fn enter_world(&mut self) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::EnterWorld,
+        );
+        for _ in 0..4 {
+            tick_one(&mut self.client, &mut self.transport);
+            next_tick().await;
+        }
     }
 
     pub async fn start(token_bytes: Vec<u8>, session_token_hex: &str, char_id: i64) -> Self {
@@ -605,7 +764,7 @@ impl WorldClient {
         );
         for _ in 0..4 {
             tick_one(&mut this.client, &mut this.transport);
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         this
     }
@@ -617,6 +776,7 @@ impl WorldClient {
             jumping: false,
             yaw: 0.0,
             crouching: false,
+            frame: self.frame,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -630,6 +790,7 @@ impl WorldClient {
             jumping,
             yaw: 0.0,
             crouching: false,
+            frame: self.frame,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -642,6 +803,29 @@ impl WorldClient {
             jumping: false,
             yaw,
             crouching: false,
+            frame: self.frame,
+        };
+        send_msg(&mut self.client, CHANNEL_POSITION, &msg);
+    }
+
+    /// A Move made for `frame`, whatever this client has been told: what a
+    /// Move still on its way when a seat was taken is, and what a forged one
+    /// may be.
+    pub fn send_move_made_for(
+        &mut self,
+        frame: MoveFrame,
+        sequence: u32,
+        direction: Vec3,
+        yaw: f32,
+        jumping: bool,
+    ) {
+        let msg = ClientWorldMsg::Move {
+            sequence,
+            direction,
+            jumping,
+            yaw,
+            crouching: false,
+            frame,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -655,6 +839,7 @@ impl WorldClient {
             jumping: false,
             yaw: 0.0,
             crouching,
+            frame: self.frame,
         };
         send_msg(&mut self.client, CHANNEL_POSITION, &msg);
     }
@@ -1035,6 +1220,35 @@ impl WorldClient {
         send_msg(&mut self.client, CHANNEL_SYSTEM, &msg);
     }
 
+    pub fn send_use_door(&mut self, door: u16, open: bool) {
+        send_msg(
+            &mut self.client,
+            CHANNEL_SYSTEM,
+            &ClientWorldMsg::UseDoor { door, open },
+        );
+    }
+
+    /// Vehicles: ask for `seat` of `vehicle` (`protocol::world::ANY_SEAT` for
+    /// the server's pick).
+    pub fn send_board(&mut self, vehicle: u64, seat: u8) {
+        let msg = ClientWorldMsg::Board { vehicle, seat };
+        send_msg(&mut self.client, CHANNEL_SYSTEM, &msg);
+    }
+
+    /// Vehicles: leave the vehicle the client is aboard.
+    pub fn send_disembark(&mut self) {
+        send_msg(&mut self.client, CHANNEL_SYSTEM, &ClientWorldMsg::Disembark);
+    }
+
+    pub fn send_destroy_item(&mut self, location: &str, slot: u32, count: u32) {
+        let msg = ClientWorldMsg::DestroyItem {
+            location: location.into(),
+            slot,
+            count,
+        };
+        send_msg(&mut self.client, CHANNEL_SYSTEM, &msg);
+    }
+
     pub fn send_stop_song(&mut self) {
         send_msg(&mut self.client, CHANNEL_SYSTEM, &ClientWorldMsg::StopSong);
     }
@@ -1051,7 +1265,7 @@ impl WorldClient {
             }
             tick_one(&mut self.client, &mut self.transport);
             self.drain_positions();
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
     }
 
@@ -1081,10 +1295,11 @@ impl WorldClient {
                 if let Ok((msg, _)) =
                     bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
                 {
+                    self.note(&msg);
                     out.push(msg);
                 }
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         out
     }
@@ -1267,7 +1482,7 @@ impl WorldClient {
         let end = Instant::now() + d;
         while Instant::now() < end {
             tick_one(&mut self.client, &mut self.transport);
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
     }
 
@@ -1295,12 +1510,13 @@ impl WorldClient {
                 if let Ok((msg, _)) =
                     bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
                 {
+                    self.note(&msg);
                     if pred(&msg) {
                         return Some(msg);
                     }
                 }
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
         None
     }
@@ -1384,28 +1600,27 @@ pub async fn walk_dir(c: &mut WorldClient, seq: &mut u32, dir: Vec3, metres: f32
         c.send_move(*seq, dir);
         *seq += 1;
         tick_one(&mut c.client, &mut c.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     c.pump_for(Duration::from_millis(600)).await;
 }
 
-/// The Bonepile's isolated [-216, 0, -54] spawn (`data/zone_camps.toml`): the
-/// one ring 1 spawn whose aggro circle overlaps no other, so exactly one slow
-/// level 1 Decrepit Skeleton pulls (the camp-walking tests' target).
-pub const BONEPILE_SPAWN: Vec3 = Vec3 {
-    x: -216.0,
+/// The lone spawn of Penny Graves, [-880, 0, 329] (`data/zone_camps.toml`): the
+/// one spawn near the town whose aggro circle overlaps no other, so exactly one
+/// slow level 1 Decrepit Skeleton pulls (the camp-walking tests' target).
+pub const CAMP_PULL_SPAWN: Vec3 = Vec3 {
+    x: -880.0,
     y: 0.0,
-    z: -54.0,
+    z: 329.0,
 };
 
 /// Where a camp-walking test's character enters the world (`seed_position`
-/// before it connects): 21 m from `BONEPILE_SPAWN`, the walk these tests
-/// made from the town's spawn before the camps moved out to the 4 km plate.
-/// Clear of every other spawn's aggro (the rest of the Bonepile is 64 m off).
+/// before it connects): 21 m from `CAMP_PULL_SPAWN`, on the side away from the
+/// rest of the camp (more than 55 m off).
 pub const CAMP_PULL_START: Vec3 = Vec3 {
-    x: -200.0,
+    x: -896.0,
     y: 0.0,
-    z: -68.0,
+    z: 315.0,
 };
 
 /// Walk toward `target` on the server's own word: each tick a Move aims at
@@ -1422,7 +1637,34 @@ pub async fn walk_until_within(
     target: Vec3,
     stop_at: f32,
 ) -> Vec3 {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    walk_until_within_for(c, seq, char_id, from, target, stop_at, 8).await
+}
+
+/// A walk from beside one of the town's people to beside another (`beside`),
+/// for a test that deals with two of them: the bank and the merchants stand
+/// tens of metres apart in Coldrun, so this is a walk of up to about ten
+/// seconds on the harness's bare plate.
+pub async fn walk_beside(
+    c: &mut WorldClient,
+    seq: &mut u32,
+    char_id: i64,
+    from_npc: &str,
+    to_npc: &str,
+) -> Vec3 {
+    walk_until_within_for(c, seq, char_id, beside(from_npc), beside(to_npc), 1.0, 25).await
+}
+
+/// `walk_until_within`, giving up (a failed test) after `secs` seconds.
+pub async fn walk_until_within_for(
+    c: &mut WorldClient,
+    seq: &mut u32,
+    char_id: i64,
+    from: Vec3,
+    target: Vec3,
+    stop_at: f32,
+    secs: u64,
+) -> Vec3 {
+    let deadline = Instant::now() + Duration::from_secs(secs);
     let mut own = from;
     loop {
         let dx = target.x - own.x;
@@ -1433,7 +1675,7 @@ pub async fn walk_until_within(
         }
         assert!(
             Instant::now() < deadline,
-            "walk_until_within: still {dist:.2} m from the target after 8 s"
+            "walk_until_within: still {dist:.2} m from the target after {secs} s"
         );
         c.send_move(
             *seq,
@@ -1454,7 +1696,7 @@ pub async fn walk_until_within(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     // Park. A zero direction is held like any other, so one Move would do;
     // the position channel is unreliable, so send a few.
@@ -1469,7 +1711,7 @@ pub async fn walk_until_within(
         );
         *seq += 1;
         tick_one(&mut c.client, &mut c.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     own
 }
@@ -1601,6 +1843,19 @@ pub async fn trade_pair(
     b_user: &str,
     b_name: &str,
 ) -> (WorldClient, i64, WorldClient, i64, String, u32) {
+    trade_pair_at(h, a_user, a_name, b_user, b_name, None).await
+}
+
+/// `trade_pair`, the two standing beside one of the town's people (`beside`)
+/// when `npc` names one, in the middle of the plate otherwise.
+pub async fn trade_pair_at(
+    h: &Harness,
+    a_user: &str,
+    a_name: &str,
+    b_user: &str,
+    b_name: &str,
+    npc: Option<&str>,
+) -> (WorldClient, i64, WorldClient, i64, String, u32) {
     let (a_session, a_char_id, _stale) =
         provision_client(&h.auth_url, a_user, a_name, "Human", "Warrior").await;
     let pool = db::open(&h.db_url).await.expect("open pool");
@@ -1610,6 +1865,10 @@ pub async fn trade_pair(
     let a_token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
     let (b_session, b_char_id, b_token) =
         provision_client(&h.auth_url, b_user, b_name, "Elf", "Cleric").await;
+    if let Some(npc) = npc {
+        stand_beside(&h.db_url, a_char_id, npc).await;
+        stand_beside(&h.db_url, b_char_id, npc).await;
+    }
 
     let mut a = WorldClient::start(a_token, &a_session, a_char_id).await;
     let b = WorldClient::start(b_token, &b_session, b_char_id).await;
@@ -1643,7 +1902,7 @@ pub async fn trade_pair(
 
 // ── AOI cell-crossing fan-out ─────────────────────────────────────────────
 //
-// Geometry shared by the tests below. STARTER_SPAWN is (0,0,0) = cell (0,0)
+// Geometry shared by the tests below. PLATE_STAND is (0,0,0) = cell (0,0)
 // and CELL_SIZE is 120 m, so a character seeded at x=248 sits in cell (2,0):
 // two cells from spawn, outside its 3x3, invisible to anyone there. Walking
 // west (40 Moves at 5 m/s is 10 m, plus the ~2.5 m the server keeps
@@ -1707,12 +1966,13 @@ pub async fn wait_on_a_pumping_b(
             if let Ok((msg, _)) =
                 bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
             {
+                a.note(&msg);
                 if pred(&msg) {
                     return Some(msg);
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     None
 }
@@ -1727,7 +1987,7 @@ pub async fn pump_both_for(a: &mut WorldClient, b: &mut WorldClient, d: Duration
         tick_one(&mut a.client, &mut a.transport);
         tick_one(&mut b.client, &mut b.transport);
         assert_both_connected(a, b, "pump_both_for");
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -1743,7 +2003,7 @@ pub async fn pump_all_for(clients: &mut [&mut WorldClient], d: Duration) {
         for c in clients.iter_mut() {
             tick_one(&mut c.client, &mut c.transport);
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -1758,6 +2018,19 @@ pub async fn seed_position(db_url: &str, char_id: i64, x: f32, z: f32) {
         .execute(&pool)
         .await
         .expect("seed the position");
+}
+
+/// The height a character was saved at, set before it enters the world: over
+/// water a login holds it between the bed and the floating height
+/// (tick/session.rs), so a diver is put part of the way up without a stroke.
+pub async fn seed_height(db_url: &str, char_id: i64, y: f32) {
+    let pool = db::open(db_url).await.expect("open pool");
+    sqlx::query("UPDATE characters SET pos_y = ?1 WHERE id = ?2")
+        .bind(y)
+        .bind(char_id)
+        .execute(&pool)
+        .await
+        .expect("seed the height");
 }
 
 /// `own_position`, or a panic: for a test that cannot go on without it.
@@ -1789,6 +2062,49 @@ pub async fn own_position(c: &mut WorldClient, char_id: i64) -> Option<Vec3> {
     last
 }
 
+/// The newest position and facing the server has fanned for `vehicle`, read
+/// over about a second of pumping; None if none arrives. Someone aboard a
+/// vehicle is sent no Position of their own: their client puts them at their
+/// seat from this.
+pub async fn vehicle_position(c: &mut WorldClient, vehicle: u64) -> Option<(Vec3, f32)> {
+    let deadline = Instant::now() + Duration::from_millis(1_000);
+    let mut last = None;
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match c
+            .wait_for(
+                CHANNEL_POSITION,
+                left,
+                |m| matches!(m, ServerWorldMsg::VehiclePosition { id, .. } if *id == vehicle),
+            )
+            .await
+        {
+            Some(ServerWorldMsg::VehiclePosition { pos, yaw, .. }) => last = Some((pos, yaw)),
+            _ => break,
+        }
+    }
+    last
+}
+
+/// `vehicle_position`, or a panic: for a test that cannot go on without it.
+pub async fn vehicle_position_now(c: &mut WorldClient, vehicle: u64) -> (Vec3, f32) {
+    vehicle_position(c, vehicle)
+        .await
+        .expect("the server fans the vehicle's position")
+}
+
+/// Where a character was last saved, read from the database: (x, y, z).
+pub async fn saved_char_pos(db_url: &str, char_id: i64) -> (f32, f32, f32) {
+    let pool = db::open(db_url).await.expect("open pool");
+    let row: (f64, f64, f64) =
+        sqlx::query_as("SELECT pos_x, pos_y, pos_z FROM characters WHERE id = ?1")
+            .bind(char_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the saved position");
+    (row.0 as f32, row.1 as f32, row.2 as f32)
+}
+
 /// Send `ticks` Moves along `dir` from `who` while pumping `other`, then
 /// stop; the server parks the mover after STALE_MOVE_THRESHOLD.
 pub async fn walk_pumping(
@@ -1805,7 +2121,7 @@ pub async fn walk_pumping(
         tick_one(&mut who.client, &mut who.transport);
         tick_one(&mut other.client, &mut other.transport);
         assert_both_connected(who, other, "walk_pumping");
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -1869,10 +2185,11 @@ pub async fn collect_system(c: &mut WorldClient, d: Duration) -> Vec<ServerWorld
             if let Ok((msg, _)) =
                 bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
             {
+                c.note(&msg);
                 out.push(msg);
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     out
 }
@@ -1923,7 +2240,7 @@ pub async fn try_connect(
             transport.disconnect();
             return ConnectOutcome::HandshakeTimedOut;
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let token = decode_token_bytes(session_token_hex);
     let msg = ClientWorldMsg::Connect {
@@ -1936,6 +2253,7 @@ pub async fn try_connect(
         client,
         transport,
         _char_id: char_id,
+        frame: MoveFrame::World,
     };
     let answer = this
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
@@ -1952,7 +2270,7 @@ pub async fn try_connect(
             ..
         }) => {
             this.transport.disconnect();
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
             ConnectOutcome::Kicked {
                 code,
                 reconnect_after_secs,
@@ -1966,7 +2284,7 @@ pub async fn try_connect(
             );
             for _ in 0..4 {
                 tick_one(&mut this.client, &mut this.transport);
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
             ConnectOutcome::Connected(this)
         }
@@ -2002,7 +2320,7 @@ pub async fn median_step(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     let mut steps: Vec<f32> = xz
         .windows(2)
@@ -2080,7 +2398,7 @@ pub async fn yaws_seen(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     seen
 }
@@ -2331,7 +2649,7 @@ pub async fn kicks_for_both(
                 }
             }
         }
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     (ka, kb)
 }
@@ -2410,4 +2728,79 @@ pub async fn ledger_mismatches(db_url: &str) -> Vec<projectdawn_server::db::Ledg
     projectdawn_server::db::ledger_mismatches(&pool)
         .await
         .expect("ledger check")
+}
+
+/// A plain account's character, standing at (x, z) when it enters.
+pub async fn player_at(h: &Harness, user: &str, x: f32, z: f32) -> (WorldClient, i64) {
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, user, &format!("{user}a"), "Human", "Warrior").await;
+    seed_position(&h.db_url, char_id, x, z).await;
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    c.pump_for(Duration::from_millis(300)).await;
+    (c, char_id)
+}
+
+/// A GM of `class` at `level`, standing at (x, z) when it enters (a dev spawn
+/// needs one).
+pub async fn gm_at(
+    h: &Harness,
+    user: &str,
+    class: &str,
+    level: i32,
+    x: f32,
+    z: f32,
+) -> (WorldClient, i64) {
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, user, &format!("{user}a"), "Human", class).await;
+    let pool = db::open(&h.db_url).await.expect("open pool");
+    db::set_account_gm(&pool, user, true)
+        .await
+        .expect("set is_gm");
+    if level > 1 {
+        set_char_level(&h.db_url, char_id, level).await;
+    }
+    seed_position(&h.db_url, char_id, x, z).await;
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    c.pump_for(Duration::from_millis(300)).await;
+    (c, char_id)
+}
+
+/// Hold `dir` for `ticks` Moves, whatever the server answers: what a client
+/// that ignores its own obstacles (or has none) sends. Returns every Position
+/// the server fanned for the character on the way, then parks it.
+pub async fn hold_direction(
+    c: &mut WorldClient,
+    seq: &mut u32,
+    char_id: i64,
+    dir: Vec3,
+    ticks: u32,
+) -> Vec<Vec3> {
+    let mut seen = Vec::new();
+    for tick in 0..ticks + 3 {
+        let d = if tick < ticks {
+            dir
+        } else {
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            }
+        };
+        c.send_move(*seq, d);
+        *seq += 1;
+        tick_one(&mut c.client, &mut c.transport);
+        while let Some(bytes) = c.client.receive_message(CHANNEL_POSITION) {
+            if let Ok((ServerWorldMsg::Position { id, pos, .. }, _)) =
+                bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
+            {
+                if id == char_id as u64 {
+                    seen.push(pos);
+                }
+            }
+        }
+        next_tick().await;
+    }
+    seen
 }

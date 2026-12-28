@@ -81,6 +81,8 @@ pub(super) fn seed_joiners(world: &mut WorldState, q: &mut Intents, now: Instant
         enemies,
         loot_bags,
         corpses,
+        vehicles,
+        terrain,
         ..
     } = world;
     let Intents {
@@ -115,6 +117,20 @@ pub(super) fn seed_joiners(world: &mut WorldState, q: &mut Intents, now: Instant
             .get(new_id)
             .map(|c| aoi.entities_visible_from(c.aoi_cell))
             .unwrap_or_default();
+        // The vehicles in view first (they are not in the grid: each carries
+        // its cell), so a vehicle's spawn reaches the joiner before the
+        // spawn of anyone aboard it.
+        if let Some(new_cell) = connections.get(new_id).map(|c| c.aoi_cell) {
+            for vehicle in vehicles.values() {
+                if aoi.can_see(new_cell, vehicle.cell) {
+                    handlers::send_vehicle_spawn(
+                        &mut *server,
+                        std::slice::from_ref(new_id),
+                        vehicle,
+                    );
+                }
+            }
+        }
         let peer_ids: Vec<ClientId> = connections
             .iter()
             .filter(|(id, c)| *id != new_id && c.in_world && visible_to_new.contains(*id))
@@ -257,6 +273,9 @@ pub(super) fn seed_joiners(world: &mut WorldState, q: &mut Intents, now: Instant
         if let Some(new_conn) = connections.get(new_id) {
             handlers::fan_out_resources(&mut *server, std::slice::from_ref(new_id), new_conn);
         }
+        // The doors standing open; a joiner's client begins with every door
+        // shut, or as it knew them before its link dropped.
+        handlers::send_door_states(&mut *server, *new_id, terrain.obstacles().open_doors());
         // The shared sky: a joiner is told the hour at once instead of
         // waiting up to a minute for the next broadcast (step 7-ter).
         handlers::fan_out_time_of_day(

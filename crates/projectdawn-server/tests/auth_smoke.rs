@@ -68,6 +68,7 @@ async fn start_server_full(
         obstacles: None,
         roamers: false,
         roam_table: None,
+        tick_times: None,
     };
 
     let pool = db::open(&url).await.expect("open pool");
@@ -469,7 +470,7 @@ async fn rejects_old_client_version() {
 }
 
 /// A server that runs at the minimum it compiles in, as the host does when its
-/// `.env` says nothing (or names something older): the previous build (0.7.0,
+/// `.env` says nothing (or names something older): the previous build (0.12.0,
 /// the last one without TLS and invite codes) is turned away at login with a
 /// line that tells the player what to do; a build at the compiled minimum logs
 /// in. Without this the old build logs in and plays in a world it draws
@@ -501,7 +502,7 @@ async fn the_compiled_minimum_turns_the_previous_build_away_at_login() {
             "type": "Login",
             "username": "carol",
             "password": "hunter2!",
-            "client_version": "0.7.0",
+            "client_version": "0.12.0",
         }),
     )
     .await;
@@ -509,7 +510,9 @@ async fn the_compiled_minimum_turns_the_previous_build_away_at_login() {
     assert_eq!(old["code"], "version_mismatch", "{old}");
     let line = old["msg"].as_str().expect("a message");
     assert!(
-        line.contains("out of date") && line.contains("0.7.0") && line.contains(MIN_CLIENT_VERSION),
+        line.contains("out of date")
+            && line.contains("0.12.0")
+            && line.contains(MIN_CLIENT_VERSION),
         "the refusal must say what is wrong and what is needed: {line}"
     );
 

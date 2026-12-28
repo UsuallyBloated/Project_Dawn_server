@@ -220,7 +220,29 @@ use serde::{Deserialize, Serialize};
 /// change raises the minimum client anyway. (The vehicles branch also took
 /// PD_W0034 for its own messages; whichever of the two merges second takes
 /// PD_W0035.)
-pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3334; // "PD_W0034"
+///
+/// PD_W0035: doors (the client repo's docs/design/interiors_and_doors.md).
+/// `UseDoor` is appended to `ClientWorldMsg`: open a door, or shut it.
+/// `DoorState` and `DoorStates` are appended to `ServerWorldMsg`: one
+/// door's change to everyone in the world, and the doors standing open to a
+/// player entering it. A door is named by its id, its place among the door
+/// solids of the obstacle file both sides compile in or load, so the two
+/// files must be the same bytes, which the raised minimum client sees to.
+/// (The vehicles branch, which meant to take this number, takes the next.)
+///
+/// PD_W0036: vehicles (the client repo's docs/design/vehicles.md, slices 1a to
+/// 1c, user 2026-12-12 to 12-14; player flight's `Dismount` and `PlayerMount`
+/// never shipped and are replaced here, one bump). A vehicle is a server
+/// entity with seats and, for some kinds, a deck to walk on, in an id range of
+/// its own (`VEHICLE_ID_BASE`; the pet range now ends below it). `Board` and
+/// `Disembark` are appended at the end of `ClientWorldMsg`, after `UseDoor` (a
+/// deed item's `UseConsumable` summons or puts away the vehicle), and
+/// `VehicleSpawn`, `VehiclePosition`, `PlayerAboard` and `PassengerPosition` at
+/// the end of `ServerWorldMsg`, after `DoorStates`. `Move` gains a trailing
+/// `frame`: what the mover's direction and facing are measured against.
+/// `BreathUpdate` loses its `fatigue` flag, always false since 2026-12-17
+/// (nothing tires a swimmer). Both sides move together.
+pub const WORLD_PROTOCOL_ID: u64 = 0x5044_5f57_3030_3336; // "PD_W0036"
 
 pub type EntityId = u64;
 
@@ -607,6 +629,24 @@ pub enum SlotRef {
 
 // ─── Client → Server ─────────────────────────────────────────────────────
 
+/// Where the sender of a `Move` has its own body, which is what the Move's
+/// direction and facing are measured against (PD_W0036). The server decides
+/// where every body is; for about a round trip after that has changed (a
+/// seat taken, a deck left) the Moves made for the old place are still on
+/// their way, and the server takes no direction and no facing from one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub enum MoveFrame {
+    /// On its feet, swimming or in the air: the world's frame.
+    #[default]
+    World,
+    /// In a seat aboard a vehicle, the helm among them: the world's frame.
+    Seat,
+    /// On its feet on a vehicle's deck: the vehicle's own frame (-z ahead of
+    /// it, the facing 0 when the body looks the way the vehicle heads).
+    Deck,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ClientWorldMsg {
@@ -631,6 +671,8 @@ pub enum ClientWorldMsg {
         /// the pose it tells other players (`PlayerPose`) and into nothing
         /// else; the crouch's slower walk is already a shorter `direction`.
         crouching: bool,
+        /// PD_W0036: what `direction` and `yaw` are measured against.
+        frame: MoveFrame,
     },
 
     // Combat (intent only — server resolves outcomes)
@@ -1230,7 +1272,38 @@ pub enum ClientWorldMsg {
         inner_slot: Option<u32>,
         to_cursor: bool,
     },
+    /// PD_W0035 — work a door: `open` is how the player wants it, so two
+    /// people who open the same door at once do not shut it again. The server
+    /// decides (alive, within reach of it with no wall between, nobody
+    /// standing in the doorway when it is to shut) and answers with a
+    /// `DoorState` to everyone, or a line saying why not. A door already so,
+    /// or an id that names no door, is left alone.
+    UseDoor {
+        door: u16,
+        open: bool,
+    },
+    /// PD_W0036 — go aboard a vehicle, or to another place aboard it:
+    /// `vehicle` is its entity id and `seat` the seat wanted (0 is the helm,
+    /// whose occupant drives), `ANY_SEAT` for the server's choice, or
+    /// `ON_DECK` to get up out of a seat onto the deck of a vehicle that has
+    /// one. The server refuses out of reach or through a wall, in a fight,
+    /// onto a full or fast-moving vehicle, and answers with `PlayerAboard` or
+    /// a refusal line. Appended last.
+    Board {
+        vehicle: EntityId,
+        seat: u8,
+    },
+    /// PD_W0036 — leave the vehicle this player is aboard. The server lets
+    /// it only where the vehicle is low over a spot a body may be set down
+    /// on, puts the body there (a `Teleport`), and answers with `PlayerAboard`
+    /// (no vehicle) or a refusal line. Appended last.
+    Disembark,
 }
+
+/// `Board::seat` for "whichever seat the server picks".
+pub const ANY_SEAT: u8 = 255;
+/// `Board::seat` and `PlayerAboard::seat` for "on the deck, in no seat".
+pub const ON_DECK: u8 = 254;
 
 // ─── Server → Client ─────────────────────────────────────────────────────
 
@@ -1872,13 +1945,10 @@ pub enum ServerWorldMsg {
     /// `full_secs` (what its Swimming skill gives it). Sent on entering the
     /// world, about twice a second while the air is not full, and when it
     /// fills or runs out. The server keeps the air and deals the drowning;
-    /// the client only draws the bar. PD_W0034: `fatigue` is true while the
-    /// body is in the open sea, where the bar drains whatever the head does
-    /// (the client calls it Fatigue there).
+    /// the client only draws the bar.
     BreathUpdate {
         air_secs: f32,
         full_secs: f32,
-        fatigue: bool,
     },
     /// PD_W0033 — what a player is doing, as the server works it out from
     /// its own state (the pose relay): to the players who can see them,
@@ -1889,6 +1959,75 @@ pub enum ServerWorldMsg {
     PlayerPose {
         id: EntityId,
         pose: Pose,
+    },
+    /// PD_W0035 — a door has opened or shut, whoever or whatever worked it
+    /// (a player, a mob, its own ten seconds running out): to every player
+    /// in the world.
+    DoorState {
+        door: u16,
+        open: bool,
+    },
+    /// PD_W0035 — every door standing open, to a player entering the world;
+    /// all the others are shut. Sent when none is open too, so a client
+    /// coming back after a drop forgets the ones it knew.
+    DoorStates {
+        open: Vec<u16>,
+    },
+    /// PD_W0036 — a vehicle comes into view (or is summoned in view): its id
+    /// (at or above `VEHICLE_ID_BASE`), its kind (a row of the vehicle table
+    /// both sides hold: "griffon", "ornithopter", "gyrocopter"), its owner's
+    /// character id, and where it is: `pos` is the centre of its hull's base
+    /// and `yaw` its heading. It leaves view, or ends, with the ordinary
+    /// `EntityDespawn`. Sent before the spawn of anyone aboard it.
+    VehicleSpawn {
+        id: EntityId,
+        kind: String,
+        owner: EntityId,
+        pos: Vec3,
+        yaw: f32,
+    },
+    /// PD_W0036 — where a vehicle is, to the players who can see it: every
+    /// tick while it is driven, a keepalive while it is parked. `sequence`
+    /// only rises (a watcher's interpolation); `driver_ack` is the sequence
+    /// of the driver's last Move the server took into this position (the
+    /// driver's own prediction), 0 with nobody at the helm. On the position
+    /// channel: it may arrive before the `VehicleSpawn` it belongs to.
+    VehiclePosition {
+        id: EntityId,
+        pos: Vec3,
+        yaw: f32,
+        sequence: u32,
+        driver_ack: u32,
+    },
+    /// PD_W0036 — which vehicle a player is aboard and in which seat (0 the
+    /// helm, `ON_DECK` on its deck), or `vehicle: None` when they are on foot
+    /// again. To the player and to the players who can see them, when it
+    /// changes, and after the `EntitySpawn` that shows someone aboard to a
+    /// newcomer. While aboard, a player has no `Position` of their own: they
+    /// are where their seat is, or at `deck_pos` facing `deck_yaw` on the deck
+    /// (in the vehicle's frame, as `PassengerPosition` carries on from here;
+    /// zeros for a seat).
+    PlayerAboard {
+        id: EntityId,
+        vehicle: Option<EntityId>,
+        seat: u8,
+        deck_pos: Vec3,
+        deck_yaw: f32,
+    },
+    /// PD_W0036 — where a player on a vehicle's deck is, in place of a
+    /// `Position`: `deck_pos` and `deck_yaw` in the vehicle's own frame (+x to
+    /// its right, -z ahead, y up from its hull's base), so a passenger stays
+    /// on the deck on every screen however the vehicle moves. To the players
+    /// who can see them when it changes, with a keepalive; to the player
+    /// themself every tick. `sequence` is that of their last Move the server
+    /// has heard, as `Position`'s is. On the position channel: it may arrive
+    /// before the `PlayerAboard` it belongs to. Appended last.
+    PassengerPosition {
+        id: EntityId,
+        vehicle: EntityId,
+        deck_pos: Vec3,
+        deck_yaw: f32,
+        sequence: u32,
     },
 }
 
@@ -1941,10 +2080,14 @@ pub const ENEMY_ID_BASE: EntityId = 1_000_000_000;
 /// < PET_ID_BASE → bag, else pet.
 pub const LOOT_BAG_ID_BASE: EntityId = 2_000_000_000;
 /// First entity id reserved for server-spawned player-owned pets
-/// (Track 11). Sits above the bag partition; the four ranges
-/// (player < 1B, enemy < 2B, bag < 3B, pet ≥ 3B) cover the id
-/// space the client routes on.
+/// (Track 11). Sits above the bag partition; the five ranges
+/// (player < 1B, enemy < 2B, bag < 3B, pet < 4B, vehicle ≥ 4B) cover the
+/// id space the client routes on.
 pub const PET_ID_BASE: EntityId = 3_000_000_000;
+/// First entity id reserved for vehicles (PD_W0036). The pet range ends
+/// here: a pet id is never minted at or above it, on either side, or a
+/// client would make a pet of every vehicle.
+pub const VEHICLE_ID_BASE: EntityId = 4_000_000_000;
 
 /// What an entity id names. The id space is partitioned (the `*_ID_BASE`
 /// constants above), so an id's kind is its range and nothing else; ask this
@@ -1960,6 +2103,8 @@ pub enum IdKind {
     Bag,
     /// A player-owned pet, summoned or charmed.
     Pet,
+    /// A vehicle: something with seats that carries players.
+    Vehicle,
 }
 
 impl IdKind {
@@ -1970,8 +2115,10 @@ impl IdKind {
             Self::Enemy
         } else if id < PET_ID_BASE {
             Self::Bag
-        } else {
+        } else if id < VEHICLE_ID_BASE {
             Self::Pet
+        } else {
+            Self::Vehicle
         }
     }
 }
@@ -1990,7 +2137,7 @@ pub mod pet_command {
 
 #[cfg(test)]
 mod id_kind_tests {
-    use super::{IdKind, ENEMY_ID_BASE, LOOT_BAG_ID_BASE, PET_ID_BASE};
+    use super::{IdKind, ENEMY_ID_BASE, LOOT_BAG_ID_BASE, PET_ID_BASE, VEHICLE_ID_BASE};
 
     #[test]
     fn each_partition_starts_at_its_base() {
@@ -2001,7 +2148,10 @@ mod id_kind_tests {
         assert_eq!(IdKind::of(LOOT_BAG_ID_BASE), IdKind::Bag);
         assert_eq!(IdKind::of(PET_ID_BASE - 1), IdKind::Bag);
         assert_eq!(IdKind::of(PET_ID_BASE), IdKind::Pet);
-        assert_eq!(IdKind::of(u64::MAX), IdKind::Pet);
+        // The pet range is closed: a vehicle is never read as a pet.
+        assert_eq!(IdKind::of(VEHICLE_ID_BASE - 1), IdKind::Pet);
+        assert_eq!(IdKind::of(VEHICLE_ID_BASE), IdKind::Vehicle);
+        assert_eq!(IdKind::of(u64::MAX), IdKind::Vehicle);
     }
 }
 

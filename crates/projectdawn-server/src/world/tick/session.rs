@@ -102,6 +102,7 @@ pub(super) async fn reap_connection(
     now: std::time::Instant,
     pending_saves: &mut Vec<PendingSave>,
     air_ledger: &mut super::breath::AirLedger,
+    cooldown_ledger: &mut super::cooldown_ledger::CooldownLedger,
 ) {
     // Track 7: remove the leaver from the AOI grid BEFORE computing recipients
     // so entities_visible_from gives the correct set of peers who could see
@@ -160,10 +161,15 @@ pub(super) async fn reap_connection(
     }
 
     if let Some(mut conn) = connections.remove(&client_id) {
-        // A body that leaves short of air comes back short of it.
-        if conn.in_world {
-            super::breath::note_departure(air_ledger, &conn);
-        }
+        // A body that leaves short of air comes back short of it, from its
+        // lobby too: its login took what it owed out of the ledger. (Asked of
+        // bodies in the world alone, a diver out of air had a fresh breath for
+        // a login, a quit from the lobby and a login; the review of
+        // 2026-12-23.)
+        super::breath::note_departure(air_ledger, &conn);
+        // And what it still has on cooldown: a relog was a fresh set of
+        // cooldowns (the review of 2026-12-23).
+        super::cooldown_ledger::note_departure(cooldown_ledger, &conn, now);
         // Whatever the audit queue still holds goes out with the connection.
         // The per-tick flush runs before the reaps, so this is normally
         // empty; it is here so a dev command handled in the same pass as a
@@ -339,6 +345,7 @@ pub(super) async fn handle_transport_events(
         group_manager,
         terrain,
         air_ledger,
+        cooldown_ledger,
         ..
     } = world;
     // 2. Drain transport-level events (Connected/Disconnected).
@@ -543,18 +550,23 @@ pub(super) async fn handle_transport_events(
                         // whatever stands on it now, whatever the save holds
                         // (the terrain and the scenery may have changed since).
                         let saved = fresh.pos;
-                        fresh.pos = terrain.obstacles().place(terrain, fresh.pos);
+                        fresh.pos = terrain.obstacles().place_player(terrain, fresh.pos);
                         // A body saved in the water comes back at its depth
                         // (the placement put it on the bed), with the air it
-                        // left with.
+                        // left with. One on a deck over the water stands on the
+                        // deck: its floor is higher than a body there floats.
                         if (fresh.pos.x - saved.x).abs() < 1e-3
                             && (fresh.pos.z - saved.z).abs() < 1e-3
                         {
-                            if let Some(float) = terrain.float_height(fresh.pos.x, fresh.pos.z) {
+                            let float = terrain
+                                .float_height(fresh.pos.x, fresh.pos.z)
+                                .filter(|float| fresh.pos.y <= *float);
+                            if let Some(float) = float {
                                 fresh.pos.y = saved.y.clamp(fresh.pos.y, float);
                             }
                         }
                         super::breath::note_return(air_ledger, &mut fresh);
+                        super::cooldown_ledger::note_return(cooldown_ledger, &mut fresh, now);
                         fresh.fizzles = cfg.fizzles;
                         fresh.panic_probe = cfg.panic_probe.clone();
                         connections.insert(client_id, fresh);
@@ -734,6 +746,7 @@ pub(super) async fn handle_transport_events(
                         now,
                         &mut *pending_saves,
                         &mut *air_ledger,
+                        &mut *cooldown_ledger,
                     )
                     .await;
                 } else {
@@ -753,7 +766,9 @@ pub(super) async fn handle_transport_events(
 
 /// Mark a connection whose transport is gone without a clean leave as
 /// linkdead: the body stays in the world (vulnerable, still seen by peers)
-/// until the reaper removes and saves it once LINKDEAD_SECS elapse.
+/// until the reaper removes and saves it once LINKDEAD_SECS elapse. (One that
+/// had not entered the world has no body there: the reaper takes it this
+/// tick.)
 fn go_linkdead(
     server: &mut RenetServer,
     connections: &mut HashMap<ClientId, PerConnection>,
@@ -796,7 +811,11 @@ fn go_linkdead(
         conn.latest_direction = Vec3f::ZERO;
         tracing::info!(
             char_id = conn.char_id,
-            linger_secs = LINKDEAD_SECS.as_secs(),
+            linger_secs = if conn.in_world {
+                LINKDEAD_SECS.as_secs()
+            } else {
+                0
+            },
             "client linkdead — body lingers (vulnerable) before reap"
         );
     }
@@ -913,6 +932,7 @@ pub(super) async fn reap_linkdead(world: &mut WorldState, _q: &mut Intents, now:
         enemies,
         group_manager,
         air_ledger,
+        cooldown_ledger,
         ..
     } = world;
     // 4-bis. Linkdead reaper. A connection marked linkdead on an unclean
@@ -938,6 +958,7 @@ pub(super) async fn reap_linkdead(world: &mut WorldState, _q: &mut Intents, now:
             now,
             &mut *pending_saves,
             &mut *air_ledger,
+            &mut *cooldown_ledger,
         )
         .await;
     }

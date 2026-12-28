@@ -48,7 +48,9 @@ mod breath;
 mod buff_tick;
 mod camp;
 mod casting;
+mod cooldown_ledger;
 mod death_sweep;
+mod doors;
 mod enemy_ai;
 mod fanout;
 mod grouping;
@@ -66,6 +68,7 @@ mod session;
 mod spawning;
 mod trading;
 mod upkeep;
+mod vehicles;
 mod vendors;
 
 // The rules several steps share.
@@ -82,8 +85,8 @@ use cast_rules::{
 };
 use fanout::{despawn_recipients, fan_entity_cell_crossing, say_recipients};
 use kills::{
-    apply_spell_damage_to_enemy, award_kill, clear_player_dots_from, kill_enemy, wipe_hate,
-    FactionKill,
+    apply_spell_damage_to_enemy, award_kill, clear_player_dots_from, kill_enemy, kill_pays,
+    wipe_hate, FactionKill,
 };
 use pet_life::{
     charm_mob, despawn_owned_pets, pet_owner_cid, return_charmed_mob, summon_scaled_pet,
@@ -108,6 +111,14 @@ pub(in crate::world) use banking::{run_item_bank_ops, BankOp};
 pub(in crate::world) use intake::{apply_fling, apply_fly};
 #[cfg(any(test, feature = "fuzzing"))]
 pub(in crate::world) use movement::run_body_step;
+// The vehicle steps, for the vehicle soak (world/fuzzing/vehicles.rs).
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) use state::VehicleRequest;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(in crate::world) use vehicles::{
+    apply_vehicle_requests, relay_vehicles, set_down_the_dying, step_vehicles, summon_kind,
+    VehicleParts,
+};
 // One body's breath for one tick, for the same soak.
 #[cfg(any(test, feature = "fuzzing"))]
 pub(in crate::world) use breath::breathe;
@@ -116,6 +127,20 @@ pub(in crate::world) use breath::breathe;
 /// rows are stamped by the same clock).
 fn unix_now_secs() -> i64 {
     ledger::unix_now_secs()
+}
+
+/// The world's clock: a tick every `TICK_DT`, on a grid laid down at the start.
+/// A tick that comes late (a wake-up the operating system rounded up, a slow
+/// checkpoint) leaves the next one where the grid has it, and the ticks a long
+/// stall ran past are dropped, never run in a burst. Counted from the late
+/// tick instead (tokio's `Delay`), every late wake-up pushes all the ticks
+/// after it back: Windows wakes up to 16 ms late, and a server run there ticked
+/// 16 times a second, a fifth slower than every client walks, flies and rides
+/// ahead of it.
+fn world_clock() -> tokio::time::Interval {
+    let mut clock = tokio::time::interval(TICK_DT);
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    clock
 }
 
 pub async fn run(
@@ -135,8 +160,7 @@ pub async fn run(
     // and EntitySpawn/Despawn can be filtered to the 3×3 neighbourhood
     // instead of broadcasting to every in_world client.
     let mut aoi = AoiGrid::new();
-    let mut interval = tokio::time::interval(TICK_DT);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut interval = world_clock();
 
     let last_checkpoint = Instant::now();
     // Characters whose logout save did not fully land (see reap_connection):
@@ -204,15 +228,22 @@ pub async fn run(
         seas = %terrain.waters().describe_seas(),
         "water"
     );
-    let terrain = Arc::new((*terrain).clone().with_obstacles(obstacles));
+    // A copy of the obstacles, not the shared one: which doors stand open is
+    // this world's own (`obstacles.rs`, `DoorSwitches`), and every door is
+    // shut when a world starts.
+    let terrain = Arc::new(
+        (*terrain)
+            .clone()
+            .with_obstacles(Arc::new((*obstacles).clone())),
+    );
     // Wandering wildlife (world/roam.rs): the roam map is the ground an
-    // animal may stand on, flooded once from the town (the starter spawn)
-    // over this server's own terrain. With `Config::roamers` off
-    // (`PD_NO_ROAMERS=1`) the roam table is not loaded and only the camps
+    // animal may stand on, flooded once from the settlements over this
+    // server's own terrain. With `Config::roamers`
+    // off (`PD_NO_ROAMERS=1`) the roam table is not loaded and only the camps
     // spawn.
-    let roam_map = Arc::new(super::roam_map::RoamMap::build(
+    let roam_map = Arc::new(super::roam_map::RoamMap::build_from(
         &terrain,
-        (super::STARTER_SPAWN.x, super::STARTER_SPAWN.z),
+        &super::roam::SETTLEMENTS,
     ));
     let spawner = if cfg.roamers {
         Spawner::with_roamers(
@@ -230,6 +261,18 @@ pub async fn run(
         roam_map_share = %format_args!("{:.1}%", roam_map.share() * 100.0),
         "wandering wildlife"
     );
+    // Player flight (world/flight_map.rs): built here, at boot, so the first
+    // rider of the day does not stall a tick for everyone while the flood
+    // runs (a review finding, 2026-12-12).
+    tracing::info!(
+        flyable_share = %format_args!("{:.1}%", terrain.flight_map().flyable_share() * 100.0),
+        "flight map"
+    );
+    // The vehicle table (data/vehicles.toml) is read here, at boot: a table
+    // that breaks a rule stops the server now, where an operator sees it, and
+    // not inside the tick of the first player to use a deed (a review
+    // finding, 2026-12-15).
+    tracing::info!(kinds = super::vehicles::kinds().len(), "vehicle table");
 
     // Corpse / resurrection Slice 1 — server-owned player corpses (persisted
     // LootBags). Load every persisted corpse BEFORE the loop (so before any login
@@ -314,6 +357,9 @@ pub async fn run(
         terrain,
         roam_map,
         air_ledger: breath::AirLedger::new(),
+        vehicles: HashMap::new(),
+        open_since: HashMap::new(),
+        cooldown_ledger: cooldown_ledger::CooldownLedger::new(),
     };
 
     loop {
@@ -321,7 +367,11 @@ pub async fn run(
         // measured at the top so every path out of the body (a `continue`
         // included) is counted.
         if let Some(started) = tick_started {
-            world.tick_health.record_tick(started.elapsed());
+            let took = started.elapsed();
+            world.tick_health.record_tick(took);
+            if let Some(Ok(mut times)) = world.cfg.tick_times.as_ref().map(|t| t.lock()) {
+                times.push(super::health::micros(took));
+            }
         }
         interval.tick().await;
         let now = Instant::now();
@@ -426,6 +476,8 @@ pub async fn run(
 
         inventory_ops::apply_consumables(&mut world, &mut q, now, &in_world_recipients_now);
 
+        vehicles::apply_requests(&mut world, &mut q, now, &in_world_recipients_now);
+
         inventory_ops::apply_gm_gives(&mut world, &mut q, now);
 
         vendors::apply_buys(&mut world, &mut q, now);
@@ -452,6 +504,10 @@ pub async fn run(
 
         looting::expire_bags_and_corpses(&mut world, &mut q, now, &in_world_recipients_now).await;
 
+        doors::run_doors(&mut world, &mut q, now, &in_world_recipients_now);
+
+        vehicles::run_vehicles(&mut world, now, dt, &in_world_recipients_now);
+
         movement::run_movement(&mut world, &mut q, now, dt, &in_world_recipients_now);
 
         breath::run_breath(&mut world, now, dt);
@@ -468,11 +524,40 @@ pub async fn run(
 
         pose_relay::fan_out_poses(&mut world, now, &in_world_recipients_now);
 
+        vehicles::fan_out_vehicles(&mut world, now, &in_world_recipients_now);
+
         position_fan::fan_out_positions(&mut world, &mut q, now, &in_world_recipients_now);
 
         upkeep::run_upkeep(&mut world, &mut q, now, &in_world_recipients_now).await;
 
         // 8. Push outbound packets to the network.
         transport.send_packets(&mut world.server);
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    /// Twenty ticks a second, whatever the machine's timers round to: forty
+    /// ticks take two seconds. (Counted from each late wake-up, they took two
+    /// and a half on Windows.) Timed while no test works every core
+    /// (`world::every_core`): the clock skips the ticks a late wake-up ran
+    /// past, as it should, and a test starved of its core is woken late.
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the lock keeps other tests' threads off the cores; nothing else runs on this test's runtime"
+    )]
+    async fn the_world_ticks_twenty_times_a_second() {
+        let _quiet = crate::world::every_core();
+        let mut clock = world_clock();
+        clock.tick().await;
+        let started = std::time::Instant::now();
+        for _ in 0..40 {
+            clock.tick().await;
+        }
+        let took = started.elapsed().as_secs_f32();
+        assert!((1.9..2.3).contains(&took), "forty ticks took {took:.2} s");
     }
 }

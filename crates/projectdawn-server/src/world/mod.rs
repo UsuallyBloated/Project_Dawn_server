@@ -22,10 +22,13 @@ mod clock;
 mod combat;
 mod connection;
 mod corpses;
+pub mod decks;
+pub mod doors;
 pub mod encumbrance;
 mod entity;
 pub mod factions;
 pub mod fall;
+pub mod flight_map;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 mod groups;
@@ -37,7 +40,7 @@ mod items;
 pub mod ledger;
 mod loot;
 mod named;
-mod npcs;
+pub mod npcs;
 pub mod obstacles;
 #[cfg(test)]
 mod obstacles_content;
@@ -48,6 +51,8 @@ mod quests;
 mod regen;
 pub mod roam;
 pub mod roam_map;
+#[cfg(test)]
+mod rooms_content;
 mod safe_areas;
 mod songs;
 // `pub` so the persistence layer (`crate::db::load_character`) can read MAX_LEVEL
@@ -63,6 +68,7 @@ pub mod terrain;
 mod terrain_content;
 mod tick;
 mod trade;
+pub mod vehicles;
 pub mod water;
 mod zones;
 
@@ -285,21 +291,22 @@ pub const ENEMY_POSITION_KEEPALIVE: Duration = Duration::from_millis(500);
 /// with nobody in world only when a tick ran past its budget or a step was
 /// refused.
 pub const ENEMY_FAN_REPORT_INTERVAL: Duration = Duration::from_secs(60);
-/// Where a character with no bind point respawns, and the position a freshly
-/// created character starts at (`create_character` leaves `pos_*` NULL, which
-/// loads as 0,0,0). Keeping the fallback identical to the new-character spawn
-/// means an unbound player always wakes up somewhere known-safe rather than
-/// beside whatever just killed them. It stands on the town's level.
+/// Where a character with no bind point respawns, and where a freshly created
+/// character starts (`create_character` leaves `pos_*` NULL, which loads as
+/// this point, and binds it here). Keeping the fallback identical to the
+/// new-character spawn means an unbound player always wakes up somewhere
+/// known-safe rather than beside whatever just killed them. It is the middle
+/// of Coldrun's market square, the harbour town under the Anvil, on the
+/// market's terrace. LOCKSTEP with the client's
+/// `ZoneLayout.COLDRUN_ARRIVAL` (map x, map y = -world z) and
+/// `COLDRUN_ARRIVAL_LEVEL`.
 pub const STARTER_SPAWN: connection::Vec3f = connection::Vec3f {
-    x: 0.0,
-    y: TOWN_LEVEL,
-    z: 0.0,
+    x: -822.0,
+    y: ARRIVAL_LEVEL,
+    z: 739.0,
 };
-/// The height the town stands at, metres (sea level is 0): it is built on a low rise
-/// (the client's data/terrain_features.toml `town_level`) so the Coldrun can
-/// run past it lower down. `terrain_content` holds the compiled ground to it.
-pub const TOWN_LEVEL: f32 = 10.0;
-
+/// The height of Coldrun's market terrace, where the starter spawn stands.
+pub const ARRIVAL_LEVEL: f32 = 8.0;
 /// A player's unbuffed running speed (m/s), the client's `player.gd` SPEED.
 /// The server decides how fast a player moves: this, times the speed buffs
 /// the server itself applied, times snare, times encumbrance. A Move's
@@ -308,6 +315,10 @@ pub const TOWN_LEVEL: f32 = 10.0;
 /// to carry the client's own speed against a 7.5 m/s ceiling, so a modified
 /// client ran 1.5x and an honest one under Spirit of Wolf got the buff twice.
 pub const RUN_SPEED: f32 = 5.0;
+/// The slowest a snare leaves a body: a tenth of its pace, so a snared player
+/// can still inch along. A lockstep pair with the client's
+/// `BuffManager.SNARE_SPEED_FLOOR`, which predicts the same pace.
+pub const SNARE_SPEED_FLOOR: f32 = 0.1;
 /// GM flight (docs/design/handoff_gm_flight.md): the speed `/fly` with no
 /// number gives, m/s. Each of these five is a lockstep pair with `player.gd`
 /// (`tools/check_constant_lockstep.gd`).
@@ -323,6 +334,25 @@ pub const FLY_BOOST: f32 = 2.0;
 /// The highest a flier may go, as a world height (the zone's highest
 /// mountains stand about 440 m).
 pub const FLY_CEILING: f32 = 1000.0;
+/// Vehicles (the client repo's docs/design/vehicles.md; the kinds and their
+/// bounds are in `vehicles.rs`). How high over the floor under it an air
+/// vehicle may climb, m. Lockstep with the client
+/// (`tools/check_constant_lockstep.gd`).
+pub const VEHICLE_MAX_HEIGHT: f32 = 120.0;
+/// How close to the floor an air vehicle must be for anyone to get off, m:
+/// a vehicle lands, it does not drop its riders. Lockstep with the client.
+pub const VEHICLE_LAND_HEIGHT: f32 = 3.0;
+/// How long after the last blow dealt or taken, or hostile spell cast, a
+/// player may not take a seat: a vehicle is no way out of a fight.
+pub const VEHICLE_COMBAT_LOCKOUT: Duration = Duration::from_secs(10);
+/// The least time between one player's seat changes (boarding, leaving,
+/// moving seat, summoning, putting away): what a stream of forged toggles
+/// can make peers' screens draw.
+pub const VEHICLE_CHANGE_COOLDOWN: Duration = Duration::from_secs(2);
+/// The same between two places aboard one deck (into a seat, up out of it):
+/// people sit down and get up as they walk about, so it is shorter, and as
+/// long as the pose relay's own interval, which holds the same thing back.
+pub const VEHICLE_PLACE_COOLDOWN: Duration = Duration::from_millis(500);
 /// The least time between two relayed jumps from one player. An honest
 /// client cannot jump again until it lands (0.7 s at its 7 m/s and 20 m/s²),
 /// so this never clips a real jump, and it caps what a forged stream of
@@ -414,6 +444,41 @@ pub const DETOUR_LOOKAHEAD: f32 = 3.0;
 /// the shorter way round (`scout_way_round`). About as far as it could walk
 /// before `MOB_STUCK_SECS` ends the attempt anyway. A knob.
 pub const DETOUR_SCOUT_M: f32 = 24.0;
+
+/// One at a time, for the tests that work every core of the machine (the
+/// zone's proofs, the walk soak) and the one that keeps time by the wall
+/// clock. Side by side the first only take turns at the cores, and the last
+/// is woken late and skips ticks: forty ticks took 2.4 s of their 2.0, in two
+/// runs of the suite, once a fifth proof ran beside the other four
+/// (2026-12-24). A test that fails with it held leaves it poisoned; the rest
+/// go on.
+#[cfg(test)]
+pub(crate) fn every_core() -> std::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// How far whoever a mob is after may move, metres, before the doors it has
+/// found lead it nowhere are doors to it again (`Entity::shuns`). Less than
+/// it is from one side of a wall to the other.
+pub const DOOR_SHUN_M: f32 = 0.5;
+
+/// How far off a doorway is, metres, that a mob which opens doors weighs
+/// when it is held (`Entity::through`): round the corner of the house it is
+/// held at, perhaps. Its clock (`MOB_STUCK_SECS`) gives it some twenty metres
+/// of walking.
+pub const DOOR_FAR_M: f32 = 18.0;
+
+/// How far whoever it is after may move, metres, before a doorway it is
+/// making for is given up and weighed again. Further than `DOOR_SHUN_M`: one
+/// who walks about a room is still in that room.
+pub const DOOR_THROUGH_M: f32 = 3.0;
+
+/// How far a mob lines up before a door, and how far beyond it it has gone
+/// through, metres clear of the shut leaf past its own radius.
+pub const DOORWAY_CLEAR_M: f32 = 0.1;
 
 /// A held mob that has had this long of steps all taken as aimed is no longer
 /// held (`StuckClock`): it bumped something, went round, and is running

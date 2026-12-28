@@ -15,7 +15,7 @@ async fn trade_commits_atomically_and_pays_both_sides() {
         () => {{
             for _ in 0..4 {
                 tick_one(&mut a.client, &mut a.transport);
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
         }};
     }
@@ -147,7 +147,7 @@ async fn trade_edits_clear_accepts_and_locks_hold() {
     a.send_trade_accept();
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     b.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::TradeAcceptState { them: true, .. })
@@ -157,7 +157,7 @@ async fn trade_edits_clear_accepts_and_locks_hold() {
     b.send_trade_offer_coins(protocol::world::Coins::ZERO);
     for _ in 0..4 {
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(
@@ -208,7 +208,7 @@ async fn trade_locks_the_bag_holding_an_offered_item() {
         () => {{
             for _ in 0..4 {
                 tick_one(&mut a.client, &mut a.transport);
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
         }};
     }
@@ -272,7 +272,7 @@ async fn trade_locks_the_bag_holding_an_offered_item() {
     b.send_trade_accept();
     for _ in 0..4 {
         tick_one(&mut b.client, &mut b.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // The switch: swap the two pouches. The pouch holding the offer is locked.
@@ -341,7 +341,7 @@ async fn trade_drops_an_offer_that_changed_so_the_trade_can_go_on() {
         ($c:expr) => {{
             for _ in 0..4 {
                 tick_one(&mut $c.client, &mut $c.transport);
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
         }};
     }
@@ -499,7 +499,7 @@ async fn trade_refuses_self_and_coin_overdraft() {
     a.send_trade_request(b_char_id as u64);
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     b.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
         matches!(m, ServerWorldMsg::TradeOpened { .. })
@@ -544,7 +544,9 @@ async fn a_traded_bank_withdrawal_leaves_the_givers_saved_vault() {
         .await
         .expect("seed the vault");
     }
+    stand_beside(&h.db_url, a_char, "thalia").await;
     let mut a = WorldClient::start(a_token, &a_session, a_char).await;
+    stand_beside(&h.db_url, b_char, "thalia").await;
     let mut b = WorldClient::start(b_token, &b_session, b_char).await;
 
     a.send_bank_withdraw_item(0);
@@ -627,7 +629,7 @@ async fn a_trade_writes_both_sides_of_the_ledger_and_balances() {
         () => {{
             for _ in 0..4 {
                 tick_one(&mut a.client, &mut a.transport);
-                tokio::time::sleep(TICK_DT).await;
+                next_tick().await;
             }
         }};
     }
@@ -751,8 +753,15 @@ async fn a_trade_writes_both_sides_of_the_ledger_and_balances() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_negative_coin_amount_moves_nothing() {
     let h = start_both().await;
-    let (mut a, _a_char_id, mut b, b_char_id, _bread_loc, _bread_slot) =
-        trade_pair(&h, "negcoina", "Negcoina", "negcoinb", "Negcoinb").await;
+    let (mut a, _a_char_id, mut b, b_char_id, _bread_loc, _bread_slot) = trade_pair_at(
+        &h,
+        "negcoina",
+        "Negcoina",
+        "negcoinb",
+        "Negcoinb",
+        Some("thalia"),
+    )
+    .await;
     let forged = protocol::world::Coins {
         platinum: 0,
         gold: 0,

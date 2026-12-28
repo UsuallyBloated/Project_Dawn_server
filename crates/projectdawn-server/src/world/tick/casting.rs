@@ -593,6 +593,10 @@ pub(super) fn apply_casts(
             // A hostile cast from the shadows ends a Hide (active
             // skills), as a swing does.
             if matches!(spell.target_type.as_str(), "ENEMY" | "AOE" | "PET_CHARM") {
+                // A hostile cast is a fight a seat on a vehicle waits out.
+                if let Some(c) = connections.get_mut(&caster_cid) {
+                    c.last_hostile_cast_at = Some(now);
+                }
                 let stealth_broken = connections
                     .get_mut(&caster_cid)
                     .is_some_and(|c| buffs::break_stealth(&mut c.active_buffs));
@@ -1172,7 +1176,7 @@ fn cast_port(ctx: CastContext<'_>, w: CastWorld<'_>) {
     // Every arrival stands on the ground, clear of whatever
     // stands on it, whatever the bind or the arrival point
     // was saved with.
-    let dest = terrain.obstacles().place(terrain, dest);
+    let dest = terrain.obstacles().place_player(terrain, dest);
     let mut movers: Vec<ClientId> = vec![caster_cid];
     if spell.port_group {
         if let Some(g) = group_manager.group_of(caster_cid) {
@@ -1544,9 +1548,7 @@ fn cast_aoe(ctx: CastContext<'_>, w: CastWorld<'_>) {
                 let owner_cid = owner_id as ClientId;
                 let allowed = owner_cid != caster_cid
                     && match (connections.get(&caster_cid), connections.get(&owner_cid)) {
-                        (Some(a), Some(o)) => {
-                            combat::can_attack(a, o, a.zone.as_deref(), o.zone.as_deref())
-                        }
+                        (Some(a), Some(o)) => combat::can_attack_pet_of(a, o),
                         _ => false,
                     };
                 if !allowed {

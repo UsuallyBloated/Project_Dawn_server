@@ -26,7 +26,7 @@
 use bincode::config::standard as bincode_cfg;
 use godot::classes::{INode, Node};
 use godot::prelude::*;
-use protocol::world::{ClientWorldMsg, Coins, ServerWorldMsg, Vec3 as WireVec3};
+use protocol::world::{ClientWorldMsg, Coins, MoveFrame, ServerWorldMsg, Vec3 as WireVec3};
 use renet::{ChannelConfig, ConnectionConfig, RenetClient, SendType};
 use renet_netcode::{ClientAuthentication, ConnectToken, NetcodeClientTransport};
 use std::io::Cursor;
@@ -362,10 +362,8 @@ impl NetClient {
     /// skill gives it, in seconds. Sent on entering the world, about twice a
     /// second while the air is not full, and when it fills or runs out. The
     /// server keeps the air and deals the drowning; this only draws the bar.
-    /// PD_W0034: `fatigue` is true in the open sea, where the bar drains
-    /// whatever the head does (the bar's label reads Fatigue there).
     #[signal]
-    fn breath_update(air_secs: f64, full_secs: f64, fatigue: bool);
+    fn breath_update(air_secs: f64, full_secs: f64);
 
     /// PD_W0033 — the utility skills' scores (Swimming), parallel arrays of
     /// (key, score), emitted right after `skill_progress_snapshot` on
@@ -386,6 +384,52 @@ impl NetClient {
     /// relay, the client repo's docs/design/pose_relay.md; cosmetic.
     #[signal]
     fn player_pose(id: i64, pose: GString);
+
+    /// PD_W0035 — a door opened or shut (its number is its place among the
+    /// obstacle file's doors, the same on both sides). Sent to everyone in
+    /// the world.
+    #[signal]
+    fn door_state(door: i64, open: bool);
+
+    /// PD_W0035 — on entering the world: the doors standing open. Every other
+    /// door is shut, whatever this client last heard.
+    #[signal]
+    fn door_states(open: PackedInt32Array);
+
+    /// PD_W0036 — a vehicle in view (vehicles, the client repo's
+    /// docs/design/vehicles.md): its id (the vehicle range, from
+    /// 4,000,000,000), its kind's id in the vehicle table ("griffon",
+    /// "ornithopter", "gyrocopter"), its owner, where its hull's middle is
+    /// and its heading. It goes with the ordinary `entity_despawn`. Sent
+    /// before the spawn of anyone aboard it.
+    #[signal]
+    fn vehicle_spawn(id: i64, kind: GString, owner: i64, pos: Vector3, yaw: f32);
+
+    /// PD_W0036 — where a vehicle is: every tick while someone is at its
+    /// helm, a keepalive while it is parked. `sequence` only rises;
+    /// `driver_ack` is the sequence of the driver's last Move the server
+    /// took into this position (the driver's own prediction), 0 with nobody
+    /// at the helm. On the position channel: it can arrive before the
+    /// `vehicle_spawn` it belongs to.
+    #[signal]
+    fn vehicle_position(id: i64, pos: Vector3, yaw: f32, sequence: i64, driver_ack: i64);
+
+    /// PD_W0036 — which vehicle a player is aboard and in which seat (0 the
+    /// helm, 254 on its deck); `vehicle` is 0 when they are on foot again. For
+    /// your own character too, and after the `entity_spawn` that shows someone
+    /// aboard to a newcomer. While aboard a player has no `position` of their
+    /// own: they are where their seat is, or on the deck at `deck_pos` facing
+    /// `deck_yaw`, in the vehicle's frame (zeros for a seat).
+    #[signal]
+    fn player_aboard(id: i64, vehicle: i64, seat: i64, deck_pos: Vector3, deck_yaw: f32);
+
+    /// PD_W0036 — where a player on a vehicle's deck is, in the vehicle's own
+    /// frame: your own every tick (`sequence` is that of your last Move the
+    /// server has heard), anyone else's when it changes, with a keepalive. On
+    /// the position channel: it can arrive before the `player_aboard` it
+    /// belongs to.
+    #[signal]
+    fn passenger_position(id: i64, vehicle: i64, deck_pos: Vector3, deck_yaw: f32, sequence: i64);
 
     /// The memorized spell bar as the server holds it (index = gem, "" =
     /// empty); `seeded` false means the server holds none yet and the client
@@ -747,7 +791,10 @@ impl NetClient {
     /// `direction` to unit length and applies the speed cap; we just relay it.
     /// `yaw` is the body's facing (PD_W0029), relayed to peers as sent.
     /// `crouching` (PD_W0033) is read by the server into the pose other
-    /// players see and nothing else.
+    /// players see and nothing else. `frame` (PD_W0036) says where the sender
+    /// has its own body, which is what the direction and the facing are
+    /// measured against: 0 in the world, 1 in a seat aboard a vehicle, 2 on a
+    /// vehicle's deck (the vehicle's frame).
     #[func]
     fn send_move(
         &mut self,
@@ -756,6 +803,7 @@ impl NetClient {
         jumping: bool,
         yaw: f32,
         crouching: bool,
+        frame: i64,
     ) -> bool {
         let msg = ClientWorldMsg::Move {
             sequence: sequence.max(0) as u32,
@@ -767,6 +815,11 @@ impl NetClient {
             jumping,
             yaw,
             crouching,
+            frame: match frame {
+                1 => MoveFrame::Seat,
+                2 => MoveFrame::Deck,
+                _ => MoveFrame::World,
+            },
         };
         self.send_app(CHANNEL_POSITION, &msg)
     }
@@ -1021,6 +1074,41 @@ impl NetClient {
     #[func]
     fn send_stop_song(&mut self) -> bool {
         self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::StopSong)
+    }
+
+    /// PD_W0035 — open or shut a door, by its number. The server checks the
+    /// reach, the life and the doorway, and answers with a `door_state` or a
+    /// line of chat that says why not.
+    #[func]
+    fn send_use_door(&mut self, door: i64, open: bool) -> bool {
+        // No such door, no message (door 0 would be worked instead).
+        let Ok(door) = u16::try_from(door) else {
+            return false;
+        };
+        self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::UseDoor { door, open })
+    }
+
+    /// PD_W0036 — go aboard a vehicle (vehicles): `seat` 255 for whichever
+    /// place the server picks, 254 for its deck, or a seat's number (0 the
+    /// helm); aboard that vehicle already, a move to another place on it. The
+    /// server answers with `player_aboard` or a refusal line.
+    #[func]
+    fn send_board(&mut self, vehicle: i64, seat: i64) -> bool {
+        // A seat outside the byte names no seat, and nothing is sent for it:
+        // clamped, 256 and up would arrive as 255, which is "whichever the
+        // server picks" (a review finding, 2026-12-15).
+        let (Ok(vehicle), Ok(seat)) = (u64::try_from(vehicle), u8::try_from(seat)) else {
+            return false;
+        };
+        self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::Board { vehicle, seat })
+    }
+
+    /// PD_W0036 — leave the vehicle you are aboard. The server lets it only
+    /// where the vehicle is low over ground a body may stand on, and answers
+    /// with a `teleport` and `player_aboard` (vehicle 0) or a refusal line.
+    #[func]
+    fn send_disembark(&mut self) -> bool {
+        self.send_app(CHANNEL_SYSTEM, &ClientWorldMsg::Disembark)
     }
 
     /// Consider an NPC (by its npcs.toml id; "" for none) or a mob (by
@@ -2044,11 +2132,45 @@ enum Incoming {
     BreathUpdate {
         air_secs: f32,
         full_secs: f32,
-        fatigue: bool,
     },
     PlayerPose {
         id: i64,
         pose: &'static str,
+    },
+    DoorState {
+        door: i64,
+        open: bool,
+    },
+    DoorStates {
+        open: Vec<i32>,
+    },
+    VehicleSpawn {
+        id: i64,
+        kind: String,
+        owner: i64,
+        pos: WireVec3,
+        yaw: f32,
+    },
+    VehiclePosition {
+        id: i64,
+        pos: WireVec3,
+        yaw: f32,
+        sequence: u32,
+        driver_ack: u32,
+    },
+    PlayerAboard {
+        id: i64,
+        vehicle: i64,
+        seat: u8,
+        deck_pos: WireVec3,
+        deck_yaw: f32,
+    },
+    PassengerPosition {
+        id: i64,
+        vehicle: i64,
+        deck_pos: WireVec3,
+        deck_yaw: f32,
+        sequence: u32,
     },
     ChatMessage {
         speaker: String,
@@ -2937,14 +3059,12 @@ impl NetClient {
                 Incoming::BreathUpdate {
                     air_secs,
                     full_secs,
-                    fatigue,
                 } => {
                     self.base_mut().emit_signal(
                         "breath_update",
                         &[
                             (air_secs as f64).to_variant(),
                             (full_secs as f64).to_variant(),
-                            fatigue.to_variant(),
                         ],
                     );
                 }
@@ -2952,6 +3072,88 @@ impl NetClient {
                     self.base_mut().emit_signal(
                         "player_pose",
                         &[id.to_variant(), GString::from(pose).to_variant()],
+                    );
+                }
+                Incoming::DoorState { door, open } => {
+                    self.base_mut()
+                        .emit_signal("door_state", &[door.to_variant(), open.to_variant()]);
+                }
+                Incoming::DoorStates { open } => {
+                    self.base_mut().emit_signal(
+                        "door_states",
+                        &[PackedInt32Array::from(open.as_slice()).to_variant()],
+                    );
+                }
+                Incoming::VehicleSpawn {
+                    id,
+                    kind,
+                    owner,
+                    pos,
+                    yaw,
+                } => {
+                    self.base_mut().emit_signal(
+                        "vehicle_spawn",
+                        &[
+                            id.to_variant(),
+                            GString::from(kind.as_str()).to_variant(),
+                            owner.to_variant(),
+                            Vector3::new(pos.x, pos.y, pos.z).to_variant(),
+                            yaw.to_variant(),
+                        ],
+                    );
+                }
+                Incoming::VehiclePosition {
+                    id,
+                    pos,
+                    yaw,
+                    sequence,
+                    driver_ack,
+                } => {
+                    self.base_mut().emit_signal(
+                        "vehicle_position",
+                        &[
+                            id.to_variant(),
+                            Vector3::new(pos.x, pos.y, pos.z).to_variant(),
+                            yaw.to_variant(),
+                            (sequence as i64).to_variant(),
+                            (driver_ack as i64).to_variant(),
+                        ],
+                    );
+                }
+                Incoming::PlayerAboard {
+                    id,
+                    vehicle,
+                    seat,
+                    deck_pos,
+                    deck_yaw,
+                } => {
+                    self.base_mut().emit_signal(
+                        "player_aboard",
+                        &[
+                            id.to_variant(),
+                            vehicle.to_variant(),
+                            (seat as i64).to_variant(),
+                            Vector3::new(deck_pos.x, deck_pos.y, deck_pos.z).to_variant(),
+                            deck_yaw.to_variant(),
+                        ],
+                    );
+                }
+                Incoming::PassengerPosition {
+                    id,
+                    vehicle,
+                    deck_pos,
+                    deck_yaw,
+                    sequence,
+                } => {
+                    self.base_mut().emit_signal(
+                        "passenger_position",
+                        &[
+                            id.to_variant(),
+                            vehicle.to_variant(),
+                            Vector3::new(deck_pos.x, deck_pos.y, deck_pos.z).to_variant(),
+                            deck_yaw.to_variant(),
+                            (sequence as i64).to_variant(),
+                        ],
                     );
                 }
                 Incoming::SkillProgressSnapshot {
@@ -3469,15 +3671,73 @@ fn classify(channel: u8, msg: ServerWorldMsg, raw: &[u8]) -> Incoming {
         ServerWorldMsg::BreathUpdate {
             air_secs,
             full_secs,
-            fatigue,
         } => Incoming::BreathUpdate {
             air_secs,
             full_secs,
-            fatigue,
         },
         ServerWorldMsg::PlayerPose { id, pose } => Incoming::PlayerPose {
             id: id as i64,
             pose: pose.as_str(),
+        },
+        ServerWorldMsg::DoorState { door, open } => Incoming::DoorState {
+            door: i64::from(door),
+            open,
+        },
+        ServerWorldMsg::DoorStates { open } => Incoming::DoorStates {
+            open: open.into_iter().map(i32::from).collect(),
+        },
+        ServerWorldMsg::VehicleSpawn {
+            id,
+            kind,
+            owner,
+            pos,
+            yaw,
+        } => Incoming::VehicleSpawn {
+            id: id as i64,
+            kind,
+            owner: owner as i64,
+            pos,
+            yaw,
+        },
+        ServerWorldMsg::VehiclePosition {
+            id,
+            pos,
+            yaw,
+            sequence,
+            driver_ack,
+        } => Incoming::VehiclePosition {
+            id: id as i64,
+            pos,
+            yaw,
+            sequence,
+            driver_ack,
+        },
+        // On foot again is vehicle 0: no vehicle has that id.
+        ServerWorldMsg::PlayerAboard {
+            id,
+            vehicle,
+            seat,
+            deck_pos,
+            deck_yaw,
+        } => Incoming::PlayerAboard {
+            id: id as i64,
+            vehicle: vehicle.map_or(0, |v| v as i64),
+            seat,
+            deck_pos,
+            deck_yaw,
+        },
+        ServerWorldMsg::PassengerPosition {
+            id,
+            vehicle,
+            deck_pos,
+            deck_yaw,
+            sequence,
+        } => Incoming::PassengerPosition {
+            id: id as i64,
+            vehicle: vehicle as i64,
+            deck_pos,
+            deck_yaw,
+            sequence,
         },
         ServerWorldMsg::ChatMessage {
             speaker,

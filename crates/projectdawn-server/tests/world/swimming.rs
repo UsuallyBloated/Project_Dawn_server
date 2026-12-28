@@ -59,7 +59,7 @@ async fn steer(c: &mut WorldClient, seq: &mut u32, dir: Vec3, ticks: u32) {
         *seq += 1;
         tick_one(&mut c.client, &mut c.transport);
         c.drain_positions();
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 }
 
@@ -68,8 +68,11 @@ fn v(x: f32, y: f32, z: f32) -> Vec3 {
 }
 
 /// A walker goes down the bank into the lake and is afloat at the floating height over
-/// the middle, not on the bed; a vertical it sends dives it to the bed and no further;
-/// it cannot sit there. On dry ground the same vertical moved nobody.
+/// the middle, not on the bed; a vertical it sends dives it to the bed and no further.
+/// Down on the bed it sits, as Monsters and Memories allows (the user, 2026-12-17: a
+/// caster meditates under water with Enduring Breath): the seated body holds its depth
+/// and a /camp, which needs the server's seated flag, is accepted. On dry ground the
+/// same vertical moved nobody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_walker_swims_the_lake_and_dives_to_its_bed() {
     let h = start_with_terrain(lake()).await;
@@ -124,14 +127,31 @@ async fn a_walker_swims_the_lake_and_dives_to_its_bed() {
         "risen to the floating height, not above it: {risen:?}"
     );
 
-    // Nobody sits in swimming-depth water.
+    // Back down to the bed, and it sits there: no refusal, it stays at its depth,
+    // and the camp that needs the seated flag is accepted.
+    steer(&mut c, &mut seq, v(0.0, -1.0, 0.0), 60).await;
+    // The last stroke stands a body for as long as it is the latest Move (half a
+    // second), as a held key would; then it sits.
+    c.pump_for(Duration::from_millis(700)).await;
     c.send_sit();
-    let line = c
-        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+    let refused = c
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(1), |m| {
             matches!(m, ServerWorldMsg::ChatMessage { text, .. } if text == "You cannot sit while swimming.")
         })
         .await;
-    assert!(line.is_some(), "the sit is refused with its line");
+    assert!(refused.is_none(), "a sit in the water is not refused");
+    let seated = own_position_now(&mut c, char_id).await;
+    assert!(
+        (seated.y - BED).abs() < 0.02,
+        "seated on the bed, it holds its depth: {seated:?}"
+    );
+    c.send_camp();
+    let camp = c
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::CampUpdate { active: true, .. })
+        })
+        .await;
+    assert!(camp.is_some(), "seated under water, /camp is accepted");
 }
 
 // --- Air (slice 2) ---------------------------------------------------------------------
@@ -149,6 +169,22 @@ async fn diver(h: &Harness, name: &str, gm: bool) -> (WorldClient, i64, String) 
         drop(stale);
         request_world_token(&h.auth_url, &session, char_id).await
     };
+    (
+        WorldClient::start(token, &session, char_id).await,
+        char_id,
+        session,
+    )
+}
+
+/// The same diver put `y` high in the water before it enters the world.
+async fn diver_at(h: &Harness, name: &str, y: f32) -> (WorldClient, i64, String) {
+    let user = format!("u{name}");
+    let (session, char_id, stale) =
+        provision_client(&h.auth_url, &user, name, "Human", "Warrior").await;
+    seed_position(&h.db_url, char_id, MID_X, Z).await;
+    seed_height(&h.db_url, char_id, y).await;
+    drop(stale);
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
     (
         WorldClient::start(token, &session, char_id).await,
         char_id,
@@ -247,6 +283,26 @@ async fn a_diver_runs_out_of_air_and_drowns() {
         "the first hit comes no sooner than two seconds after thirty seconds of air: {since} s"
     );
     let first_hit = Instant::now();
+    // The water struck no blow: hurt by it a moment ago, the diver is in no fight, and a
+    // Board is answered about the vehicle it names (here a made-up one). Drowning counted
+    // as a fight for ten seconds, so a swimmer out of air was refused the boat beside
+    // them and drowned there.
+    const NOTHING: &str = "There is nothing in reach to board.";
+    const IN_A_FIGHT: &str = "You cannot board in the middle of a fight.";
+    c.send_board(
+        protocol::world::VEHICLE_ID_BASE + 987_654,
+        protocol::world::ANY_SEAT,
+    );
+    let answer = c
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(1), |m| {
+            matches!(m, ServerWorldMsg::ChatMessage { text, .. }
+                if text == NOTHING || text == IN_A_FIGHT)
+        })
+        .await;
+    assert!(
+        matches!(&answer, Some(ServerWorldMsg::ChatMessage { text, .. }) if text == NOTHING),
+        "drowning is no fight: {answer:?}"
+    );
     assert!(
         wait_alive(&mut c, Duration::from_secs(12), |m| drowning_line(
             m,
@@ -304,10 +360,13 @@ async fn a_body_that_dies_afloat_leaves_its_corpse_on_the_bed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_that_leaves_under_water_comes_back_as_it_left() {
     let h = start_with_terrain(lake()).await;
-    let (mut c, char_id, session) = diver(&h, "Leava", false).await;
-    let mut seq: u32 = 1;
-    // Up a metre and a half from the bed: neither the bed nor the surface.
-    steer(&mut c, &mut seq, v(0.0, 1.0, 0.0), 18).await;
+    // Put a metre and a half up from the bed before it enters the world, neither on the
+    // bed nor at the surface: a login over water holds the saved height between the two.
+    // (It swam up there, by so many strokes, then by a few at a time by where it was.
+    // A stroke goes on for as long as it is the latest Move, and on a busy machine the
+    // moves come slower than the server's ticks: either way it was carried out over the
+    // top now and then, and the test failed by the clock. Nothing here goes by it now.)
+    let (mut c, char_id, session) = diver_at(&h, "Leava", BED + 1.5).await;
     let depth = own_position_now(&mut c, char_id).await;
     assert!(
         depth.y > BED + 1.0 && depth.y < LEVEL - FLOAT_DRAFT - 1.0,
@@ -322,6 +381,15 @@ async fn a_body_that_leaves_under_water_comes_back_as_it_left() {
     c.send_disconnect();
     c.pump_for(Duration::from_millis(300)).await;
     drop(c);
+
+    // By way of the lobby once, and out of it again. (The login takes what
+    // the diver owes out of the ledger, and a quit from there forgot it: a
+    // fresh breath for the price of a login; the review of 2026-12-23.)
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut lobby = WorldClient::start_in_the_lobby(token, &session, char_id).await;
+    lobby.send_disconnect();
+    lobby.pump_for(Duration::from_millis(300)).await;
+    drop(lobby);
 
     let token = request_world_token(&h.auth_url, &session, char_id).await;
     let mut back = WorldClient::start(token, &session, char_id).await;
@@ -417,7 +485,7 @@ async fn a_watcher_on_the_bank_is_told_a_swimmer_swims() {
                     heard.push(msg);
                 }
             }
-            tokio::time::sleep(TICK_DT).await;
+            next_tick().await;
         }
     }
     a.send_move(seq, v(0.0, 0.0, 0.0));
@@ -538,14 +606,14 @@ async fn enduring_breath_lets_a_diver_stay_under() {
     let mut c = WorldClient::start(token, &session, char_id).await;
     for _ in 0..6 {
         tick_one(&mut c.client, &mut c.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
 
     // The bar, then the cast on itself.
     c.send_cast_start("Enduring Breath", 4.0);
     for _ in 0..3 {
         tick_one(&mut c.client, &mut c.transport);
-        tokio::time::sleep(TICK_DT).await;
+        next_tick().await;
     }
     c.pump_for(Duration::from_millis(4100)).await;
     c.send_cast_spell("Enduring Breath", Some(char_id as u64));

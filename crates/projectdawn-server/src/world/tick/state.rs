@@ -132,6 +132,16 @@ pub(super) struct WorldState {
     /// The air each departed character left with (tick/breath.rs): leaving
     /// is no way to a fresh breath.
     pub(super) air_ledger: super::breath::AirLedger,
+    /// The vehicles in the world (tick/vehicles.rs; the client repo's
+    /// docs/design/vehicles.md). Not in the AOI grid: each carries its cell,
+    /// and there is at most one per player.
+    pub(super) vehicles: HashMap<EntityId, crate::world::vehicles::Vehicle>,
+    /// Since when each open door has stood open (tick/doors.rs). Which are
+    /// open the obstacles know themselves (`Obstacles::is_open`).
+    pub(super) open_since: HashMap<u16, Instant>,
+    /// What each departed character still had on cooldown
+    /// (tick/cooldown_ledger.rs): leaving is no way to a fresh set.
+    pub(super) cooldown_ledger: super::cooldown_ledger::CooldownLedger,
 }
 
 // Track 6 sub-task 5 — group intents buffered for the
@@ -344,6 +354,23 @@ pub(super) struct BankMoveItemI {
     pub(super) to_cursor: bool,
 }
 
+/// A vehicle request (`tick/vehicles.rs`): a deed used (its vehicle summoned
+/// or put away), a seat asked for, or a seat left.
+pub(in crate::world) enum VehicleRequest {
+    UseDeed {
+        cid: ClientId,
+        item: &'static crate::world::items::Item,
+    },
+    Board {
+        cid: ClientId,
+        vehicle: EntityId,
+        seat: u8,
+    },
+    Disembark {
+        cid: ClientId,
+    },
+}
+
 /// One tick's queues, filled by the message drain (step 3) and emptied by the
 /// steps that apply them.
 #[derive(Default)]
@@ -421,6 +448,9 @@ pub(super) struct Intents {
     // GM flight: the GMs who took to the air this tick (the flight itself is
     // set in the drain). Every mob forgets them where the enemies map is.
     pub(super) fly_takeoffs: Vec<ClientId>,
+    // Vehicles: a deed used, a seat asked for or left, applied after the
+    // consumables where the enemies map is (`vehicles.rs`).
+    pub(super) vehicle_requests: Vec<VehicleRequest>,
     // Spell bar writes (a memorize, a forget, the one-time seed), applied
     // after dispatch where the pool is.
     pub(super) spell_gem_saves: Vec<(i64, Vec<(i32, String)>, bool)>,
@@ -447,6 +477,10 @@ pub(super) struct Intents {
     pub(super) bank_store_item_intents: Vec<BankStoreItemI>,
     pub(super) bank_withdraw_item_intents: Vec<BankWithdrawItemI>,
     pub(super) bank_move_item_intents: Vec<BankMoveItemI>,
+    // PD_W0035 — doors worked this tick (tick/doors.rs): who, which, and
+    // whether it is to stand open; and the ones creatures are held at.
+    pub(super) use_door_intents: Vec<(ClientId, u16, bool)>,
+    pub(super) mob_door_intents: Vec<u16>,
     // EQ's eating emote for the people near anyone who eats or drinks this tick
     // (by hand in the consumable step, on their own at the regen step), fanned
     // once both steps have run.

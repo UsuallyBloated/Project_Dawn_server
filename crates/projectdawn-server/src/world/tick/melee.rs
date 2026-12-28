@@ -216,16 +216,7 @@ pub(super) fn apply_active_skills(
                                         Err("You cannot attack your own pet.")
                                     }
                                     Some(owner) => match connections.get(&(owner as ClientId)) {
-                                        Some(o)
-                                            if combat::can_attack(
-                                                user,
-                                                o,
-                                                user_zone.as_deref(),
-                                                o.zone.as_deref(),
-                                            ) =>
-                                        {
-                                            Ok(())
-                                        }
+                                        Some(o) if combat::can_attack_pet_of(user, o) => Ok(()),
                                         _ => Err("Unable to attack that target."),
                                     },
                                 }
@@ -975,9 +966,7 @@ pub(super) fn apply_attacks(
                         false // attacking your own pet — defensive guard
                     } else {
                         match (connections.get(&attacker_cid), connections.get(&owner_cid)) {
-                            (Some(a), Some(o)) => {
-                                combat::can_attack(a, o, a.zone.as_deref(), o.zone.as_deref())
-                            }
+                            (Some(a), Some(o)) => combat::can_attack_pet_of(a, o),
                             _ => false,
                         }
                     };
@@ -1340,13 +1329,16 @@ pub(super) fn apply_attacks(
                 // table and returns free every 15 s, so two flagged
                 // accounts could farm its bag (review of spell batch
                 // step 5; this path had always rolled it).
-                let owned_victim = entity.owner.is_some();
-                let loot_items = if owned_victim {
+                // Nor does a kill credited to someone nothing can touch
+                // (`kill_pays`: a pet's owner aboard a vehicle or in flight).
+                let no_loot = entity.owner.is_some()
+                    || !kill_pays(connections, owner_cid_opt.map(|c| c as EntityId));
+                let loot_items = if no_loot {
                     Vec::new()
                 } else {
                     loot::roll_for_mob(&entity.mob.name).unwrap_or_default()
                 };
-                let loot_coins = if owned_victim {
+                let loot_coins = if no_loot {
                     protocol::world::Coins::ZERO
                 } else {
                     loot::roll_coin_for_mob(&entity.mob.name, entity.mob.level)

@@ -26,6 +26,8 @@ pub const GRAVITY: f32 = 20.0;
 /// A jump's upward speed, m/s: about 1.2 m and 0.7 s on flat ground with
 /// `GRAVITY`. Lockstep with `player.gd`'s `JUMP_VELOCITY`.
 pub const JUMP_SPEED: f32 = 7.0;
+/// How high a jump lifts the feet, metres (1.225).
+pub const JUMP_LIFT: f32 = JUMP_SPEED * JUMP_SPEED / (2.0 * GRAVITY);
 /// The steepest floor the client's body walks, degrees (`player.gd`'s
 /// `floor_max_angle`). Steeper ground is a wall: the body never stands on it
 /// and slides down it.
@@ -95,7 +97,7 @@ pub fn max_drop(horizontal_step: f32) -> f32 {
 /// at `vy` (up is positive) at height `y`. The one integrator (`vertical_step`
 /// and `next_height` both read it, so the two can never disagree). Gravity is
 /// constant, so the parabola is exact at any tick rate: a jump at `JUMP_SPEED`
-/// peaks at `JUMP_SPEED² / 2g` (1.225 m), where stepping the speed first and
+/// peaks at `JUMP_LIFT`, where stepping the speed first and
 /// then the height peaked at 1.05 m at 20 Hz.
 fn fallen(vy: f32, y: f32, dt: f32) -> (f32, f32) {
     (vy - GRAVITY * dt, y + vy * dt - 0.5 * GRAVITY * dt * dt)
@@ -121,6 +123,8 @@ pub fn next_height(v: &Vertical, y: f32, dt: f32) -> f32 {
 /// left the ground at, so the cost does not depend on where in a tick the
 /// ground was met. Ground it reaches that is no floor it rests against
 /// instead, the fall still open: the movement step slides it clear next tick.
+/// A body still going up that comes over a step higher than it has risen is
+/// lifted onto it and goes on up from there (a jump up a stair).
 pub fn vertical_step(
     v: &mut Vertical,
     y: f32,
@@ -149,6 +153,9 @@ pub fn vertical_step(
     if next <= ground_y {
         if !floor {
             v.vy = 0.0;
+            return (ground_y, None);
+        }
+        if vy > 0.0 {
             return (ground_y, None);
         }
         return (ground_y, Some(touch_down(v, ground_y)));
@@ -465,5 +472,27 @@ mod tests {
         let mut v = Vertical::default();
         let (_, _) = vertical_step(&mut v, 10.0, 0.0, true, STEP, DT);
         assert!(v.airborne && !v.harmless, "{v:?}");
+    }
+
+    /// A jump up a stair: the body comes over a tread higher than it has risen.
+    /// It is lifted onto it and goes on up; stopped there, a jump up a flight
+    /// was a jump no higher than the next tread. Coming down it lands.
+    #[test]
+    fn a_rising_body_is_lifted_onto_a_step_it_comes_over_and_goes_on_up() {
+        let mut v = jump(0.0);
+        let (y, landing) = vertical_step(&mut v, 0.0, 0.498, true, STEP, DT);
+        assert_eq!((y, landing), (0.498, None));
+        assert!(v.airborne && v.vy > 0.0);
+        let (y, landing) = vertical_step(&mut v, y, 0.498, true, STEP, DT);
+        assert!(y > 0.7 && landing.is_none(), "{y}");
+        let mut y = y;
+        for _ in 0..20 {
+            let (next, landing) = vertical_step(&mut v, y, 0.498, true, STEP, DT);
+            y = next;
+            if landing.is_some() {
+                break;
+            }
+        }
+        assert_eq!((y, v), (0.498, Vertical::default()));
     }
 }

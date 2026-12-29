@@ -19,6 +19,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+#[cfg(test)]
+mod route_trial;
 pub(crate) mod spread;
 
 /// Below this much movement since the last Position send, a mob counts as

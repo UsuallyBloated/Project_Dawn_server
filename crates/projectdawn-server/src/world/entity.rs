@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+pub(crate) mod assist;
 #[cfg(test)]
 mod route_trial;
 pub(crate) mod spread;
@@ -2623,7 +2624,8 @@ impl Entity {
     /// place it walks back to and heals at when the fight is over, and its
     /// walk is forgotten. So a leash is a short walk back to where it was
     /// roaming, not a trek to where it first appeared. Called when it picks a
-    /// target while idle (its own scan, or a packmate's fight), never when a
+    /// target while idle (its own scan, a packmate's fight, or a fight of its
+    /// kind's that it takes up), never when a
     /// charm ends (`turn_on`): a home in town, where a charmer let it go,
     /// would put it at the vendors for good. Only ground on the roam map
     /// becomes home, so home is always somewhere it can walk on from.
@@ -2644,6 +2646,24 @@ impl Entity {
     /// that the target is not hidden.
     pub fn join_pack_fight(&mut self, target: EntityId, map: &RoamMap, now: Instant) {
         self.threat.entry(target).or_insert(roam::PACK_JOIN_THREAT);
+        self.target = Some(target);
+        self.roam_fight_began(map);
+        self.transition(EnemyState::Chase, now);
+    }
+
+    /// An idle creature takes up the fight of one of its own kind
+    /// (`assist::Fights::fight_to_join`, which has checked that its own leash
+    /// reaches the target and that the target is one a mob may notice). It
+    /// takes that fight's target and its fight begins here: exactly what its
+    /// own scan does when it notices somebody (`tick_idle`), and nothing
+    /// more. No hate is written (a pack's join writes a token): whoever a
+    /// camp merely came for has done nothing to it, and is on its mind only
+    /// for as long as it is after them.
+    ///
+    /// From here on it is a creature that noticed its target for itself: it
+    /// gets there by its own feet or it is held, evades and gives up (rule
+    /// C5), and nothing of that is written here.
+    pub fn help_kin(&mut self, target: EntityId, map: &RoamMap, now: Instant) {
         self.target = Some(target);
         self.roam_fight_began(map);
         self.transition(EnemyState::Chase, now);
@@ -3655,6 +3675,7 @@ mod tests {
             alignment: None,
             faction_hit: None,
             opens_doors: None,
+            assist: None,
         }
     }
 
@@ -6051,6 +6072,24 @@ mod tests {
         assert_eq!(mate.state, EnemyState::Chase);
         assert_eq!(mate.threat.get(&99), Some(&roam::PACK_JOIN_THREAT));
         assert_eq!(mate.spawn_pos.xz_distance_to(xz(10.0, 290.0)), 0.0);
+
+        // A wanderer that takes up a fight of its kind's (`assist.rs`):
+        // chasing, home here, its walk forgotten, and nobody on its hate
+        // list (it has noticed them; they have done nothing to it).
+        let mut kin = wanderer(first, south(), now);
+        kin.pos = xz(12.0, 292.0);
+        kin.roam = kin.roam.map(|w| Roam {
+            goal: Some((60.0, 330.0)),
+            pause_until: Some(now),
+            ..w
+        });
+        kin.help_kin(99, &map, now);
+        assert_eq!(kin.target, Some(99));
+        assert_eq!(kin.state, EnemyState::Chase);
+        assert!(kin.threat.is_empty());
+        assert_eq!(kin.spawn_pos.xz_distance_to(xz(12.0, 292.0)), 0.0);
+        let walk = kin.roam.expect("still a wanderer");
+        assert!(walk.goal.is_none() && walk.pause_until.is_none());
     }
 
     /// An idle wanderer standing off the roam map (the walk home stops within

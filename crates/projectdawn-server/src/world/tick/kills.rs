@@ -610,6 +610,7 @@ mod tests {
                 alignment: None,
                 faction_hit: None,
                 opens_doors: None,
+                assist: None,
             },
             Instant::now(),
         );

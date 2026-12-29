@@ -191,6 +191,7 @@ pub struct KeepAwayReport {
 fn creature(speed: f32, opens: bool) -> MobTemplate {
     MobTemplate {
         opens_doors: Some(opens),
+        assist: None,
         ..template(speed, 10.0)
     }
 }

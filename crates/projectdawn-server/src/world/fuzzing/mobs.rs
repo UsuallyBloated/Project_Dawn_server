@@ -99,6 +99,7 @@ pub(super) fn template(speed: f32, aggro: f32) -> MobTemplate {
         alignment: None,
         faction_hit: None,
         opens_doors: Some(false),
+        assist: None,
     }
 }
 
@@ -581,6 +582,7 @@ pub fn mob_chase(data: &[u8]) -> ChaseReport {
     let start = Instant::now();
     let template = MobTemplate {
         opens_doors: Some(opens_doors),
+        assist: None,
         ..template(speed, aggro)
     };
     let mut mob = Entity::from_spawn(0, home, template, start);

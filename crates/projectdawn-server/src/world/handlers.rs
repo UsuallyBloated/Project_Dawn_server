@@ -1533,13 +1533,10 @@ pub fn handle_message(
             // be recovered here. And it is strictly less trusting — the client
             // currently hands over six numbers the server takes at face value,
             // whereas a named mob is now defined entirely server-side.
-            // A dev spawn of a mob a camp also spawns carries the camp's
-            // faction and alignment, so a GM can test a kill's hits on a
-            // spawned mob; anything else moves no standing.
+            // (What it takes from its camp, its faction, alignment and whom
+            // it helps, is set below, once the command is let through.)
             let named_dev = super::named::resolve_for_dev_spawn(&name);
-            let (camp_faction, camp_alignment) =
-                super::zones::faction_of_camp_mob(&name, named_dev.map(|n| n.id.as_str()));
-            let mob = match named_dev {
+            let mut mob = match named_dev {
                 Some(n) => super::zones::MobTemplate {
                     // from_spawn applies the multipliers, so these are the
                     // client's enemy-scene BASE values, not the scaled ones the
@@ -1556,10 +1553,11 @@ pub fn handle_message(
                     melee_range: None,
                     attack_interval: None,
                     named_id: Some(n.id.clone()),
-                    faction: camp_faction.clone(),
-                    alignment: camp_alignment.clone(),
+                    faction: None,
+                    alignment: None,
                     faction_hit: None,
                     opens_doors: None,
+                    assist: None,
                 },
                 None => super::zones::MobTemplate {
                     name,
@@ -1573,10 +1571,11 @@ pub fn handle_message(
                     melee_range: None,
                     attack_interval: None,
                     named_id: None,
-                    faction: camp_faction,
-                    alignment: camp_alignment,
+                    faction: None,
+                    alignment: None,
                     faction_hit: None,
                     opens_doors: None,
+                    assist: None,
                 },
             };
             let pos = super::connection::Vec3f {
@@ -1590,6 +1589,17 @@ pub fn handle_message(
             );
             if !dev_cmd_allowed(server, conn, client_id, now, "dev_spawn_mob", audit_args) {
                 return Outcome::Continue;
+            }
+            // A dev spawn of a mob a camp also spawns carries the camp's
+            // faction and alignment, so a GM can test a kill's hits on a
+            // spawned mob, and helps its own kind as the camp's does
+            // (`entity/assist.rs`); anything else moves no standing and helps
+            // nobody. Looked up once, and only for a command that is let
+            // through: the lookup reads both zone tables.
+            if let Some(camp) = super::zones::camp_mob(&mob.name, mob.named_id.as_deref()) {
+                mob.faction = camp.faction;
+                mob.alignment = camp.alignment;
+                mob.assist = camp.assist;
             }
             tracing::info!(
                 char_id = conn.char_id,

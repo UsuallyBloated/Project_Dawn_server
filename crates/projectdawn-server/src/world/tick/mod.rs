@@ -238,21 +238,17 @@ pub async fn run(
     // Wandering wildlife (world/roam.rs): the roam map is the ground an
     // animal may stand on, flooded once from the settlements over this
     // server's own terrain. With `Config::roamers`
-    // off (`PD_NO_ROAMERS=1`) the roam table is not loaded and only the camps
-    // spawn.
+    // off (`PD_NO_ROAMERS=1`) only the camps spawn.
     let roam_map = Arc::new(super::roam_map::RoamMap::build_from(
         &terrain,
         &super::roam::SETTLEMENTS,
     ));
-    let spawner = if cfg.roamers {
-        Spawner::with_roamers(
-            Instant::now(),
-            super::roam::load(cfg.roam_table.as_deref()),
-            roam_map.clone(),
-        )
-    } else {
-        Spawner::new(Instant::now())
-    };
+    let spawner = Spawner::at_boot(
+        cfg.roamers,
+        cfg.roam_table.as_deref(),
+        &roam_map,
+        Instant::now(),
+    );
     tracing::info!(
         roamers = %if cfg.roamers { "on" } else { "off" },
         slots = spawner.roams.len(),

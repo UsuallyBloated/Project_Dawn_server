@@ -121,6 +121,21 @@ impl Spawner {
         spawner
     }
 
+    /// The spawner a world starts with: the camps, and the wanderers of
+    /// `table` (the zone's own roam table when none is handed in) if the
+    /// animals are let out (`Config::roamers`). The table is read either
+    /// way: one that would misbehave stops the boot, as the camps' does, and
+    /// not the first GM to spawn a creature (a dev spawn looks its template
+    /// up in both tables, `zones::camp_mob`).
+    pub fn at_boot(roamers: bool, table: Option<&str>, map: &Arc<RoamMap>, now: Instant) -> Self {
+        let defs = crate::world::roam::load(table);
+        if roamers {
+            Self::with_roamers(now, defs, map.clone())
+        } else {
+            Self::new(now)
+        }
+    }
+
     /// How many animals the roam table holds when every slot is full.
     pub fn roam_heads(&self) -> usize {
         self.roams.iter().map(|s| s.def.pack).sum()
@@ -302,6 +317,40 @@ mod tests {
     use super::*;
     use crate::world::entity::EnemyState;
     use crate::world::terrain::Terrain;
+
+    /// A world starts with the animals when they are let out and without
+    /// them when they are not, and reads the roam table either way.
+    #[test]
+    fn a_world_starts_with_the_animals_or_without() {
+        let ground = Terrain::flat(100, 20.0, 0.0);
+        let map = Arc::new(RoamMap::build(&ground, (0.0, 0.0)));
+        let now = Instant::now();
+        let table = r#"
+            [[roam]]
+            desc = "x"
+            mob = { name = "Grass Snake", level = 2, hp = 20.0, dmg = 4, speed = 2.4, aggro = 0.0, leash = 35.0 }
+            region = { center = [200.0, 0.0], radius = 40.0 }
+            count = 3
+            respawn = 60.0
+        "#;
+        let with = Spawner::at_boot(true, Some(table), &map, now);
+        let without = Spawner::at_boot(false, Some(table), &map, now);
+        assert_eq!((with.roams.len(), without.roams.len()), (3, 0));
+        assert_eq!(with.points.len(), without.points.len());
+        // The zone's own table, when none is handed in.
+        assert!(Spawner::at_boot(true, None, &map, now).roam_heads() > 0);
+    }
+
+    /// A roam table that would misbehave stops the boot whether or not the
+    /// animals are let out: with them off it used to be read first by a GM's
+    /// dev spawn, in the middle of play.
+    #[test]
+    #[should_panic(expected = "zone_roam.toml must be valid")]
+    fn a_roam_table_that_would_misbehave_stops_the_boot_with_the_animals_off() {
+        let ground = Terrain::flat(100, 20.0, 0.0);
+        let map = Arc::new(RoamMap::build(&ground, (0.0, 0.0)));
+        Spawner::at_boot(false, Some("[[raom]]\ncount = 1\n"), &map, Instant::now());
+    }
 
     /// An empty world at noon.
     fn nobody(enemies: &HashMap<EntityId, Entity>) -> SpawnWorld<'_> {

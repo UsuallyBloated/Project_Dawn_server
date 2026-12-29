@@ -17,7 +17,16 @@
 #   the parser still requires the key, so values here follow the old curve.)
 # Optional camp keys: radius (default 3.0), respawn (default 35.0)
 # Optional mob keys:  leash (default = aggro * 2), melee_range (default 1.8),
-#                     attack_interval (default 2.5), named_id (named_mobs.toml)
+#                     attack_interval (default 2.5), named_id (named_mobs.toml),
+#                     assist (metres; left out, it helps nobody)
+#
+# WHO HELPS WHOM (the user, 2026-12-28): a creature with `assist` joins the
+# fight of another creature of its own faction that is within that many metres
+# and that it can see (src/world/entity/assist.rs). It is set creature by
+# creature: humanoids and intelligent creatures help their kind, the dead and
+# animals do not. Today: Gnoll Raider, Gnoll Brute (Greth too) and Bandit
+# Scout, each from 15 m. A test in zones.rs holds this list; change both
+# together, and only on the user's word.
 #
 # LAID OUT AFRESH 2026-12-22 with the valley the art agent designed from
 # scratch (the client repo's docs/design/valley.md): the same mobs at the same
@@ -84,7 +93,7 @@ spawns = [
 
 [[camp]]
 desc = "Hide Rack — gnoll raiders on the heath over the Charter Road (gnoll_raiders)"
-mob = { name = "Gnoll Raider", level = 3, hp = 36.0, dmg = 7, xp = 28, speed = 3.0, aggro = 14.0, faction = "gnoll_raiders", alignment = "bad" }
+mob = { name = "Gnoll Raider", level = 3, hp = 36.0, dmg = 7, xp = 28, speed = 3.0, aggro = 14.0, faction = "gnoll_raiders", alignment = "bad", assist = 15.0 }
 spawns = [
     [-655.0, 0.0, -154.0],
     [-637.0, 0.0, -136.0],
@@ -121,7 +130,7 @@ respawn = 300.0
 # ── The middle valley · lvl 5-6 ─────────────────────────────────────────
 [[camp]]
 desc = "Tithe Bend — bandits taking their share of the Lantern Road"
-mob = { name = "Bandit Scout", level = 5, hp = 64.0, dmg = 10, xp = 50, speed = 3.2, aggro = 14.0, faction = "bandits", alignment = "bad" }
+mob = { name = "Bandit Scout", level = 5, hp = 64.0, dmg = 10, xp = 50, speed = 3.2, aggro = 14.0, faction = "bandits", alignment = "bad", assist = 15.0 }
 spawns = [
     [467.0, 0.0, 405.0],
     [443.0, 0.0, 381.0],
@@ -187,7 +196,7 @@ respawn = 50.0
 # ── The high country · lvl 10-12 ────────────────────────────────────────
 [[camp]]
 desc = "Dog Parliament — gnoll brutes behind their stakes, high in the eastern fells"
-mob = { name = "Gnoll Brute", level = 10, hp = 215.0, dmg = 22, xp = 102, speed = 3.0, aggro = 16.0, faction = "gnoll_raiders", alignment = "bad" }
+mob = { name = "Gnoll Brute", level = 10, hp = 215.0, dmg = 22, xp = 102, speed = 3.0, aggro = 16.0, faction = "gnoll_raiders", alignment = "bad", assist = 15.0 }
 spawns = [
     [1370.0, 0.0, -393.0],
     [1412.0, 0.0, -419.0],
@@ -198,7 +207,7 @@ respawn = 50.0
 
 [[camp]]
 desc = "Dog Parliament, Greth's tent — the war camp's chief"
-mob = { name = "Gnoll Brute", level = 10, hp = 215.0, dmg = 22, xp = 102, speed = 3.0, aggro = 16.0, named_id = "greth", faction = "gnoll_raiders", alignment = "bad" }
+mob = { name = "Gnoll Brute", level = 10, hp = 215.0, dmg = 22, xp = 102, speed = 3.0, aggro = 16.0, named_id = "greth", faction = "gnoll_raiders", alignment = "bad", assist = 15.0 }
 spawns = [
     [1370.0, 0.0, -542.0],
 ]

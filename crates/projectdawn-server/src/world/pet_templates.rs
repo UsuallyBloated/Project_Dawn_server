@@ -35,6 +35,7 @@ pub fn lookup(pet_type: &str) -> Option<MobTemplate> {
             alignment: None,
             faction_hit: None,
             opens_doors: Some(true),
+            assist: None,
         }),
         // Track 12 Piece B — Beast Master's Wolf warder. Faster and
         // hits slightly less than the skeleton; the warder's edge is
@@ -57,6 +58,7 @@ pub fn lookup(pet_type: &str) -> Option<MobTemplate> {
             alignment: None,
             faction_hit: None,
             opens_doors: None,
+            assist: None,
         }),
         _ => None,
     }

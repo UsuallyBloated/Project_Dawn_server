@@ -114,6 +114,7 @@ pub struct RoamDef {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RoamFile {
     #[serde(default, rename = "roam")]
     roams: Vec<RawRoam>,
@@ -173,6 +174,9 @@ pub fn parse(text: &str) -> Result<Vec<RoamDef>, String> {
                 "{name}: a passive mob (aggro 0) needs leash >= {}",
                 super::MIN_LEASH_RANGE
             ));
+        }
+        if let Some(fault) = super::zones::assist_fault(&raw.mob) {
+            return Err(fault);
         }
         for _ in 0..raw.count {
             out.push(RoamDef {
@@ -620,8 +624,30 @@ mod tests {
             ok.replace("radius = 40.0", "radius = 0.0"),
             ok.replace("count = 2", "count = 2\ntime = \"dusk\""),
             ok.replace("count = 2", "count = 2\nrespwan = 5.0"),
+            // A table of a name nobody reads is not animals quietly missing.
+            ok.replace("[[roam]]", "[[raom]]"),
+            format!("{ok}\n[[raom]]\ncount = 1\n"),
+            format!("shade = 1\n{ok}"),
         ];
         for text in bad {
+            assert!(parse(&text).is_err(), "should be refused:\n{text}");
+        }
+        // A creature that helps its kind (`entity/assist.rs`) needs a kind and
+        // a range that is one.
+        let helps = ok.replace(
+            "leash = 35.0",
+            "leash = 35.0, faction = \"wildlife\", assist = 15.0",
+        );
+        assert_eq!(parse(&helps).expect("valid")[0].mob.assist, Some(15.0));
+        for text in [
+            ok.replace("leash = 35.0", "leash = 35.0, assist = 15.0"),
+            // A misspelt key is refused, not a creature that quietly helps
+            // nobody.
+            helps.replace("assist = 15.0", "asist = 15.0"),
+            helps.replace("assist = 15.0", "assist = 0.0"),
+            helps.replace("assist = 15.0", "assist = -3.0"),
+            helps.replace("assist = 15.0", "assist = 500.0"),
+        ] {
             assert!(parse(&text).is_err(), "should be refused:\n{text}");
         }
         assert_eq!(
@@ -738,7 +764,9 @@ mod tests {
             let tier = d.mob.alignment.as_deref().unwrap_or("neutral");
             assert!(tiers.contains(&tier), "{}: tier {tier:?}", d.mob.name);
             assert_eq!(
-                zones::faction_of_camp_mob(&d.mob.name, None).0.as_deref(),
+                zones::camp_mob(&d.mob.name, None)
+                    .and_then(|mob| mob.faction)
+                    .as_deref(),
                 Some(faction),
                 "a dev spawn of {} takes its faction",
                 d.mob.name

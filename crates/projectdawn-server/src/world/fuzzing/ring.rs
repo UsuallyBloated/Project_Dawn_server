@@ -1832,6 +1832,7 @@ fn ring_from(input: &mut arbitrary::Unstructured) -> arbitrary::Result<RingRepor
     for (k, (home, speed)) in homes.into_iter().zip(speeds).enumerate() {
         let template = MobTemplate {
             opens_doors: Some(opens_doors),
+            assist: None,
             ..template(speed, 10.0)
         };
         let mut mob = Entity::from_spawn(0, home, template, start);

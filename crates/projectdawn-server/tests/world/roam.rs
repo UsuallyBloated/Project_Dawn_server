@@ -16,6 +16,9 @@ const REGION: Vec3 = Vec3 {
     z: 330.0,
 };
 
+/// As long as a test waits for what must happen, on however busy a machine.
+const LONG: Duration = Duration::from_secs(20);
+
 /// Wide enough to hold Coldrun, where the roam map's walk begins (`roam::SETTLEMENTS`).
 fn plate() -> Terrain {
     Terrain::flat(100, 20.0, 0.0)
@@ -68,6 +71,30 @@ async fn watch(
     out
 }
 
+/// Pump until `done` says so of everything heard since the call, or for `most` at the
+/// longest; what was heard. (For what a test waits FOR: a busy machine makes it slow, not
+/// wrong. What must NOT happen is then watched for a fixed while after.)
+async fn watch_until(
+    c: &mut WorldClient,
+    most: Duration,
+    at: &mut HashMap<u64, Vec3>,
+    done: impl Fn(&[ServerWorldMsg]) -> bool,
+) -> Vec<ServerWorldMsg> {
+    let end = Instant::now() + most;
+    let mut next_beat = Instant::now();
+    let mut out = Vec::new();
+    while Instant::now() < end && !done(&out) {
+        if Instant::now() >= next_beat {
+            c.send_heartbeat();
+            next_beat = Instant::now() + Duration::from_secs(2);
+        }
+        tick_one(&mut c.client, &mut c.transport);
+        drain(c, at, &mut out);
+        next_tick().await;
+    }
+    out
+}
+
 fn drain(c: &mut WorldClient, at: &mut HashMap<u64, Vec3>, out: &mut Vec<ServerWorldMsg>) {
     while let Some(bytes) = c.client.receive_message(CHANNEL_POSITION) {
         if let Ok((ServerWorldMsg::Position { id, pos, .. }, _)) =
@@ -95,6 +122,12 @@ fn spawns_named(msgs: &[ServerWorldMsg], name: &str) -> Vec<(u64, Vec3)> {
             _ => None,
         })
         .collect()
+}
+
+/// Whether a line beginning `prefix` was said among these messages.
+fn said(msgs: &[ServerWorldMsg], prefix: &str) -> bool {
+    msgs.iter()
+        .any(|m| matches!(m, ServerWorldMsg::ChatMessage { text, .. } if text.starts_with(prefix)))
 }
 
 fn targeted(msgs: &[ServerWorldMsg], mob: u64, who: i64) -> bool {
@@ -463,4 +496,531 @@ async fn a_pack_on_one_target_stands_round_it() {
             );
         }
     }
+}
+
+/// Creatures that help their own kind (entity/assist.rs; the user, 2026-12-28: "humanoids
+/// and intelligent creatures assist eachother ... within a particular range"). Two gnolls
+/// that help from 15 m stand a few paces apart, with a bandit that helps its own kind and a
+/// wolf that helps nobody beside them. One gnoll is smitten: the other, untouched, comes
+/// for the caster; the bandit and the wolf stand where they are. Then the bandit is
+/// smitten, and it alone turns. Before this rule nothing but a wolf pack ever joined a
+/// fight it was not struck in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_creature_helps_its_own_kind_and_no_other() {
+    let h = start_with_roamers(
+        plate(),
+        // Passive (they notice nobody themselves), in regions too small for a leg, so
+        // each stands where it appeared: all within 11 m of one another.
+        r#"
+        [[roam]]
+        desc = "two gnolls that help their kind"
+        mob = { name = "Kin Gnoll", level = 1, hp = 5000.0, dmg = 1, speed = 3.0, aggro = 0.0, leash = 35.0, faction = "gnoll_raiders", assist = 15.0 }
+        region = { center = [0.0, 330.0], radius = 3.0 }
+        count = 2
+        respawn = 600.0
+
+        [[roam]]
+        desc = "a bandit, which helps bandits"
+        mob = { name = "Kin Bandit", level = 1, hp = 5000.0, dmg = 1, speed = 3.0, aggro = 0.0, leash = 35.0, faction = "bandits", assist = 15.0 }
+        region = { center = [5.0, 331.0], radius = 1.5 }
+        count = 1
+        respawn = 600.0
+
+        [[roam]]
+        desc = "a wolf, which helps nobody"
+        mob = { name = "Aloof Wolf", level = 1, hp = 5000.0, dmg = 1, speed = 3.0, aggro = 0.0, leash = 35.0, faction = "wildlife" }
+        region = { center = [-5.0, 331.0], radius = 1.5 }
+        count = 1
+        respawn = 600.0
+        "#,
+    )
+    .await;
+    // 13 to 23 m from anywhere they can be: inside Smite's 30 m and every leash. Level
+    // 20, for the mana of two Smites.
+    let (session, me, _stale) =
+        provision_client(&h.auth_url, "kinsmiter", "kinsmitera", "Human", "Cleric").await;
+    set_char_level(&h.db_url, me, 20).await;
+    seed_position(&h.db_url, me, 0.0, 312.0).await;
+    let token = request_world_token(&h.auth_url, &session, me).await;
+    let mut c = WorldClient::start(token, &session, me).await;
+    let mut at = HashMap::new();
+    let seeded = watch_until(&mut c, LONG, &mut at, |m| {
+        spawns_named(m, "Kin Gnoll").len() == 2
+            && spawns_named(m, "Kin Bandit").len() == 1
+            && spawns_named(m, "Aloof Wolf").len() == 1
+    })
+    .await;
+    let gnolls = spawns_named(&seeded, "Kin Gnoll");
+    let bandit = spawns_named(&seeded, "Kin Bandit");
+    let wolf = spawns_named(&seeded, "Aloof Wolf");
+    assert_eq!(gnolls.len(), 2, "two gnolls: {seeded:?}");
+    assert_eq!((bandit.len(), wolf.len()), (1, 1), "a bandit and a wolf");
+    let (bandit, wolf) = (bandit[0].0, wolf[0].0);
+    assert!(
+        flat_dist(gnolls[0].1, gnolls[1].1) <= 6.5,
+        "the gnolls stand within their range of each other"
+    );
+    // Nobody is in a fight: nobody has anything to join.
+    let quiet = watch(&mut c, Duration::from_secs(2), &mut at).await;
+    for id in [gnolls[0].0, gnolls[1].0, bandit, wolf] {
+        assert!(!targeted(&quiet, id, me), "nothing starts a fight: {id}");
+    }
+
+    c.send_cast_spell("Smite", Some(gnolls[0].0));
+    let mut msgs = watch_until(&mut c, LONG, &mut at, |m| {
+        targeted(m, gnolls[0].0, me) && targeted(m, gnolls[1].0, me)
+    })
+    .await;
+    // And a while more, for whoever should not come.
+    msgs.extend(watch(&mut c, Duration::from_secs(1), &mut at).await);
+    assert!(
+        targeted(&msgs, gnolls[0].0, me),
+        "the smitten gnoll turns on the caster: {msgs:?}"
+    );
+    assert!(
+        targeted(&msgs, gnolls[1].0, me),
+        "its kind, untouched, comes to its help"
+    );
+    assert!(
+        !targeted(&msgs, bandit, me),
+        "a bandit does not help a gnoll"
+    );
+    assert!(!targeted(&msgs, wolf, me), "a wolf helps nobody");
+    // And it comes: the gnoll nobody touched closes on the caster (3 m/s over 23 m at
+    // most), while the bandit and the wolf stay where they stood.
+    let own = at
+        .get(&(me as u64))
+        .copied()
+        .expect("the caster's own position");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if at
+            .get(&gnolls[1].0)
+            .is_some_and(|p| flat_dist(*p, own) <= 3.0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the helping gnoll reaches the caster; it is at {:?}",
+            at.get(&gnolls[1].0)
+        );
+        let _ = watch(&mut c, Duration::from_millis(200), &mut at).await;
+    }
+    let far = |id: u64| at.get(&id).is_none_or(|p| flat_dist(*p, own) >= 10.0);
+    assert!(
+        far(bandit) && far(wolf),
+        "the bandit and the wolf did not come: {:?}, {:?}",
+        at.get(&bandit),
+        at.get(&wolf)
+    );
+
+    // A bandit's fight is a bandit's: smitten, it turns, and no wolf joins it.
+    c.send_cast_spell("Smite", Some(bandit));
+    let mut msgs = watch_until(&mut c, LONG, &mut at, |m| targeted(m, bandit, me)).await;
+    msgs.extend(watch(&mut c, Duration::from_secs(1), &mut at).await);
+    assert!(
+        targeted(&msgs, bandit, me),
+        "the smitten bandit turns on the caster: {msgs:?}"
+    );
+    assert!(!targeted(&msgs, wolf, me), "the wolf still helps nobody");
+}
+
+/// A GM's test creatures help their kind as the camps' do: a dev spawn carries its camp's
+/// range (handlers.rs, `zones::camp_mob`), so this is the zone's own table
+/// through the whole wire. Two Gnoll Raiders and two Grey Wolves are spawned on one spot,
+/// unable to walk (speed 0) and blind past half a metre. One gnoll is smitten: the other
+/// turns on the caster, and neither wolf does. Then one wolf is smitten: it turns, and the
+/// other wolf stands as it stood. (In the town, 380 m from the nearest camp.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gms_spawned_gnolls_help_each_other_and_spawned_wolves_do_not() {
+    let h = start_both().await;
+    let (mut c, me) = gm_at(&h, "kinspawner", "Cleric", 20, -822.0, 739.0).await;
+    let mut at = HashMap::new();
+    for name in ["Gnoll Raider", "Gnoll Raider", "Grey Wolf", "Grey Wolf"] {
+        c.send_dev_spawn(name, 1, 5000.0, 0, 0.0, 0.5);
+    }
+    let mut seeded = watch_until(&mut c, LONG, &mut at, |m| {
+        spawns_named(m, "Gnoll Raider").len() == 2 && spawns_named(m, "Grey Wolf").len() == 2
+    })
+    .await;
+    // And a while more, for anything that should not notice the caster.
+    seeded.extend(watch(&mut c, Duration::from_secs(1), &mut at).await);
+    let gnolls = spawns_named(&seeded, "Gnoll Raider");
+    let wolves = spawns_named(&seeded, "Grey Wolf");
+    assert_eq!(
+        (gnolls.len(), wolves.len()),
+        (2, 2),
+        "two gnolls and two wolves: {seeded:?}"
+    );
+    let all = [gnolls[0].0, gnolls[1].0, wolves[0].0, wolves[1].0];
+    assert!(
+        all.iter().all(|id| !targeted(&seeded, *id, me)),
+        "3 m off, past their half metre, nothing notices the caster"
+    );
+
+    c.send_cast_spell("Smite", Some(gnolls[0].0));
+    let mut msgs = watch_until(&mut c, LONG, &mut at, |m| {
+        targeted(m, gnolls[0].0, me) && targeted(m, gnolls[1].0, me)
+    })
+    .await;
+    msgs.extend(watch(&mut c, Duration::from_secs(1), &mut at).await);
+    assert!(
+        targeted(&msgs, gnolls[0].0, me),
+        "the smitten gnoll turns on the caster: {msgs:?}"
+    );
+    assert!(
+        targeted(&msgs, gnolls[1].0, me),
+        "the gnoll beside it comes to its help"
+    );
+    assert!(
+        !targeted(&msgs, wolves[0].0, me) && !targeted(&msgs, wolves[1].0, me),
+        "no wolf helps a gnoll"
+    );
+
+    // (Past the three seconds between one Smite and the next.)
+    let _ = watch(&mut c, Duration::from_millis(2_500), &mut at).await;
+    c.send_cast_spell("Smite", Some(wolves[0].0));
+    let mut msgs = watch_until(&mut c, LONG, &mut at, |m| targeted(m, wolves[0].0, me)).await;
+    msgs.extend(watch(&mut c, Duration::from_secs(1), &mut at).await);
+    assert!(
+        targeted(&msgs, wolves[0].0, me),
+        "the smitten wolf turns on the caster: {msgs:?}"
+    );
+    assert!(
+        !targeted(&msgs, wolves[1].0, me),
+        "the wolf beside it helps nobody"
+    );
+}
+
+/// Somebody a creature's own scan passes over is not found through a fight either, and it
+/// is the tick's own lists that say so. A gnoll sets upon a Rogue, who hides (a creature
+/// that is already on them stays on them). A second gnoll then appears 3 m off, beside the
+/// fight, in sight of it and blind past half a metre: it stands as it stood, while the
+/// first goes on swinging. A step ends the Hide, and the second comes for the Rogue; only
+/// the fight beside it can have told it, six times as far off as it sees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hidden_player_is_not_found_through_a_fight() {
+    let h = start_both().await;
+    let (mut c, me) = gm_at(&h, "kinhider", "Rogue", 20, -822.0, 739.0).await;
+    let mut at = HashMap::new();
+    let swings_of = |msgs: &[ServerWorldMsg], mob: u64| {
+        msgs.iter()
+            .filter(|m| match m {
+                ServerWorldMsg::Hit {
+                    attacker, target, ..
+                }
+                | ServerWorldMsg::Miss { attacker, target }
+                | ServerWorldMsg::Evade { attacker, target } => {
+                    *attacker == mob && *target == me as u64
+                }
+                _ => false,
+            })
+            .count()
+    };
+    // The first sees 5 m and appears 3 m off: it sets upon the Rogue.
+    c.send_dev_spawn("Gnoll Raider", 1, 5000.0, 1, 3.0, 5.0);
+    let seeded = watch_until(&mut c, LONG, &mut at, |m| {
+        spawns_named(m, "Gnoll Raider")
+            .first()
+            .is_some_and(|(id, _)| targeted(m, *id, me))
+    })
+    .await;
+    let first = spawns_named(&seeded, "Gnoll Raider");
+    assert_eq!(first.len(), 1, "one gnoll: {seeded:?}");
+    let first = first[0].0;
+    assert!(
+        targeted(&seeded, first, me),
+        "it notices the Rogue beside it: {seeded:?}"
+    );
+
+    c.send_use_skill("Hide", None);
+    let hidden = |msgs: &[ServerWorldMsg]| {
+        msgs.iter().any(|m| {
+            matches!(m, ServerWorldMsg::ChatMessage { text, .. }
+                if text == "You have hidden yourself from view.")
+        })
+    };
+    let msgs = watch_until(&mut c, LONG, &mut at, hidden).await;
+    assert!(hidden(&msgs), "hidden: {msgs:?}");
+
+    // The second sees half a metre. It is watched until the first has swung at the Rogue
+    // twice more with the second standing there (a swing is 2.5 s), and a while after.
+    c.send_dev_spawn("Gnoll Raider", 1, 5000.0, 1, 3.0, 0.5);
+    let appeared = |msgs: &[ServerWorldMsg]| {
+        msgs.iter()
+            .position(|m| matches!(m, ServerWorldMsg::EnemySpawn { .. }))
+    };
+    let mut msgs = watch_until(&mut c, LONG, &mut at, |m| {
+        appeared(m).is_some_and(|i| swings_of(&m[i..], first) >= 2)
+    })
+    .await;
+    msgs.extend(watch(&mut c, Duration::from_secs(1), &mut at).await);
+    let second: Vec<u64> = spawns_named(&msgs, "Gnoll Raider")
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| *id != first)
+        .collect();
+    assert_eq!(second.len(), 1, "a second gnoll: {msgs:?}");
+    let second = second[0];
+    assert!(
+        appeared(&msgs).is_some_and(|i| swings_of(&msgs[i..], first) >= 2),
+        "the first is still on the hidden Rogue: {msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(
+            |m| matches!(m, ServerWorldMsg::EntityTarget { id, target: Some(_) } if *id == second)
+        ),
+        "hidden, the Rogue is not found through the fight: {msgs:?}"
+    );
+
+    // A step ends the Hide: along +X, which is away from both gnolls. The position
+    // channel is unreliable, so the step is sent again until it is seen to have told.
+    let mut msgs = Vec::new();
+    for step in 0..6u32 {
+        c.send_move(
+            10_000 + step,
+            Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        );
+        let wait = Duration::from_secs(1);
+        msgs.extend(watch_until(&mut c, wait, &mut at, |m| targeted(m, second, me)).await);
+        if targeted(&msgs, second, me) {
+            break;
+        }
+    }
+    assert!(
+        targeted(&msgs, second, me),
+        "in plain sight again, the Rogue is found through the fight: {msgs:?}"
+    );
+}
+
+/// Helping is noticing, through the tick: whoever a creature has merely come for is on
+/// no list of its. A gnoll notices A, who does nothing. A second gnoll, blind past a
+/// third of a metre, comes to its help against A. B, standing by, kills the helper with
+/// one spell. B answers for that in standing with the gnolls; A, who never touched it,
+/// is told of no standing at all. (With a pack's token of hate written for the helper,
+/// A paid as B did, and was hunted for as long as B kept it busy.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoever_a_camp_came_for_answers_for_no_kill_they_had_no_part_in() {
+    let h = start_both().await;
+    // B first, 10 m east of where A will stand: in view of it all, in nobody's sight.
+    let (b_session, b_id, _stale) =
+        provision_client(&h.auth_url, "kinkiller", "kinkillera", "Human", "Cleric").await;
+    set_char_level(&h.db_url, b_id, 20).await;
+    seed_position(&h.db_url, b_id, -812.0, 739.0).await;
+    let b_token = request_world_token(&h.auth_url, &b_session, b_id).await;
+    let mut b = WorldClient::start(b_token, &b_session, b_id).await;
+    let (mut a, a_id) = gm_at(&h, "kinbystander", "Cleric", 20, -822.0, 739.0).await;
+    let (mut a_at, mut b_at) = (HashMap::new(), HashMap::new());
+    let _ = watch(&mut b, Duration::from_millis(500), &mut b_at).await;
+
+    // The first sees 5 m and appears 3 m from A: it sets upon A.
+    a.send_dev_spawn("Gnoll Raider", 1, 5000.0, 0, 0.0, 5.0);
+    let seeded = watch_until(&mut a, LONG, &mut a_at, |m| {
+        spawns_named(m, "Gnoll Raider")
+            .first()
+            .is_some_and(|(id, _)| targeted(m, *id, a_id))
+    })
+    .await;
+    let first = spawns_named(&seeded, "Gnoll Raider");
+    assert_eq!(first.len(), 1, "one gnoll: {seeded:?}");
+    let first = first[0].0;
+    assert!(targeted(&seeded, first, a_id), "it notices A: {seeded:?}");
+    // The second sees a third of a metre and has three hit points.
+    a.send_dev_spawn("Gnoll Raider", 1, 3.0, 0, 0.0, 0.3);
+    let msgs = watch_until(&mut a, LONG, &mut a_at, |m| {
+        spawns_named(m, "Gnoll Raider")
+            .iter()
+            .any(|(id, _)| *id != first && targeted(m, *id, a_id))
+    })
+    .await;
+    let helper = spawns_named(&msgs, "Gnoll Raider")
+        .into_iter()
+        .map(|(id, _)| id)
+        .find(|id| *id != first)
+        .unwrap_or_else(|| panic!("a second gnoll: {msgs:?}"));
+    assert!(
+        targeted(&msgs, helper, a_id),
+        "it comes to the first one's help against A: {msgs:?}"
+    );
+
+    // B kills the helper. A has done nothing to it.
+    let _ = watch(&mut a, Duration::from_millis(300), &mut a_at).await;
+    b.send_cast_spell("Smite", Some(helper));
+    let died = |msgs: &[ServerWorldMsg]| {
+        msgs.iter()
+            .any(|m| matches!(m, ServerWorldMsg::EntityDied { id } if *id == helper))
+    };
+    let standing = |msgs: &[ServerWorldMsg]| {
+        msgs.iter().any(|m| {
+            matches!(m, ServerWorldMsg::FactionUpdate { faction_id, .. }
+                if faction_id == "gnoll_raiders")
+        })
+    };
+    let b_heard = watch_until(&mut b, LONG, &mut b_at, |m| died(m) && standing(m)).await;
+    assert!(died(&b_heard), "one Smite kills it: {b_heard:?}");
+    assert!(
+        standing(&b_heard),
+        "B answers for the kill in standing with the gnolls: {b_heard:?}"
+    );
+    let a_heard = watch(&mut a, Duration::from_secs(2), &mut a_at).await;
+    assert!(died(&a_heard), "A saw it die: {a_heard:?}");
+    assert!(
+        !a_heard
+            .iter()
+            .any(|m| matches!(m, ServerWorldMsg::FactionUpdate { .. })),
+        "A, whom it had only come for, answers for nothing: {a_heard:?}"
+    );
+}
+
+/// A fight with a pet is a fight: the tick's list of who may be fought holds pets as
+/// well as players. A Necromancer sends its skeleton at one of two gnolls that stand
+/// together, blind past a third of a metre. The one struck turns on the skeleton, and
+/// the other, untouched, comes for the skeleton too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fight_with_a_pet_is_a_fight_its_kind_takes_up() {
+    let h = start_both().await;
+    // Summon Skeleton is a level 6 spell.
+    let (mut c, me) = gm_at(&h, "kinpet", "Necromancer", 6, -822.0, 739.0).await;
+    let mut at = HashMap::new();
+    // Summoned first, in peace: a 3 s cast.
+    c.send_cast_start("Summon Skeleton", 3.0);
+    let _ = watch(&mut c, Duration::from_millis(3_100), &mut at).await;
+    c.send_cast_spell("Summon Skeleton", None);
+    let its_pet = |msgs: &[ServerWorldMsg]| {
+        msgs.iter().find_map(|m| match m {
+            ServerWorldMsg::PetSpawn { id, owner, .. } if *owner == me as u64 => Some(*id),
+            _ => None,
+        })
+    };
+    let summoned = watch_until(&mut c, LONG, &mut at, |m| its_pet(m).is_some()).await;
+    let pet = its_pet(&summoned).unwrap_or_else(|| panic!("a skeleton: {summoned:?}"));
+
+    for _ in 0..2 {
+        c.send_dev_spawn("Gnoll Raider", 1, 5000.0, 1, 0.0, 0.3);
+    }
+    let mut seeded = watch_until(&mut c, LONG, &mut at, |m| {
+        spawns_named(m, "Gnoll Raider").len() == 2
+    })
+    .await;
+    seeded.extend(watch(&mut c, Duration::from_secs(1), &mut at).await);
+    let gnolls = spawns_named(&seeded, "Gnoll Raider");
+    assert_eq!(gnolls.len(), 2, "two gnolls: {seeded:?}");
+    let turned = |msgs: &[ServerWorldMsg], mob: u64| {
+        msgs.iter().any(
+            |m| matches!(m, ServerWorldMsg::EntityTarget { id, target: Some(_) } if *id == mob),
+        )
+    };
+    assert!(
+        !turned(&seeded, gnolls[0].0) && !turned(&seeded, gnolls[1].0),
+        "neither notices anybody by itself: {seeded:?}"
+    );
+
+    c.send_pet_command(protocol::world::pet_command::ATTACK, Some(gnolls[0].0));
+    let on_pet = |msgs: &[ServerWorldMsg], mob: u64| {
+        msgs.iter().any(|m| {
+            matches!(m, ServerWorldMsg::EntityTarget { id, target: Some(t) }
+                if *id == mob && *t == pet)
+        })
+    };
+    let msgs = watch_until(&mut c, LONG, &mut at, |m| {
+        on_pet(m, gnolls[0].0) && on_pet(m, gnolls[1].0)
+    })
+    .await;
+    assert!(
+        on_pet(&msgs, gnolls[0].0),
+        "the gnoll the skeleton strikes turns on it: {msgs:?}"
+    );
+    assert!(
+        on_pet(&msgs, gnolls[1].0),
+        "and the gnoll beside it comes for the skeleton too: {msgs:?}"
+    );
+}
+
+/// A named creature a GM spawns helps as the camp's does, too. From the air (nothing
+/// notices a flier) a GM drops a Gnoll Raider that can neither walk nor see and Greth
+/// Bonecrusher, who sees 10 m, on one spot; flies some 20 m off and lands, unnoticed;
+/// and smites the Raider. Greth, untouched and out of his own sight of the caster, comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gms_named_spawn_helps_its_kind_as_the_camps_does() {
+    let h = start_both().await;
+    let (mut c, me) = gm_at(&h, "kingreth", "Cleric", 20, -822.0, 739.0).await;
+    let mut at = HashMap::new();
+    c.send_gm_command("fly 20");
+    let up = watch_until(&mut c, LONG, &mut at, |m| said(m, "You take to the air")).await;
+    assert!(said(&up, "You take to the air"), "in the air: {up:?}");
+    c.send_dev_spawn("Gnoll Raider", 1, 5000.0, 0, 0.0, 0.3);
+    // (A named creature's numbers are the server's own; these are not read.)
+    c.send_dev_spawn("Greth Bonecrusher", 1, 1.0, 0, 0.0, 0.0);
+    let seeded = watch_until(&mut c, LONG, &mut at, |m| {
+        spawns_named(m, "Gnoll Raider").len() == 1
+            && spawns_named(m, "Greth Bonecrusher").len() == 1
+    })
+    .await;
+    let raider = spawns_named(&seeded, "Gnoll Raider");
+    let greth = spawns_named(&seeded, "Greth Bonecrusher");
+    assert_eq!((raider.len(), greth.len()), (1, 1), "both: {seeded:?}");
+    let (raider, (greth, greth_at)) = (raider[0].0, greth[0]);
+
+    // South, away from them (they are 3 m north), until 17 m off; then down.
+    let mut seq = 1;
+    let deadline = Instant::now() + LONG;
+    while at.get(&(me as u64)).is_none_or(|p| p.z < 739.0 + 17.0) {
+        assert!(
+            Instant::now() < deadline,
+            "the flier gets there: {:?}",
+            at.get(&(me as u64))
+        );
+        c.send_move(
+            seq,
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+        );
+        seq += 1;
+        let _ = watch(&mut c, Duration::from_millis(50), &mut at).await;
+    }
+    c.send_move(
+        seq,
+        Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+    );
+    c.send_gm_command("fly off");
+    let mut down = watch_until(&mut c, LONG, &mut at, |m| said(m, "You stop flying")).await;
+    assert!(said(&down, "You stop flying"), "on the ground: {down:?}");
+    // On the ground for a second, and nobody has seen the caster.
+    down.extend(watch(&mut c, Duration::from_secs(1), &mut at).await);
+    let own = at.get(&(me as u64)).copied().expect("the caster's place");
+    let off = flat_dist(own, greth_at);
+    assert!(
+        (14.0..=29.0).contains(&off),
+        "out of Greth's 10 m and inside a spell's 30: {off}"
+    );
+    assert!(
+        !targeted(&seeded, greth, me) && !targeted(&down, greth, me),
+        "Greth has not seen the caster: {down:?}"
+    );
+
+    c.send_cast_spell("Smite", Some(raider));
+    let msgs = watch_until(&mut c, LONG, &mut at, |m| {
+        targeted(m, raider, me) && targeted(m, greth, me)
+    })
+    .await;
+    assert!(
+        targeted(&msgs, raider, me),
+        "the smitten Raider turns on the caster: {msgs:?}"
+    );
+    assert!(
+        targeted(&msgs, greth, me),
+        "Greth comes to the Raider's help: {msgs:?}"
+    );
 }

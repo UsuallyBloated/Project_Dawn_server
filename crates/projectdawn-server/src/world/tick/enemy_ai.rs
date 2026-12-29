@@ -255,6 +255,16 @@ pub(super) fn run_enemy_ai(
                 }
             }
         }
+        // Creatures that help their own kind (entity/assist.rs): the fights
+        // going on as the sweep begins that one of their kind might take up,
+        // by faction. One that takes a fight up in this tick is a fight
+        // others can take up in the next.
+        let mut kin_fights = entity::assist::Fights::of(
+            enemies.values(),
+            &targets_for_enemy_ai,
+            &hidden_players,
+            now,
+        );
         let mut roam_rng = rand::thread_rng();
         let mut target_changes: Vec<(EntityId, Option<EntityId>)> = Vec::new();
         let mut healed_home: Vec<(EntityId, f32, f32)> = Vec::new();
@@ -352,6 +362,22 @@ pub(super) fn run_enemy_ai(
                     entity.join_pack_fight(target, roam_map, now);
                     target_changes.push((entity.id, Some(target)));
                 }
+            }
+            // A creature that helps its own kind: standing idle within its
+            // range of a fight of its faction's that it can see, it takes
+            // that fight's target (entity/assist.rs has the whole rule).
+            // After the pack's own rule, so a packmate is a packmate first
+            // (one that has just joined its pack's fight is idle no longer,
+            // and only an idle creature is answered).
+            if let Some(target) = kin_fights.fight_to_join(entity, terrain) {
+                tracing::debug!(
+                    entity_id = entity.id,
+                    mob = %entity.mob.name,
+                    against = target,
+                    "a creature comes to the help of its kind"
+                );
+                entity.help_kin(target, roam_map, now);
+                target_changes.push((entity.id, Some(target)));
             }
             let events = entity.tick_ai(
                 &targets_for_enemy_ai,

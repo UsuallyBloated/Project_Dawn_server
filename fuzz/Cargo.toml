@@ -54,6 +54,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "mob_ring"
+path = "fuzz_targets/mob_ring.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "mob_keep_away"
 path = "fuzz_targets/mob_keep_away.rs"
 test = false

@@ -411,6 +411,19 @@ pub(super) fn run_enemy_ai(
                 enemy_cell_changes.push((entity.id, old_enemy_cell, new_enemy_cell));
             }
         }
+        // Creatures striking at one target make room for one another
+        // (entity/spread.rs): one that came to rest on another's place walks
+        // round to a free one. After the sweep, since it reads where every
+        // other attacker stands, and before the cell changes are applied,
+        // so a step across a cell's edge is told like any other.
+        entity::spread::make_room_all(
+            enemies,
+            &targets_for_enemy_ai,
+            terrain,
+            dt,
+            now,
+            &mut enemy_cell_changes,
+        );
         for (id, old_cell, new_cell) in enemy_cell_changes {
             let (gained, lost) = aoi.update(id, old_cell, new_cell);
             if let Some(entity) = enemies.get(&id) {

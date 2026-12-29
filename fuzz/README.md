@@ -15,6 +15,7 @@ went down for everyone).
 | `walk` | A small ground with solids on it, half the time partly under water, and a GM stood there, then ticks of the real movement step and the breath step under Moves, silences, flight, flings, deaths and dropped links. |
 | `mob_chase` | A small ground with solids, water and a tall perch or two, a wounded mob set on a player who stands on the ground or on a top, then ticks of the mob's real AI step. |
 | `mob_keep_away` | The same grounds with a wide deck to walk under, and one or two players kept to places the mob can never reach them in: on the move, striking whenever a blow would land, and using what else a player has (a taunt, a step within its reach and out again, a moment in the open, a stun, a mez, a root, a snare). |
+| `mob_ring` | The mob soak's grounds, or an open plate, with two to ten mobs set on one player or two, then ticks of every mob's real AI step and of the making of room, while the players step aside, shuffle, step back from a mob on its walk, go elsewhere and hop, and the mobs are held, snared and taunted. |
 | `vehicle_voyage` | A basin round a town with solids and sometimes a lake, four players with a vehicle's deed each, then ticks of the real vehicle steps while they summon, board, steer into and over things, change seats, walk and jump about a deck, get off, are hurt, die, quit, lose their deeds and are ported. |
 
 The first two look for panics in the message handler, which only queues most
@@ -58,6 +59,19 @@ is left to a mob on its way over ground that has not stopped it yet is in the
 soak's header.) A fight in which a closer look finds the mob a way to one of them
 is passed over, and counted. A failure there is a place to kill from.
 
+`mob_ring` goes where mobs that strike at one target make room for one
+another (`entity/spread.rs`) and holds every tick to its rules: only a mob
+that is striking and not held steps aside, by steps its own feet take and
+take back, a walk's pace and no faster, never out of its reach, off its
+footing, off the plate, into a doorway or into the water; it gives way only
+to those that were at its target before it, for a place that is none of
+theirs and that it faces its target from; nothing of what holds a mob or
+times its swings is touched; a hop on the spot moves nobody; no tick asks
+more of the walking rule than a tick may; a ring left alone comes to rest;
+and five or fewer round somebody on open, level ground all end clear of one
+another. A failure there is a mob walked onto a perch or out of a fight, or
+a way for a player to move mobs about.
+
 `vehicle_voyage` goes where a vehicle is summoned, boarded, flown and ended
 (`tick/vehicles.rs`, `vehicles.rs`) and holds every tick to the rules of a
 vehicle: its hull inside the zone, out of every solid and between its floor
@@ -81,6 +95,7 @@ soaks in every `cargo test`
 `random_walks_never_break_the_rules_of_where_a_body_may_be`,
 `random_chases_never_break_the_rules_of_a_fight_with_a_mob`,
 `random_keep_aways_are_worth_one_second`,
+`random_rings_never_break_the_rules_of_making_room`,
 `random_voyages_never_break_the_rules_of_a_vehicle`); this folder is the
 long, coverage-guided version.
 

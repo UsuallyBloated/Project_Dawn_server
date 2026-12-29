@@ -19,6 +19,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+pub(crate) mod spread;
+
 /// Below this much movement since the last Position send, a mob counts as
 /// standing still: `step_toward`'s epsilon snap can nudge a stationary entity
 /// by less, and a float compare would call that "moved" every tick.
@@ -27,6 +29,11 @@ const MOVED_EPSILON: f32 = 0.005;
 /// turned. `face_toward` recomputes yaw from the same atan2 while its target
 /// stands still, so this only has to absorb float noise.
 const YAW_EPSILON: f32 = 0.001;
+/// A mob in its attack strikes at a target within this many times its reach
+/// (`melee_range`), and goes after them again past it: it enters its attack
+/// at its reach and leaves it at this, so that it does not flap between the
+/// two at the edge. (The client's `melee_range * 1.2`.)
+const STRIKES_WITHIN: f32 = 1.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CcKind {
@@ -359,6 +366,11 @@ pub struct Entity {
     /// A charmed wanderer keeps it (and does not walk: it is a pet) so the
     /// mob handed back is a wanderer again.
     pub roam: Option<Roam>,
+
+    /// Where it is making room to among the others striking at its target,
+    /// and when it next looks for room (`spread.rs`). Nothing here is read by
+    /// what judges whether it can get to its target.
+    pub spread: spread::Spread,
 }
 
 /// How a mob's or pet's step went (`Entity::step_on`).
@@ -540,6 +552,7 @@ impl Entity {
             through: None,
             came_through: false,
             roam: None,
+            spread: spread::Spread::default(),
         };
         // Single choke point for both spawn paths (camp spawner and dev
         // spawn), so a named mob is scaled exactly once no matter how it
@@ -618,6 +631,7 @@ impl Entity {
             through: None,
             came_through: false,
             roam: None,
+            spread: spread::Spread::default(),
         }
     }
 
@@ -901,6 +915,7 @@ impl Entity {
         self.came_through = false;
         self.detour = None;
         self.held_at_door = None;
+        self.spread.stop();
     }
 
     /// Nothing holds this entity: the clock, what it used of its second, where
@@ -2287,7 +2302,7 @@ impl Entity {
             EnemyState::Chase => true,
             // (`tick_attack`'s own bound.)
             EnemyState::Attack => {
-                at.is_none_or(|at| self.pos.distance_to(at) > self.melee_range() * 1.2)
+                at.is_none_or(|at| self.pos.distance_to(at) > self.melee_range() * STRIKES_WITHIN)
             }
             _ => false,
         };
@@ -2481,7 +2496,7 @@ impl Entity {
         // And it is after them again in this same tick: with a tick for each
         // turn, somebody in its reach for one and out of it for the next had
         // a mob beside them that neither stepped nor swung nor was held.
-        if dist > self.melee_range() * 1.2 {
+        if dist > self.melee_range() * STRIKES_WITHIN {
             self.transition(EnemyState::Chase, now);
             self.tick_chase(targets, dt, now, terrain);
             return;
@@ -3000,6 +3015,30 @@ struct Went {
     chose: bool,
     /// They stand at a shut door they open, and ask for it.
     door: Option<u16>,
+}
+
+/// One step of a land creature's own feet from `from` to `to`, a shut door
+/// wall to them: where they stand after it, when they take it clean (nothing
+/// turned them or held them, no door asked for) and it ends over `to`. What
+/// the soaks and the tests hold the making of room to (every step of it is
+/// one a creature's feet take, and take back), and what the route trial
+/// floods the town by.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn feet_step(
+    terrain: &crate::world::terrain::Terrain,
+    from: Vec3f,
+    to: Vec3f,
+) -> Option<Vec3f> {
+    let mut feet = Feet {
+        at: from,
+        detour: None,
+        swims: false,
+        doors: Doors::Wall,
+        through: None,
+    };
+    let went = feet.step_to(terrain, to, from.xz_distance_to(to));
+    let clean = went.stride == Stride::Clear && !went.met && went.door.is_none();
+    (clean && feet.at.xz_distance_to(to) < 1e-3).then_some(feet.at)
 }
 
 impl Feet {

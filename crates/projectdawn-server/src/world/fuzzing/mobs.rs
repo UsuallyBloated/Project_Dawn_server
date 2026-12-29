@@ -49,7 +49,7 @@ const REACH_SLACK: f32 = 1.2;
 /// straight line to them takes at the mob's speed three times over: the
 /// stuck clock twice (a mob held, cleared by a metre of progress, held again)
 /// and a little.
-fn chase_bound(dist: f32, speed: f32) -> f32 {
+pub(super) fn chase_bound(dist: f32, speed: f32) -> f32 {
     dist / speed * 3.0 + 2.0 * MOB_STUCK_SECS + 5.0
 }
 
@@ -174,7 +174,7 @@ pub(super) fn with_perches(
 /// A wall with a door in it across the way from the mob's home to the player,
 /// most of the time: the doorway up to three metres to one side of the straight
 /// line, and wall enough either side that the door is the shorter way.
-fn with_a_door_between(
+pub(super) fn with_a_door_between(
     u: &mut arbitrary::Unstructured,
     terrain: &Terrain,
     home: Vec3f,
@@ -206,6 +206,64 @@ pub(super) fn in_swimming_depth(terrain: &Terrain, pos: Vec3f) -> bool {
     terrain
         .float_height(pos.x, pos.z)
         .is_some_and(|float| pos.y <= float + 0.05)
+}
+
+/// Where a land mob may be after a tick that took it from `before` to `after`
+/// (the mob soaks' rule for every tick of every mob): its position a number,
+/// out of swimming depth, out of every solid it meets (when it was before:
+/// `free_before`), on a floor, and no higher than a step and the slope allow
+/// at `speed` (unless its stuck clock `warped` it home). Returns whether it
+/// stands on a top. `what` says what was going on, for the panic.
+pub(super) fn where_a_mob_may_be(
+    terrain: &Terrain,
+    before: Vec3f,
+    after: Vec3f,
+    free_before: bool,
+    warped: bool,
+    speed: f32,
+    what: &dyn Fn() -> String,
+) -> bool {
+    assert!(
+        after.x.is_finite() && after.y.is_finite() && after.z.is_finite(),
+        "a position that is not a number, {}",
+        what()
+    );
+    assert!(
+        !in_swimming_depth(terrain, after),
+        "a land mob in swimming depth, {}",
+        what()
+    );
+    // Out of every solid that meets the body where it ends, at the height
+    // it ends at (a top it stood on is a wall from the ground below it).
+    // A mob is set down clear (`place`), so this holds from the first
+    // tick; the player soak judges by the height a step began at, which
+    // would let a mob off a top end inside that top's side.
+    if free_before {
+        assert!(
+            terrain
+                .obstacles()
+                .is_free_at(P2::of(after), BODY_RADIUS, Span::on_foot(after.y)),
+            "a mob inside a solid it meets, {}",
+            what()
+        );
+    }
+    let ground = terrain.ground(after.x, after.z);
+    let on_top = on_a_top(terrain, after.x, after.z, after.y);
+    assert!(
+        (after.y - ground).abs() <= WALK_EPS || on_top,
+        "a mob on no floor (the ground is {ground}), {}",
+        what()
+    );
+    let climb = STEP
+        + speed * TICK_DT.as_secs_f32() * SLOPE_LIMIT_DEG.to_radians().tan() * (1.0 + SLOPE_SLACK)
+        + WALK_EPS;
+    assert!(
+        warped || after.y - before.y <= climb,
+        "a mob climbed {} m in a tick, {}",
+        after.y - before.y,
+        what()
+    );
+    on_top
 }
 
 struct Chase {
@@ -346,54 +404,20 @@ impl Chase {
             )
         };
 
-        assert!(
-            after.x.is_finite() && after.y.is_finite() && after.z.is_finite(),
-            "a position that is not a number, {}",
-            what()
-        );
-        assert!(
-            !in_swimming_depth(terrain, after),
-            "a land mob in swimming depth, {}",
-            what()
-        );
         // Warped home by its stuck clock on a walk home: from anywhere, onto
         // its home.
         let home_floor = terrain.support_vec(self.mob.spawn_pos, 0.0);
         let warped = state_before == EnemyState::Leash
             && after.distance_to(home_floor) < 1e-4
             && stuck_for.is_some_and(|s| s >= MOB_STUCK_SECS - 1e-3);
-        // Out of every solid that meets the body where it ends, at the height
-        // it ends at (a top it stood on is a wall from the ground below it).
-        // A mob is set down clear (`place`), so this holds from the first
-        // tick; the player soak judges by the height a step began at, which
-        // would let a mob off a top end inside that top's side.
-        if free_before {
-            assert!(
-                terrain
-                    .obstacles()
-                    .is_free_at(P2::of(after), BODY_RADIUS, Span::on_foot(after.y)),
-                "a mob inside a solid it meets, {}",
-                what()
-            );
-        }
-        let ground = terrain.ground(after.x, after.z);
-        let on_top = on_a_top(terrain, after.x, after.z, after.y);
-        assert!(
-            (after.y - ground).abs() <= WALK_EPS || on_top,
-            "a mob on no floor (the ground is {ground}), {}",
-            what()
-        );
-        let climb = STEP
-            + self.speed
-                * TICK_DT.as_secs_f32()
-                * SLOPE_LIMIT_DEG.to_radians().tan()
-                * (1.0 + SLOPE_SLACK)
-            + WALK_EPS;
-        assert!(
-            warped || after.y - before.y <= climb,
-            "a mob climbed {} m in a tick, {}",
-            after.y - before.y,
-            what()
+        let on_top = where_a_mob_may_be(
+            terrain,
+            before,
+            after,
+            free_before,
+            warped,
+            self.speed,
+            &what,
         );
         if let Some(hit) = events.hit {
             assert_eq!(hit.target, PLAYER);

@@ -387,3 +387,80 @@ async fn a_packmate_joins_its_packmates_fight() {
         let _ = watch(&mut c, Duration::from_millis(200), &mut at).await;
     }
 }
+
+/// A pack that sets on one body does not fight from one spot (entity/spread.rs). Four
+/// wolves come down one line at a caster; within a few seconds they stand a pace apart
+/// round them, every one of them still within reach and still biting. Before creatures
+/// made room for one another, a pack came to rest in one heap and fought from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pack_on_one_target_stands_round_it() {
+    let h = start_with_roamers(
+        plate(),
+        r#"
+        [[roam]]
+        desc = "a hungry pack"
+        mob = { name = "Roam Wolf", level = 1, hp = 5000.0, dmg = 1, speed = 3.0, aggro = 30.0, leash = 40.0 }
+        region = { center = [0.0, 330.0], radius = 4.0 }
+        count = 1
+        pack = 4
+        respawn = 600.0
+        "#,
+    )
+    .await;
+    // Level 30 and whole: four wolves bite for a point each, for half a minute.
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, "ringed", "ringeda", "Human", "Cleric").await;
+    let pool = db::open(&h.db_url).await.expect("open pool");
+    sqlx::query("UPDATE characters SET level = 30, hp = 99999.0 WHERE id = ?1")
+        .bind(char_id)
+        .execute(&pool)
+        .await
+        .expect("level the character");
+    seed_position(&h.db_url, char_id, 0.0, 312.0).await;
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    let me = char_id as u64;
+
+    let mut at = HashMap::new();
+    let seeded = watch(&mut c, Duration::from_millis(1_500), &mut at).await;
+    let pack: Vec<u64> = spawns_named(&seeded, "Roam Wolf")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(pack.len(), 4, "a pack of four: {seeded:?}");
+    // They come (22 m at the most, at 3 m/s) and sort themselves out.
+    let _ = watch(&mut c, Duration::from_secs(16), &mut at).await;
+    // Then a while of the fight as it stands.
+    let fight = watch(&mut c, Duration::from_secs(6), &mut at).await;
+    let own = at.get(&me).copied().expect("the caster's own position");
+    let wolves: Vec<Vec3> = pack
+        .iter()
+        .map(|id| at.get(id).copied().expect("every wolf was seen"))
+        .collect();
+    for (id, pos) in pack.iter().zip(&wolves) {
+        assert!(
+            flat_dist(*pos, own) <= 1.9,
+            "wolf {id} is {} m from the caster, out of its reach",
+            flat_dist(*pos, own)
+        );
+        let bites = fight
+            .iter()
+            .filter(|m| {
+                matches!(m, ServerWorldMsg::Hit { attacker, target, .. }
+                    | ServerWorldMsg::Miss { attacker, target, .. }
+                    if attacker == id && *target == me)
+            })
+            .count();
+        assert!(bites >= 1, "wolf {id} did not strike in six seconds");
+    }
+    // A pace apart (`spread::SPACING_M`, 1 m), every pair of them.
+    for (i, a) in wolves.iter().enumerate() {
+        for b in &wolves[i + 1..] {
+            assert!(
+                flat_dist(*a, *b) >= 0.95,
+                "two wolves stand {} m apart: {wolves:?}",
+                flat_dist(*a, *b)
+            );
+        }
+    }
+}

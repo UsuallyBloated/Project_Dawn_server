@@ -87,6 +87,10 @@ pub struct Terrain {
     /// Where a rider may fly and land (`flight_map.rs`), read from this
     /// ground and its waters the first time a rider asks.
     flight: std::sync::OnceLock<Arc<FlightMap>>,
+    /// Where a land creature's feet walk on this ground (`routes.rs`), when
+    /// a map made from exactly this ground, what stands on it and its waters
+    /// has been handed to it (`with_routes`); none, otherwise.
+    routes: Option<Arc<super::routes::Routes>>,
 }
 
 /// Where one tick of a player's movement ends (`Terrain::player_step`), and
@@ -158,6 +162,7 @@ impl Terrain {
             obstacles: Arc::new(Obstacles::empty()),
             waters: Arc::new(Waters::empty()),
             flight: std::sync::OnceLock::new(),
+            routes: None,
         })
     }
 
@@ -167,6 +172,8 @@ impl Terrain {
         self.waters = waters;
         // The flight map reads the waters; one read before them is stale.
         self.flight = std::sync::OnceLock::new();
+        // And a route map is a map of the ground with its old waters.
+        self.routes = None;
         self
     }
 
@@ -221,7 +228,25 @@ impl Terrain {
     /// on. `can_see` then looks through them as well as over the hills.
     pub fn with_obstacles(mut self, obstacles: Arc<Obstacles>) -> Self {
         self.obstacles = obstacles;
+        // A route map is a map of the ground with what stood on it before:
+        // it is handed over again, after this, when it still holds
+        // (`with_routes`).
+        self.routes = None;
         self
+    }
+
+    /// The same ground with the map of where a land creature's feet walk on
+    /// it (`routes.rs`). Only a map made from this ground, what stands on it
+    /// and its waters belongs here (`routes::file::for_ground` hands out no
+    /// other); changing either afterwards drops it.
+    pub fn with_routes(mut self, routes: Arc<super::routes::Routes>) -> Self {
+        self.routes = Some(routes);
+        self
+    }
+
+    /// The route map of this ground, where it has one.
+    pub fn routes(&self) -> Option<&super::routes::Routes> {
+        self.routes.as_deref()
     }
 
     /// What stands on this ground.

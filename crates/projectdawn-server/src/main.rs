@@ -50,6 +50,7 @@ async fn run() -> anyhow::Result<()> {
         roamers = %roamers,
         terrain = %world::terrain::compiled().describe(),
         obstacles = %world::obstacles::compiled().describe(),
+        routes = %world::routes::file::describe_compiled(),
         "starting projectdawn-server"
     );
     // The host's minimum client version can only raise the compiled one

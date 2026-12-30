@@ -928,6 +928,28 @@ impl Obstacles {
             && self.segment_gap(i, a, b) < radius - FREE_SLACK
     }
 
+    /// The doors whose leaf, shut, would touch a body of `radius` standing at
+    /// `p` with its feet at `feet` (`leaf_meets`), lowest id first, however
+    /// each stands now. They are found through the grid of what stands near
+    /// `p`, so none is passed over for being far from where it was looked
+    /// for: what the walk over a route map asks of a place, where the making
+    /// looked only at the doors near its tile (`routes::make::places`).
+    pub fn doorways_at(&self, p: P2, feet: f32, radius: f32) -> Vec<u16> {
+        if self.doors.is_empty() || !(p.is_finite() && feet.is_finite() && radius.is_finite()) {
+            return Vec::new();
+        }
+        let mut found: Vec<u16> = self
+            .walk_near(p, radius)
+            .into_iter()
+            .filter(|&i| self.flags[i as usize] & FLAG_DOOR != 0)
+            .filter_map(|i| self.doors.binary_search(&i).ok())
+            .map(|id| id as u16)
+            .filter(|&id| self.leaf_meets(id, p, p, feet, radius))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
     /// Whether a body of `radius` standing at `p` with its feet at `feet` is in
     /// a doorway: the leaf of some door, shut, would touch it there
     /// (`leaf_meets`), whether that door stands open or shut now. Doors are the

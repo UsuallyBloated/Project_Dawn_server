@@ -142,6 +142,27 @@ fn world_clock() -> tokio::time::Interval {
     clock
 }
 
+/// The ground a world stands on: `terrain` with a copy of `obstacles` (not
+/// the shared ones: which doors stand open is the world's own, `obstacles.rs`,
+/// `DoorSwitches`, and every door is shut when a world starts), and with the
+/// route map of it (world/routes.rs: where a land creature's feet walk, made
+/// by the `make_routes` tool and compiled in). The world is handed the map
+/// only when it is a map of this very ground, what stands on it and its
+/// waters; otherwise it runs without one, as every world did before there
+/// was a map, and the second answer says why. No creature reads it yet.
+///
+/// What comes back is the world's ground from here on: nothing after this
+/// changes what stands on it or its waters, which would drop the map
+/// (`Terrain::with_obstacles`); a door opening or shutting does not.
+pub(crate) fn world_ground(
+    terrain: &super::terrain::Terrain,
+    obstacles: &super::obstacles::Obstacles,
+) -> (Arc<super::terrain::Terrain>, Result<String, String>) {
+    let ground = terrain.clone().with_obstacles(Arc::new(obstacles.clone()));
+    let (ground, routes) = super::routes::file::handed(ground);
+    (Arc::new(ground), routes)
+}
+
 pub async fn run(
     cfg: Arc<Config>,
     pool: SqlitePool,
@@ -227,14 +248,15 @@ pub async fn run(
         seas = %terrain.waters().describe_seas(),
         "water"
     );
-    // A copy of the obstacles, not the shared one: which doors stand open is
-    // this world's own (`obstacles.rs`, `DoorSwitches`), and every door is
-    // shut when a world starts.
-    let terrain = Arc::new(
-        (*terrain)
-            .clone()
-            .with_obstacles(Arc::new((*obstacles).clone())),
-    );
+    let (terrain, routes) = world_ground(&terrain, &obstacles);
+    match routes {
+        Ok(routes) => tracing::info!(%routes, "route map"),
+        // A world on a ground of its own (a test's) is owed no map.
+        Err(why) if cfg.terrain.is_none() && cfg.obstacles.is_none() => {
+            tracing::warn!(%why, "no route map: creatures find their way without one");
+        }
+        Err(_) => {}
+    }
     // Wandering wildlife (world/roam.rs): the roam map is the ground an
     // animal may stand on, flooded once from the settlements over this
     // server's own terrain. With `Config::roamers`

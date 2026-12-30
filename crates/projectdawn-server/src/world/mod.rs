@@ -53,6 +53,7 @@ pub mod roam;
 pub mod roam_map;
 #[cfg(test)]
 mod rooms_content;
+pub mod routes;
 mod safe_areas;
 mod songs;
 // `pub` so the persistence layer (`crate::db::load_character`) can read MAX_LEVEL

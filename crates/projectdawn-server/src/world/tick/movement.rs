@@ -1786,6 +1786,72 @@ mod tests {
         assert!(over_the_crest > 3, "{over_the_crest}");
     }
 
+    /// A pyramid whose four sides are faces of 65 degrees; the crests between
+    /// two of them rise at 56. A creature's feet, which never slide, zigzag
+    /// up such a crest step by step (the route map's flood goes down a face
+    /// and never up one, `routes::make`, so it holds no ground they would
+    /// only reach that way). A player's body does not: on a face it has left
+    /// the ground, and down it goes. However a player heads from the foot of
+    /// the crest, turning to and fro across it or not, jumping or not, the
+    /// body comes no higher than a jump, and on foot no higher than one step.
+    #[test]
+    fn nobody_zigzags_up_the_crest_between_two_faces() {
+        let heights: Vec<f32> = (0..=8i32)
+            .flat_map(|iz| {
+                (0..=8i32).map(move |ix| {
+                    let ring = (ix - 4).abs().max((iz - 4).abs()) as f32;
+                    (17.12 - 8.56 * ring).max(0.0)
+                })
+            })
+            .collect();
+        let terrain = Terrain::from_heights(8, 4.0, [0.0; 3], -20.0, heights).unwrap();
+        // The crest from its foot at (8, -8) up to the top at (0, 0).
+        let up = (
+            -std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        );
+        let (mut highest, mut walked) = (0.0f32, 0.0f32);
+        for turn in 0..=18u32 {
+            let angle = (turn as f32 * 5.0).to_radians();
+            for period in [1u32, 2, 3, 5] {
+                for jumps in [0u32, 4, 15] {
+                    for start in 0..8u32 {
+                        let (mut server, mut conn) = walker(0.0);
+                        conn.pos = Vec3f {
+                            x: 8.3 - 0.07 * start as f32,
+                            y: 0.0,
+                            z: -8.3 + 0.05 * start as f32,
+                        };
+                        let mut now = Instant::now();
+                        for n in 0..160u32 {
+                            let side = if (n / period) % 2 == 0 { 1.0 } else { -1.0 };
+                            let (sin, cos) = (angle * side).sin_cos();
+                            let dir = Vec3f {
+                                x: up.0 * cos - up.1 * sin,
+                                y: 0.0,
+                                z: up.0 * sin + up.1 * cos,
+                            };
+                            let jump = jumps > 0 && n % jumps == 0;
+                            (now, _) =
+                                walk_for(&mut server, &mut conn, &terrain, dir, 1, jump, now);
+                            highest = highest.max(conn.pos.y);
+                            if jumps == 0 {
+                                walked = walked.max(conn.pos.y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // On foot it takes the one step that ends just over the crest, a
+        // hand higher than it began, and is off the ground in the next tick.
+        assert!(
+            (0.05..0.5).contains(&walked),
+            "on foot a body came {walked} m up the crest"
+        );
+        assert!(highest < 1.3, "a body got {highest} m up the crest");
+    }
+
     /// The walk soak's find of 2026-12-10: a body jumping upstream, toward a
     /// river's rising surface, under a solid whose underside stops its head
     /// below the water's floating height, is afloat there. (Its rise had

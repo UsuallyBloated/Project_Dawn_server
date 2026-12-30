@@ -3039,13 +3039,20 @@ struct Went {
     door: Option<u16>,
 }
 
+/// How near the point they were sent to a step of `feet_step` ends, metres,
+/// to have come to it. Every step the route map is flooded by is asked this,
+/// so it is one of the numbers the map's file is fingerprinted by
+/// (`routes/file.rs`). It is never the bound today: a lattice step that
+/// nothing turned is taken in three pieces at the most, each within
+/// `DEFLECT_EPS` (a tenth of a millimetre) of where it aimed.
+pub(crate) const STEP_ENDS_WITHIN: f32 = 1e-3;
+
 /// One step of a land creature's own feet from `from` to `to`, a shut door
 /// wall to them: where they stand after it, when they take it clean (nothing
 /// turned them or held them, no door asked for) and it ends over `to`. What
 /// the soaks and the tests hold the making of room to (every step of it is
-/// one a creature's feet take, and take back), and what the route trial
-/// floods the town by.
-#[cfg(any(test, feature = "fuzzing"))]
+/// one a creature's feet take, and take back), and what the route map is
+/// flooded by (`routes/make.rs`).
 pub(crate) fn feet_step(
     terrain: &crate::world::terrain::Terrain,
     from: Vec3f,
@@ -3060,7 +3067,7 @@ pub(crate) fn feet_step(
     };
     let went = feet.step_to(terrain, to, from.xz_distance_to(to));
     let clean = went.stride == Stride::Clear && !went.met && went.door.is_none();
-    (clean && feet.at.xz_distance_to(to) < 1e-3).then_some(feet.at)
+    (clean && feet.at.xz_distance_to(to) < STEP_ENDS_WITHIN).then_some(feet.at)
 }
 
 impl Feet {

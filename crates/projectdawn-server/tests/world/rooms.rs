@@ -64,20 +64,21 @@ async fn what_happens_upstairs_stays_upstairs() {
         other => panic!("no bag: {other:?}"),
     }
 
-    // Three steps across the room, then out of the world and back.
+    // A few steps across the room, until the server says it has gone half a
+    // metre (of three by the clock a busy machine takes two in one tick),
+    // then out of the world and back.
     let mut seq = 1;
-    hold_direction(
-        &mut a,
-        &mut seq,
-        char_id,
-        Vec3 {
-            x: 1.0,
-            y: 0.0,
-            z: 0.0,
-        },
-        3,
-    )
-    .await;
+    let east = Vec3 {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    for _ in 0..20 {
+        let seen = hold_direction(&mut a, &mut seq, char_id, east, 1).await;
+        if seen.iter().any(|at| at.x > stood.x + 0.5) {
+            break;
+        }
+    }
     let left_at = own_position_now(&mut a, char_id).await;
     assert!(
         on_that_floor(left_at) && left_at.x > stood.x + 0.5,

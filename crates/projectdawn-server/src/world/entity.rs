@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub(crate) mod assist;
+pub(crate) mod route;
 #[cfg(test)]
 mod route_trial;
 pub(crate) mod spread;
@@ -374,6 +375,10 @@ pub struct Entity {
     /// and when it next looks for room (`spread.rs`). Nothing here is read by
     /// what judges whether it can get to its target.
     pub spread: spread::Spread,
+
+    /// Its dealings with the route map: the route it is on, the question it
+    /// has for the map, the last answer (entity/route.rs).
+    pub route: route::Routed,
 }
 
 /// How a mob's or pet's step went (`Entity::step_on`).
@@ -473,8 +478,10 @@ pub struct AiEvents {
     /// Filled when the entity's Attack state fired a melee swing this
     /// tick.
     pub hit: Option<HitIntent>,
-    /// The mob reached home from a leash this tick and healed to full: its
-    /// HP is told to every player, or their bars keep the HP it left with.
+    /// The mob reached home from a leash this tick and healed to full, or
+    /// was held on its routes so long that it is whole again where it walks
+    /// (`route::HEALS_AFTER`): its HP is told to every player, or their bars
+    /// keep the HP it left with.
     pub healed_home: bool,
 }
 
@@ -556,6 +563,7 @@ impl Entity {
             came_through: false,
             roam: None,
             spread: spread::Spread::default(),
+            route: route::Routed::default(),
         };
         // Single choke point for both spawn paths (camp spawner and dev
         // spawn), so a named mob is scaled exactly once no matter how it
@@ -635,6 +643,7 @@ impl Entity {
             came_through: false,
             roam: None,
             spread: spread::Spread::default(),
+            route: route::Routed::default(),
         }
     }
 
@@ -919,6 +928,7 @@ impl Entity {
         self.detour = None;
         self.held_at_door = None;
         self.spread.stop();
+        self.route.stop();
     }
 
     /// Nothing holds this entity: the clock, what it used of its second, where
@@ -940,6 +950,7 @@ impl Entity {
         self.clean_since = None;
         self.cut_off = false;
         self.look = None;
+        self.route.let_go();
     }
 
     /// What a shut door is to this entity's steps toward somebody at `goal`:
@@ -1103,8 +1114,9 @@ impl Entity {
         // the first of them, with no need of a bump first: a mob trailing a
         // target who paces a bridge or circles a roof is never straight under
         // it and never bumps anything (2026-12-22: open to every blow from
-        // above for as long as the target kept walking).
-        let under_it = self.under_its_perch(terrain, goal);
+        // above for as long as the target kept walking). And the other way
+        // up, on a floor over its target's head (`over_their_head`).
+        let under_it = self.under_its_perch(terrain, goal) || self.over_their_head(terrain, goal);
         // Held, and cut off from its target: no step gets on with reaching
         // it, however freely it is taken. A mob circling a crate swings wide
         // at each corner and runs back in for up to a second without a step
@@ -1469,12 +1481,15 @@ impl Entity {
     /// How its own walk to somebody at `goal` ends: as it last saw, where that
     /// is still good.
     fn look_at(&self, terrain: &crate::world::terrain::Terrain, goal: Vec3f) -> Look {
+        let (doors, pace) = (terrain.obstacles().door_moves(), self.pace());
         self.look
-            .filter(|look| look.good_for(goal))
+            .filter(|look| look.good_for(goal, doors, pace))
             .unwrap_or_else(|| Look {
                 to: goal,
                 ends: self.own_walk(terrain, goal, self.feet_in_its_head(goal), None),
                 ticks: 0,
+                doors,
+                pace,
             })
     }
 
@@ -1495,6 +1510,26 @@ impl Entity {
         (self.shuns, self.through, self.came_through) = (None, None, false);
         let _ = self.step_on(terrain, goal, step);
         self.pos
+    }
+
+    /// What its walk goes by besides where it stands: the way it has set off
+    /// along something, the doorway it is making for, the doors that are wall
+    /// to it, and its pace. For the soaks, which send another the same way
+    /// (`set_off_as`).
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn on_its_way(&self) -> OnItsWay {
+        OnItsWay {
+            detour: self.detour,
+            through: self.through,
+            shuns: self.shuns,
+            pace: self.pace(),
+        }
+    }
+
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn set_off_as(&mut self, way: OnItsWay) {
+        (self.detour, self.through, self.shuns) = (way.detour, way.through, way.shuns);
+        self.mob.speed = way.pace;
     }
 
     /// Whether a door that is wall to its steps toward somebody at `goal`
@@ -1572,8 +1607,9 @@ impl Entity {
     /// after them; the same review.)
     fn turn_to(&mut self, goal: Option<EntityId>, dist: f32, kept: bool, now: Instant) {
         // The way round something is the way to one place, and so is what it
-        // sees of that.
+        // sees of that; and a route leads to whoever it was asked for.
         (self.detour, self.look) = (None, None);
+        self.route.stop();
         if !kept {
             self.put_clock_aside(now);
             return;
@@ -2052,6 +2088,10 @@ impl Entity {
                 EnemyState::Dead => {}
             }
         }
+        // Healed on its route (`route::HEALS_AFTER`): told as a heal at home is.
+        if self.route.take_healed() {
+            events.healed_home = true;
+        }
         if self.target != prev_target {
             events.target_changed = Some(self.target);
         }
@@ -2280,12 +2320,21 @@ impl Entity {
             self.held_still(target_id, Some(target_pos), targets, now, terrain);
             return;
         }
+        // On a route over the map (entity/route.rs): the steps of it that it
+        // has the pace for, held all the way.
+        if self.on_route(target_id, target_pos, targets, dt, now, terrain) {
+            return;
+        }
         let step = self.pace() * dt;
         self.face_toward(target_pos);
         let stride = self.step_on(terrain, target_pos, step);
         let dist = self.pos.distance_to(target_pos);
         if self.stuck_too_long(stride, Some(target_id), dist, now) {
             self.give_up_on(target_id, targets, now, terrain);
+        } else if stride == Stride::Held {
+            // Held, and perhaps with no way of its own: the map is asked for
+            // one (answered after this tick's sweep; held meanwhile).
+            self.wants_route(terrain, target_id, target_pos, now);
         }
     }
 
@@ -2335,9 +2384,11 @@ impl Entity {
         now: Instant,
         terrain: &crate::world::terrain::Terrain,
     ) {
-        // (Under what its target stands on it is held as it is, as a walking
-        // one is.)
-        let under_it = at.is_some_and(|at| self.under_its_perch(terrain, at));
+        // (Under what its target stands on, or on a floor over them, it is held
+        // as it is, as a walking one is.)
+        let under_it = at.is_some_and(|at| {
+            self.under_its_perch(terrain, at) || self.over_their_head(terrain, at)
+        });
         if !under_it && !self.held_lately() {
             return;
         }
@@ -2345,6 +2396,11 @@ impl Entity {
             // What was used stays used through it.
             carry.aside = now;
         }
+        // And standing is not running free: the second of that which lets go
+        // of it begins again when it runs again. (It ran on through a root,
+        // and one step before it and one after were a new second of
+        // everybody's blows; the way-round soak, 2026-12-29.)
+        self.clean_since = None;
         let Some(at) = at else {
             // Nobody to ask about: as it was.
             if let Some(c) = self.stuck.as_mut().filter(|_| self.cut_off) {
@@ -2352,7 +2408,14 @@ impl Entity {
             }
             return;
         };
-        self.cut_off = under_it || self.cut_off_from(terrain, at) || self.way_shut(terrain, at);
+        // (One on a route is there because no walk of its own gets it to them,
+        // the ground between them heeded whether or not that has stopped it
+        // yet: rooted in the middle of its way round a pond it is as held as
+        // it was, until its own walk would get it there.)
+        self.cut_off = under_it
+            || self.cut_off_from(terrain, at)
+            || self.way_shut(terrain, at)
+            || self.route.leads_it_to(target_id) && self.kept_from(terrain, at);
         if !self.cut_off {
             self.put_clock_aside(now);
             return;
@@ -2391,6 +2454,26 @@ impl Entity {
             && obstacles
                 .ceiling(P2::of(self.pos), BODY_RADIUS, self.pos.y + BODY_HEIGHT)
                 .is_some_and(|underside| underside < perch)
+    }
+
+    /// The other way up: whether the floor this entity is on is over
+    /// the head of somebody at `goal`, out of its reach (a bridge they
+    /// have gone under, the room below the one it is in), and its own walk
+    /// ends up there. Its steps along such a floor are as free as any and stop
+    /// at nothing, so nothing else would ask; one whose target walked to and
+    /// fro underneath followed them overhead, open to everybody else's blows
+    /// for as long as they kept it up (the way-round soak, 2026-12-29).
+    ///
+    /// One that walks off the edge and in after them, or down a stair that
+    /// lies on its way, gets there, and is not held.
+    fn over_their_head(&mut self, terrain: &crate::world::terrain::Terrain, goal: Vec3f) -> bool {
+        // (A level chase, which nearly every chase is, looks nothing up.)
+        self.pos.y - goal.y > self.melee_range()
+            && terrain
+                .obstacles()
+                .ceiling(P2::of(goal), BODY_RADIUS, goal.y + BODY_HEIGHT)
+                .is_some_and(|underside| underside < self.pos.y)
+            && self.way_shut(terrain, goal)
     }
 
     /// Whether this entity is cut off from `goal`: no straight walk from
@@ -2839,6 +2922,16 @@ impl Entity {
     }
 }
 
+/// What a creature's walk goes by (`Entity::on_its_way`).
+#[cfg(any(test, feature = "fuzzing"))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OnItsWay {
+    detour: Option<(f32, f32)>,
+    through: Option<(Through, Vec3f)>,
+    shuns: Option<(ShutDoors, Vec3f)>,
+    pace: f32,
+}
+
 /// How a mob's own walk ends (`Entity::own_walk`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Walk {
@@ -2854,26 +2947,34 @@ pub enum Walk {
 }
 
 /// What a mob saw of its own walk to somebody (`Entity::own_walk`): where they
-/// were, how it ends, and the ticks since.
+/// were, how it ends, the ticks since, how the doors stood
+/// (`Obstacles::door_moves`), and at what pace it walks.
 ///
 /// Of somebody who stays where they are it is good for a while: the mob walks
 /// as it saw itself walk. That it does not get there is good for a few ticks
 /// more of somebody who moves; that it does is good for none. (It was, and
 /// whoever came out into the open for a tick and was gone again had as many
-/// more ticks of blows for it, each time; the keep-away soak, 2026-12-23.)
+/// more ticks of blows for it, each time; the keep-away soak, 2026-12-23.) And
+/// once a door has moved, or it is snared or no longer snared, it is good for
+/// nobody: a door shut again was still open to it for two seconds, and a walk
+/// that comes in at a door at half its pace may miss it at the whole of it
+/// (the way-round soak, 2026-12-29).
 #[derive(Debug, Clone, Copy)]
 pub struct Look {
     to: Vec3f,
     ends: Walk,
     ticks: u8,
+    doors: u32,
+    pace: f32,
 }
 
 impl Look {
-    fn good_for(&self, goal: Vec3f) -> bool {
+    fn good_for(&self, goal: Vec3f, doors: u32, pace: f32) -> bool {
         const MOVED: u8 = 8;
         const STANDING: u8 = 40;
-        self.ticks < MOVED && self.ends != Walk::There
-            || self.ticks < STANDING && self.to.distance_to(goal) < 1e-3
+        (self.doors, self.pace) == (doors, pace)
+            && (self.ticks < MOVED && self.ends != Walk::There
+                || self.ticks < STANDING && self.to.distance_to(goal) < 1e-3)
     }
 }
 
@@ -3068,6 +3169,38 @@ pub(crate) fn feet_step(
     let went = feet.step_to(terrain, to, from.xz_distance_to(to));
     let clean = went.stride == Stride::Clear && !went.met && went.door.is_none();
     (clean && feet.at.xz_distance_to(to) < STEP_ENDS_WITHIN).then_some(feet.at)
+}
+
+/// The shut door a step from `from` toward `to` is refused at: the one a
+/// body meets within its own width ahead that way, which is how the feet
+/// themselves name the door they stand at (`Feet::step_to`). `None` where no
+/// shut door is that near: something else refused the step.
+///
+/// What a creature on a route asks to have opened (`entity/route.rs`). Its
+/// steps there are lattice steps, a fifth of a metre: the first that meets a
+/// shut leaf is only cut short by it (a glance, and the feet ask for a door
+/// when they are held), and a leaf a hair off a row of the lattice refuses a
+/// step onto a place the map does not count as in the doorway
+/// (`Obstacles::leaf_meets` allows a body `FREE_SLACK`). So the door is asked
+/// for by where it is, and not by how the step went or what the map's block
+/// names.
+pub(crate) fn feet_door(
+    terrain: &crate::world::terrain::Terrain,
+    from: Vec3f,
+    to: Vec3f,
+) -> Option<u16> {
+    let (a, b) = (P2::of(from), P2::of(to));
+    let want = a.dist_to(b);
+    if !(want > 0.0) {
+        return None;
+    }
+    let ahead = P2::new(
+        a.x + (b.x - a.x) / want * BODY_RADIUS,
+        a.z + (b.z - a.z) / want * BODY_RADIUS,
+    );
+    terrain
+        .obstacles()
+        .shut_door_between(a, ahead, BODY_RADIUS, Span::on_foot(from.y))
 }
 
 impl Feet {
@@ -4549,6 +4682,31 @@ mod tests {
         (e, asked)
     }
 
+    /// The door a step is refused by is the one before the feet, and not
+    /// another as near behind them or beside.
+    #[test]
+    fn the_door_asked_for_is_the_one_before_its_feet() {
+        use crate::world::obstacles::Prism;
+        // Two doors 1.4 m apart, and a body between them.
+        let t = ground_with(&[
+            Prism::door(-0.9, -0.6, -0.7, 0.6, 0.0, 2.3),
+            Prism::door(0.7, -0.6, 0.9, 0.6, 0.0, 2.3),
+        ]);
+        let at = |x: f32, z: f32| Vec3f { x, y: 0.0, z };
+        for (from, to, door) in [
+            (at(0.29, 0.0), at(0.49, 0.0), Some(1)),
+            (at(-0.29, 0.0), at(-0.49, 0.0), Some(0)),
+            (at(0.29, 0.0), at(0.09, 0.0), None),
+            (at(-0.29, 0.0), at(-0.09, 0.0), None),
+            (at(0.0, 0.0), at(0.0, 0.2), None),
+            (at(0.29, 0.0), at(0.29, 0.0), None),
+        ] {
+            assert_eq!(feet_door(&t, from, to), door, "{from:?} to {to:?}");
+        }
+        t.obstacles().set_open(1, true);
+        assert_eq!(feet_door(&t, at(0.29, 0.0), at(0.49, 0.0)), None);
+    }
+
     /// The user's rule of 2026-12-22: humanoids and the undead open a shut door
     /// in their way, animals do not. The one runs in and fights; the other is
     /// held at the door as at any wall, takes no damage after its first second
@@ -4580,6 +4738,73 @@ mod tests {
         t.obstacles().set_open(0, true);
         let (e, _) = chase_into_the_house(&t, "wildlife", on_plate(-8.0, 0.0), inside, 9.0);
         assert_eq!(e.state, EnemyState::Attack, "{:?}", e.pos);
+    }
+
+    /// Somebody in the house who has the door open for a moment now and then
+    /// has no more than those moments of the wolf outside: what it saw through
+    /// the open door is not so once the door is shut. (It went by it for two
+    /// seconds, in which every blow landed, and a door opened until it stopped
+    /// evading, and shut again, kept it open to everybody for good; the
+    /// way-round soak, 2026-12-29.)
+    #[test]
+    fn a_door_opened_for_a_moment_is_worth_that_moment() {
+        let player: EntityId = 1;
+        let t = house_with_a_door();
+        let start = Instant::now();
+        let mut e = chaser(on_plate(-0.8, 0.0), player, start);
+        e.mob.faction = Some("wildlife".into());
+        let targets = vec![(player, on_plate(9.0, 0.0))];
+        let (mut now, mut open, mut opened, mut held) = (start, 0, 0, false);
+        for tick in 0..400 {
+            now += Duration::from_millis(50);
+            // Held at the door, and rooted before it, facing it.
+            if tick == 5 {
+                (e.pos, e.detour) = (on_plate(-0.6, 0.0), None);
+                e.apply_cc(ActiveCc {
+                    kind: CcKind::Root,
+                    remaining: 60.0,
+                });
+            }
+            // Open while it evades, and shut the moment it does not.
+            let opens = tick > 40 && e.is_evading(now);
+            opened += usize::from(t.obstacles().set_open(0, opens) && opens);
+            let _ = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+            if e.state != EnemyState::Chase {
+                break;
+            }
+            // (From when the door first held it.)
+            held |= e.stuck.is_some();
+            open += usize::from(held && !opens && !e.is_evading(now));
+        }
+        assert!(opened > 3, "the door was opened {opened} times");
+        assert!(
+            open <= GRACE_TICKS,
+            "open for {open} ticks with the door shut, in {opened} openings"
+        );
+    }
+
+    /// And what it saw of its walk at one pace is not what it does at another:
+    /// snared, or let go of, it looks again.
+    #[test]
+    fn what_it_saw_of_its_walk_is_so_at_that_pace_alone() {
+        let player: EntityId = 1;
+        let t = house_with_a_door();
+        let mut e = chaser(on_plate(-3.0, 0.0), player, Instant::now());
+        let at = on_plate(9.0, 0.0);
+        let asked = |e: &mut Entity| {
+            let _ = e.way_shut(&t, at);
+            e.look.map(|look| look.ticks)
+        };
+        assert_eq!(asked(&mut e), Some(1));
+        assert_eq!(asked(&mut e), Some(2), "of somebody who stays it is good");
+        e.apply_cc(ActiveCc {
+            kind: CcKind::Snare { factor_pct: 50 },
+            remaining: 5.0,
+        });
+        assert_eq!(asked(&mut e), Some(1), "snared, it looks again");
+        assert_eq!(asked(&mut e), Some(2));
+        e.active_cc.clear();
+        assert_eq!(asked(&mut e), Some(1), "and when it is let go of");
     }
 
     /// A wide door met at a slant: its leaf turns the step aside and stops nothing,
@@ -7885,6 +8110,56 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// The other way up: a mob on a deck whose target is on the ground
+    /// underneath is over them wherever it walks up there, and strikes at
+    /// nobody through a floor. Whatever they do down there, it has its one
+    /// second, evades, and goes home in its time.
+    #[test]
+    fn a_target_pacing_under_a_deck_is_no_progress_for_the_mob_on_it() {
+        let limit = crate::world::MOB_STUCK_SECS + 0.5;
+        let mut wrong = Vec::new();
+        let half = (12.0f32, 3.0f32);
+        let t = deck_over(half.0, half.1);
+        for speed in [2.5f32, 4.0, 5.0, 6.5] {
+            for (what, reach) in [
+                ("end to end", 10.0f32),
+                ("a few paces", 2.0),
+                ("not at all", 0.0),
+            ] {
+                let ann: EntityId = 1;
+                let start = Instant::now();
+                let mut e = chaser(on_deck(6.0, 0.5), ann, start);
+                e.mob.speed = speed;
+                let (mut x, mut dir) = (-reach.min(1.0), 1.0f32);
+                let (mut now, mut open) = (start, 0);
+                while e.state == EnemyState::Chase && now < start + Duration::from_secs(60) {
+                    now += Duration::from_millis(50);
+                    if reach > 0.0 {
+                        x += dir * 0.25;
+                        if x.abs() >= reach {
+                            dir = -dir;
+                        }
+                    }
+                    let targets = vec![(ann, on_plate(x, 0.0))];
+                    let _ = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+                    assert!(
+                        e.state != EnemyState::Attack || (e.pos.y - DECK).abs() > 0.01,
+                        "{speed} m/s: it struck through a deck"
+                    );
+                    open += usize::from(e.state == EnemyState::Chase && !e.is_evading(now));
+                }
+                let secs = now.duration_since(start).as_secs_f32();
+                if open > GRACE_TICKS || e.state != EnemyState::Leash || secs > limit {
+                    wrong.push(format!(
+                        "pacing {what} under it, mob at {speed} m/s: open {open} ticks, {:?} at {:?} after {secs:.1} s",
+                        e.state, e.pos
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// A mob rooted under a deck, with nothing having stopped a step of its
     /// yet, is held there from the tick its target is up on that deck, as a
     /// walking one is: it has its second, evades, and gives up in its time.
@@ -7921,6 +8196,53 @@ mod tests {
             took <= crate::world::MOB_STUCK_SECS + 0.2,
             "it gave up {took} s after the root"
         );
+    }
+
+    /// A second of running free lets go of a mob, and a second of standing
+    /// rooted or stunned between two steps of that is none.
+    #[test]
+    fn standing_still_is_no_run_at_anybody() {
+        let player: EntityId = 1;
+        for kind in [CcKind::Root, CcKind::Stun, CcKind::Mez] {
+            let t = house_with_a_door();
+            let start = Instant::now();
+            let mut e = chaser(on_plate(-0.8, 0.0), player, start);
+            e.mob.faction = Some("wildlife".into());
+            let (inside, outside) = (on_plate(9.0, 0.0), on_plate(-20.0, 0.0));
+            let mut now = start;
+            let mut tick = |e: &mut Entity, at: Vec3f| {
+                now += Duration::from_millis(50);
+                let _ = e.tick_ai(&[(player, at)], &[], &[], 0.05, now, &t);
+                e.grace_used(now)
+            };
+            // Held at the door for its second and more.
+            for _ in 0..30 {
+                tick(&mut e, inside);
+            }
+            assert_eq!(tick(&mut e, inside), crate::world::EVADE_GRACE_SECS);
+            // They are out in the open: a step or two at them, two seconds
+            // of standing, and a step or two more.
+            for _ in 0..3 {
+                tick(&mut e, outside);
+            }
+            e.apply_cc(ActiveCc {
+                kind,
+                remaining: 60.0,
+            });
+            for _ in 0..40 {
+                tick(&mut e, outside);
+            }
+            e.active_cc.clear();
+            for _ in 0..3 {
+                let used = tick(&mut e, outside);
+                assert_eq!(used, crate::world::EVADE_GRACE_SECS, "after {kind:?}");
+            }
+            // And a second of running is one.
+            for _ in 0..21 {
+                tick(&mut e, outside);
+            }
+            assert_eq!(tick(&mut e, outside), 0.0, "{kind:?}");
+        }
     }
 
     /// Two on one bridge have one second between them, as two on one rock
@@ -8052,6 +8374,24 @@ mod tests {
             assert!((e.pos.y - DECK).abs() < 0.01, "off the deck at {:?}", e.pos);
         }
         assert_eq!(e.state, EnemyState::Attack, "it walks the deck and strikes");
+
+        // Its target is under a deck, and it is on another, higher one: it
+        // walks off its own and in after them.
+        let deck = |x0: f32, x1: f32, top: f32| {
+            let mut deck = Prism::rect(x0, -3.0, x1, 3.0, top - 0.4, top);
+            deck.flags = FLAG_WALK | FLAG_SIGHT | FLAG_STAND;
+            deck
+        };
+        let t = ground_with(&[deck(4.0, 12.0, DECK), deck(-8.0, -2.0, DECK - 0.4)]);
+        let targets = vec![(ann, on_plate(-5.0, 0.0))];
+        let mut e = chaser(on_deck(10.0, 0.0), ann, start);
+        let mut now = start;
+        while e.state == EnemyState::Chase && now < start + Duration::from_secs(60) {
+            now += Duration::from_millis(50);
+            let _ = e.tick_ai(&targets, &[], &[], 0.05, now, &t);
+            assert!(e.stuck.is_none(), "held on another deck at {:?}", e.pos);
+        }
+        assert_eq!(e.state, EnemyState::Attack, "it goes in after them");
 
         // Its target stands on the far bank of deep water with a bridge
         // over it, and a post stood in its way to the bridge: held by the

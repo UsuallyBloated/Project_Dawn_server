@@ -431,6 +431,7 @@ fn held_by(e: &Entity) -> String {
             (e.shuns, e.through, e.came_through, e.target_at),
             (e.target, e.state, e.last_attack_at, e.state_entered_at),
             (e.hp.to_bits(), threat, e.spawn_pos, e.yaw.is_finite()),
+            &e.route,
         )
     )
 }

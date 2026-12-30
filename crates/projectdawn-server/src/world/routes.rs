@@ -29,6 +29,7 @@ pub mod file;
 pub mod make;
 #[cfg(test)]
 mod proofs;
+pub mod search;
 
 use super::connection::Vec3f;
 use super::obstacles::{P2, STEP_UP};
@@ -310,7 +311,7 @@ impl Way {
 }
 
 /// The whole map: the blocks, tile by tile, and the ways out of each.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Routes {
     blocks: Vec<Block>,
     /// Where each block's ways out begin in `ways`; one more entry than
@@ -320,6 +321,14 @@ pub struct Routes {
     /// Each tile that has blocks, in order, with its first block and how
     /// many it has.
     tiles: Vec<((i16, i16), u32, u32)>,
+}
+
+/// What it holds, in a line: a map of the zone printed whole is megabytes, and
+/// a ground that holds one is printed wherever a test of a creature fails.
+impl std::fmt::Debug for Routes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Routes({})", self.describe())
+    }
 }
 
 impl Routes {
@@ -380,6 +389,22 @@ impl Routes {
             (Some(&a), Some(&b)) => &self.ways[a as usize..b as usize],
             _ => &[],
         }
+    }
+
+    /// The ways out of block `i`, with the number of the first among all the
+    /// map's ways out (`way`): a way out's number is its place in that one
+    /// list, the blocks' ways following one another in the blocks' order.
+    pub fn ways_of(&self, i: u32) -> (u32, &[Way]) {
+        let i = i as usize;
+        match (self.first_way.get(i), self.first_way.get(i + 1)) {
+            (Some(&a), Some(&b)) => (a, &self.ways[a as usize..b as usize]),
+            _ => (0, &[]),
+        }
+    }
+
+    /// The way out with the number `id` (`ways_of`).
+    pub fn way(&self, id: u32) -> Option<&Way> {
+        self.ways.get(id as usize)
     }
 
     /// The blocks of tile `tile`, with the index of the first.

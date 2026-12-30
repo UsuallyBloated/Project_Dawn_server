@@ -10,8 +10,9 @@
 //! there and how much of the way it cannot be hit.
 use super::mobs::template;
 use super::*;
-use crate::world::entity::{EnemyState, Entity};
+use crate::world::entity::{route, EnemyState, Entity};
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use std::collections::HashMap;
 
 /// What the people a mob is set on do.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -43,6 +44,8 @@ struct Sum {
     /// share of the others alone says nothing about.
     lost_in_sight: u64,
     lost_evading: u64,
+    /// The chases it was on a route in.
+    routed: u32,
 }
 
 impl Sum {
@@ -61,6 +64,7 @@ impl Sum {
     fn add(&mut self, c: Chase) {
         self.chases += 1;
         self.gave_up += u32::from(c.gave_up);
+        self.routed += u32::from(c.on_route > 0);
         if c.there {
             self.reached += 1;
             self.ticks += u64::from(c.ticks);
@@ -81,6 +85,8 @@ struct Chase {
     ticks: u32,
     in_sight: u64,
     evading: u64,
+    /// The ticks it was on a route in.
+    on_route: u64,
 }
 
 /// A mob at `from`, `speed` metres a second, after `people` (one of them, or
@@ -102,12 +108,17 @@ fn chase(
     }
     mob.target = Some(1);
     mob.transition(EnemyState::Chase, start);
+    let id = mob.id;
+    let mut mobs = HashMap::from([(id, mob)]);
     let mut c = Chase::default();
     let mut heading = (people[0].z - from.z).atan2(people[0].x - from.x);
     let mut turn_in = 0u32;
     for tick in 0..1_200u32 {
         let now = start + TICK_DT * (tick + 1);
         let busy = tick < BUSY;
+        let Some(mob) = mobs.get_mut(&id) else {
+            return c;
+        };
         if act == Act::Runs && busy {
             let her = &mut at[0].1;
             if tick % 20 == 0 {
@@ -148,11 +159,15 @@ fn chase(
                 return c;
             }
         }
+        c.on_route += u64::from(mob.route.is_on());
         let after = at.iter().find(|p| mob.target == Some(p.0));
         if after.is_some_and(|p| terrain.can_see(mob.pos, p.1)) {
             c.in_sight += 1;
             c.evading += u64::from(mob.is_evading(now));
         }
+        // The tick's answers, where the ground has a route map (none, and
+        // nothing asked, where it has not).
+        route::answer_all(&mut mobs, &at, terrain, now);
     }
     c
 }
@@ -167,11 +182,37 @@ fn chase(
 /// `PD_ZONE_CHASES=4000 cargo test --release a_mob_that_can_walk -- --nocapture`.
 #[test]
 fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
-    let terrain = crate::world::terrain::compiled()
+    let sums = chases(&zone());
+    assert!(sums.iter().flatten().all(|s| s.routed == 0), "{sums:?}");
+    open_on_the_way(&sums);
+}
+
+/// And so it is with the zone's own route map, as a running server has it: a
+/// route is for one that its own walk does not get there, and it gets to no
+/// fewer for having one. More on request, as above (`with_the_zones_map`).
+#[test]
+fn a_mob_that_can_walk_to_somebody_is_open_on_the_way_with_the_zones_map() {
+    let (terrain, handed) = crate::world::routes::file::handed(zone());
+    assert!(terrain.routes().is_some(), "{handed:?}");
+    let sums = chases(&terrain);
+    assert!(sums.iter().flatten().any(|s| s.routed > 0), "{sums:?}");
+    open_on_the_way(&sums);
+}
+
+/// The zone's own ground, with everything that stands on it.
+fn zone() -> Terrain {
+    crate::world::terrain::compiled()
         .clone()
-        .with_obstacles(crate::world::obstacles::compiled().clone());
+        .with_obstacles(crate::world::obstacles::compiled().clone())
+}
+
+/// Each of `ACTS` in the open and among solids.
+const ACTS: [Act; 3] = [Act::Stands, Act::Runs, Act::TakeTurns];
+
+/// The chases, and how they went.
+fn chases(terrain: &Terrain) -> [[Sum; 2]; 3] {
     let map =
-        crate::world::roam_map::RoamMap::build_from(&terrain, &crate::world::roam::SETTLEMENTS);
+        crate::world::roam_map::RoamMap::build_from(terrain, &crate::world::roam::SETTLEMENTS);
     let mut rng = StdRng::seed_from_u64(20261222);
     let on = |x: f32, z: f32| Vec3f {
         x,
@@ -191,8 +232,6 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .map_or(400, |asked| asked.max(400));
-    // Each of `ACTS` in the open and among solids.
-    const ACTS: [Act; 3] = [Act::Stands, Act::Runs, Act::TakeTurns];
     let mut sums: [[Sum; 2]; 3] = Default::default();
     let mut done = 0;
     while done < pairs {
@@ -212,9 +251,9 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
         done += 1;
         let (from, her) = (on(x, z), on(px, pz));
         let run = |people: &[Vec3f], act: Act, dice: &mut StdRng| {
-            chase(&terrain, &ok, from, speed, people, act, dice)
+            chase(terrain, &ok, from, speed, people, act, dice)
         };
-        let among = usize::from(among_solids(&terrain, (x + px) * 0.5, (z + pz) * 0.5));
+        let among = usize::from(among_solids(terrain, (x + px) * 0.5, (z + pz) * 0.5));
         let mut dice = StdRng::seed_from_u64(seed);
         let to_her = run(&[her], Act::Stands, &mut dice);
         sums[0][among].add(to_her);
@@ -232,7 +271,7 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
         if let Some(him) = him.filter(|_| to_her.there) {
             if run(&[him], Act::Stands, &mut dice).there {
                 let among = among.max(usize::from(among_solids(
-                    &terrain,
+                    terrain,
                     (x + him.x) * 0.5,
                     (z + him.z) * 0.5,
                 )));
@@ -244,17 +283,24 @@ fn a_mob_that_can_walk_to_somebody_is_open_on_the_way() {
         for (place, s) in ["in the open", "among solids"].iter().zip(two) {
             println!(
                 "{act:?}, {place}: {} chases, it got there in {:.1}%, gave up {:.1}%; evading \
-                 {:.2}% of the ticks in sight of those ({:.2}% of the others), {:.1} s on the way",
+                 {:.2}% of the ticks in sight of those ({:.2}% of the others), {:.1} s on the way, \
+                 on a route in {}",
                 s.chases,
                 100.0 * s.reached_share(),
                 100.0 * f64::from(s.gave_up) / f64::from(s.chases.max(1)),
                 100.0 * s.evading_share(),
                 100.0 * s.lost_evading_share(),
                 s.ticks as f64 * 0.05 / f64::from(s.reached.max(1)),
+                s.routed,
             );
         }
     }
-    let [[open, among], [open_running, among_running], [open_turns, among_turns]] = &sums;
+    sums
+}
+
+/// What the evade rule asks of them (above).
+fn open_on_the_way(sums: &[[Sum; 2]; 3]) {
+    let [[open, among], [open_running, among_running], [open_turns, among_turns]] = sums;
     assert!(
         open.chases > 150
             && among.chases > 60

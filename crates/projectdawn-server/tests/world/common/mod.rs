@@ -146,6 +146,35 @@ pub async fn start_with_roamers(
     .await
 }
 
+/// A server on the flat plate at the floor with `obstacles` standing on it,
+/// and a route map of the ground between the corners `lo` and `hi` (x and z,
+/// metres): made here as the `make_routes` tool makes the zone's, begun
+/// everywhere. Outside those tiles a creature finds its way without a map.
+/// Fizzles off, as `start_both`.
+pub async fn start_with_obstacles_and_routes(
+    obstacles: projectdawn_server::world::obstacles::Obstacles,
+    lo: (f32, f32),
+    hi: (f32, f32),
+) -> Harness {
+    use projectdawn_server::world::obstacles::P2;
+    use projectdawn_server::world::routes::make;
+    let obstacles = Arc::new(obstacles);
+    let ground = floor_plate().with_obstacles(Arc::clone(&obstacles));
+    let window = Some((P2::new(lo.0, lo.1), P2::new(hi.0, hi.1)));
+    let (routes, _) = make::make(&ground, &|_, _| true, window, 2, &|_| {});
+    assert!(routes.block_count() > 0, "a map of the test's ground");
+    start_with_routes(
+        false,
+        None,
+        Some(Arc::new(floor_plate())),
+        None,
+        Some(obstacles),
+        None,
+        Some(Arc::new(routes)),
+    )
+    .await
+}
+
 async fn start_with(
     fizzles: bool,
     panic_probe: Option<String>,
@@ -153,6 +182,29 @@ async fn start_with(
     roam_table: Option<String>,
     obstacles: Option<Arc<projectdawn_server::world::obstacles::Obstacles>>,
     tick_times: Option<Arc<std::sync::Mutex<Vec<u32>>>>,
+) -> Harness {
+    start_with_routes(
+        fizzles,
+        panic_probe,
+        terrain,
+        roam_table,
+        obstacles,
+        tick_times,
+        None,
+    )
+    .await
+}
+
+/// `start_with`, and the route map of the ground handed in, if the test
+/// made one (`Config::routes`).
+async fn start_with_routes(
+    fizzles: bool,
+    panic_probe: Option<String>,
+    terrain: Option<Arc<projectdawn_server::world::terrain::Terrain>>,
+    roam_table: Option<String>,
+    obstacles: Option<Arc<projectdawn_server::world::obstacles::Obstacles>>,
+    tick_times: Option<Arc<std::sync::Mutex<Vec<u32>>>>,
+    routes: Option<Arc<projectdawn_server::world::routes::Routes>>,
 ) -> Harness {
     // Opt-in server tracing for triage: RUST_LOG=info cargo test ... --nocapture
     // makes the in-process server's tracing lines visible. try_init so the
@@ -213,6 +265,7 @@ async fn start_with(
             roamers: roam_table.is_some(),
             roam_table,
             tick_times,
+            routes,
         });
 
     let pool = db::open(&url).await.expect("open pool");

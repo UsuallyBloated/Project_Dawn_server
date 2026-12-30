@@ -35,6 +35,8 @@ mod mobs;
 pub use mobs::{mob_chase, ChaseReport};
 mod ring;
 pub use ring::{mob_ring, RingReport};
+mod round;
+pub use round::{mob_way_round, RoundReport};
 mod vehicles;
 pub use vehicles::{vehicle_voyage, VoyageReport};
 #[cfg(test)]

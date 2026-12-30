@@ -16,6 +16,7 @@ went down for everyone).
 | `mob_chase` | A small ground with solids, water and a tall perch or two, a wounded mob set on a player who stands on the ground or on a top, then ticks of the mob's real AI step. |
 | `mob_keep_away` | The same grounds with a wide deck to walk under, and one or two players kept to places the mob can never reach them in: on the move, striking whenever a blow would land, and using what else a player has (a taunt, a step within its reach and out again, a moment in the open, a stun, a mez, a root, a snare). |
 | `mob_ring` | The mob soak's grounds, or an open plate, with two to ten mobs set on one player or two, then ticks of every mob's real AI step and of the making of room, while the players step aside, shuffle, step back from a mob on its walk, go elsewhere and hop, and the mobs are held, snared and taunted. |
+| `mob_way_round` | One of sixteen small grounds with a route map of its own (fences to hop, a deck up a stair, houses with doors, a pond, a ledge), one to nine mobs set on one or two players who go from place to place by the ways a mob's own walk does not follow, shut doors behind them, draw the mobs off each other and hold them; then ticks of every mob's real AI step and of the tick's answers to those that ask for a route. |
 | `vehicle_voyage` | A basin round a town with solids and sometimes a lake, four players with a vehicle's deed each, then ticks of the real vehicle steps while they summon, board, steer into and over things, change seats, walk and jump about a deck, get off, are hurt, die, quit, lose their deeds and are ported. |
 
 The first two look for panics in the message handler, which only queues most
@@ -58,6 +59,15 @@ a mob whose clock never started was passed over when it went by that alone. What
 is left to a mob on its way over ground that has not stopped it yet is in the
 soak's header.) A fight in which a closer look finds the mob a way to one of them
 is passed over, and counted. A failure there is a place to kill from.
+
+`mob_way_round` goes where a mob takes a route over the map
+(`entity/route.rs`, `routes/search.rs`) and holds every tick to rule C5 as
+`mob_keep_away` does, with players who go where only a route follows: in one
+hold no more than a second of blows from people the mob's own walk does not get
+it to; and to the route's own rules: on one only in a chase, every corner
+within its leash of whoever it leads to, whole again when it has walked its
+routes as long as it takes to give up, questions no more than twice a second,
+a tick's searches within what a tick may spend.
 
 `mob_ring` goes where mobs that strike at one target make room for one
 another (`entity/spread.rs`) and holds every tick to its rules: only a mob

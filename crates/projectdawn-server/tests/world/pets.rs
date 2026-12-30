@@ -1120,19 +1120,39 @@ async fn pet_following_its_owner_across_a_cell_spawns_for_players() {
         "a pet two cells away must not be seeded to A"
     );
 
+    // West across the cell's edge at x = 240, on the server's own word: well
+    // past it, since the pet stops three metres behind its owner. (Forty Moves
+    // by the wall clock were a metre short on a loaded machine, and the pet
+    // stopped on the far side of the edge.)
+    let west = Vec3 {
+        x: -1.0,
+        y: 0.0,
+        z: 0.0,
+    };
     let mut seq: u32 = 1;
-    walk_pumping(
-        &mut b,
-        &mut a,
-        &mut seq,
-        Vec3 {
-            x: -1.0,
-            y: 0.0,
-            z: 0.0,
-        },
-        40,
-    )
-    .await;
+    let mut own_x = 248.0f32;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while own_x > 232.0 {
+        assert!(
+            Instant::now() < deadline,
+            "B walks west into the next cell: at x = {own_x}"
+        );
+        b.send_move(seq, west);
+        seq += 1;
+        tick_one(&mut b.client, &mut b.transport);
+        tick_one(&mut a.client, &mut a.transport);
+        assert_both_connected(&b, &a, "the walk west");
+        while let Some(bytes) = b.client.receive_message(CHANNEL_POSITION) {
+            if let Ok((ServerWorldMsg::Position { id, pos, .. }, _)) =
+                bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
+            {
+                if id == b_char_id as u64 {
+                    own_x = pos.x;
+                }
+            }
+        }
+        next_tick().await;
+    }
     let spawned = wait_on_a_pumping_b(&mut a, &mut b, Duration::from_secs(15), |m| {
         matches!(m, ServerWorldMsg::PetSpawn { id, owner, .. }
             if *id == pet_id && *owner == b_char_id as u64)

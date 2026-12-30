@@ -48,6 +48,7 @@ async fn start_server_with_min(
         roamers: false,
         roam_table: None,
         tick_times: None,
+        routes: None,
     };
 
     let pool = db::open(&url).await.expect("open pool");

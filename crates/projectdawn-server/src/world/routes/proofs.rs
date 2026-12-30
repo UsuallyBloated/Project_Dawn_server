@@ -383,3 +383,428 @@ fn made_again(
     );
     stats.descended
 }
+
+/// A step of a route a creature's feet did not take, and the shut door they
+/// were refused by, if it was one.
+struct Refused {
+    step: usize,
+    from: Vec3f,
+    to: super::search::Place,
+    by: Option<u16>,
+}
+
+impl Refused {
+    fn told(&self) -> String {
+        format!(
+            "step {} of it, from {:?} to {:?}, refused (the shut door there: {:?})",
+            self.step, self.from, self.to, self.by
+        )
+    }
+}
+
+/// A route walked from `from` by a creature's own feet, a lattice step at a
+/// time (`search::take`, as its chase walks one). One that opens doors has
+/// the door its feet are refused by opened (`feet_door`, and told in
+/// `opened`), as its chase asks for it; an animal opens none. Where it
+/// ends, or the step its feet refused.
+fn walked(
+    routes: &Routes,
+    ground: &Terrain,
+    from: Vec3f,
+    route: &super::search::Route,
+    opens_doors: bool,
+    opened: &mut Vec<u16>,
+) -> Result<Vec3f, Refused> {
+    use super::search;
+    use crate::world::entity::feet_door;
+    let mut cursor = route.begin().expect("a route has a corner");
+    let mut pos = search::take(routes, ground, from, cursor.at).ok_or(Refused {
+        step: 0,
+        from,
+        to: cursor.at,
+        by: None,
+    })?;
+    for step in 1..200_000 {
+        let Some((to, or)) = route.step(&cursor) else {
+            return Ok(pos);
+        };
+        let (took, by) = loop {
+            let took = search::take(routes, ground, pos, to)
+                .map(|there| (to, there))
+                .or_else(|| {
+                    let or = or?;
+                    Some((or, search::take(routes, ground, pos, or)?))
+                });
+            if took.is_some() {
+                break (took, None);
+            }
+            let asks_for = |place: search::Place| {
+                feet_door(ground, pos, search::pos_of(routes, ground, place)?)
+            };
+            let door = asks_for(to).or_else(|| or.and_then(asks_for));
+            match door.filter(|_| opens_doors) {
+                Some(door) => {
+                    assert!(
+                        !ground.obstacles().is_open(door),
+                        "door {door} is asked for open"
+                    );
+                    ground.obstacles().set_open(door, true);
+                    opened.push(door);
+                }
+                None => break (None, door),
+            }
+        };
+        let Some((to, there)) = took else {
+            return Err(Refused {
+                step,
+                from: pos,
+                to,
+                by,
+            });
+        };
+        pos = there;
+        route.stepped(&mut cursor, to);
+    }
+    panic!("a route that does not end");
+}
+
+/// Routes over the zone's own map (chasing by route, slice 2), between the
+/// town's named rooms: from a room to every other within thirty metres of
+/// it, asked as a creature that opens doors asks, every door shut as when a
+/// world starts. Every route found is walked to its end by a creature's own
+/// feet, the doors its feet are refused by opened as it comes to them, and
+/// ends within its reach of where it was to lead.
+///
+/// An animal is asked the same, the doors shut again. It is given a way
+/// only where no doorway with a shut door lies on it, and walks that way
+/// with no door opened, but for this: a shut leaf that lies a body's radius
+/// from a row of the lattice, to the millimetre a body is let stand in
+/// (`FREE_SLACK`), refuses the step onto that row, and the map, made with
+/// every door open, does not count the row as in the doorway
+/// (`Obstacles::leaf_meets`). An animal's route that ends on such a row is
+/// refused its last step there, by that door; its chase then does what one
+/// with no route does. How many is told, and held to a few.
+///
+/// What the searches cost is told. Every seventh room is walked from in
+/// every `cargo test`; with `PD_ROUTE_ROOMS=all`, every room.
+#[test]
+fn routes_between_the_towns_rooms_are_walked_by_the_feet() {
+    use super::search::{self, Ask, NoRoute, WAYS_MOST};
+    const REACH: f32 = 1.8;
+    const LEASH: f32 = 60.0;
+    const APART: f32 = 30.0;
+    let ground = terrain::compiled()
+        .clone()
+        .with_obstacles(Arc::new((**obstacles::compiled()).clone()));
+    let routes = file::for_ground(&ground).expect("data/routes.bin is a map of the zone");
+    // Each named room, at its place of the map. (One named spot lies in a
+    // doorway, where nobody stands while the door is shut: a door does not
+    // shut on a body. It is asked after, and not from.)
+    let rooms: Vec<(String, Vec3f, bool)> = spots()
+        .into_iter()
+        .filter_map(|(name, at)| {
+            let (block, place) = routes.near(&ground, at, AT)?;
+            let in_a_doorway = routes.block(block)?.doors.iter().any(|d| *d != NO_DOOR);
+            Some((name, place, in_a_doorway))
+        })
+        .collect();
+    assert!(rooms.len() > 500, "{} rooms in the map", rooms.len());
+    let every = match std::env::var("PD_ROUTE_ROOMS").as_deref() {
+        Ok("all") => 1,
+        _ => 7,
+    };
+    let (mut asked, mut found, mut no_way, mut too_far) = (0u32, 0u32, 0u32, 0u32);
+    let (mut off_the_map, mut nobody_near) = (Vec::new(), Vec::new());
+    let (mut ways, mut ways_most, mut through_doors) = (0u64, 0u32, 0u32);
+    let (mut animal_found, mut animal_no, mut animal_at_a_leaf) = (0u32, 0u32, Vec::new());
+    let mut slowest = (std::time::Duration::ZERO, search::Spent::default());
+    let mut spent_asking = std::time::Duration::ZERO;
+    let mut refused = Vec::new();
+    for (a_name, a, in_a_doorway) in rooms.iter().step_by(every) {
+        if *in_a_doorway {
+            continue;
+        }
+        for (b_name, b, _) in &rooms {
+            if a_name == b_name || a.distance_to(*b) > APART {
+                continue;
+            }
+            let ask = Ask {
+                from: *a,
+                to: *b,
+                reach: REACH,
+                leash: LEASH,
+                opens_doors: true,
+            };
+            let began = std::time::Instant::now();
+            let (route, spent) = search::find(&routes, &ground, &ask);
+            let took = began.elapsed();
+            spent_asking += took;
+            if took > slowest.0 {
+                slowest = (took, spent);
+            }
+            asked += 1;
+            ways += u64::from(spent.ways);
+            ways_most = ways_most.max(spent.ways);
+            assert!(spent.ways <= WAYS_MOST, "{spent:?}");
+            let route = match route {
+                Ok(route) => route,
+                Err(why) => {
+                    match why {
+                        NoRoute::NoWay => no_way += 1,
+                        NoRoute::TooFar => too_far += 1,
+                        NoRoute::OffTheMap => off_the_map.push(format!("{a_name} to {b_name}")),
+                        NoRoute::NobodyNear => nobody_near.push(format!("{a_name} to {b_name}")),
+                    }
+                    continue;
+                }
+            };
+            found += 1;
+            let mut opened = Vec::new();
+            match walked(&routes, &ground, *a, &route, true, &mut opened) {
+                Ok(end) if end.distance_to(*b) <= REACH + 1e-3 => {}
+                Ok(end) => refused.push(format!(
+                    "{a_name} to {b_name}: ends at {end:?}, {:.2} m from {b:?}",
+                    end.distance_to(*b)
+                )),
+                Err(why) => refused.push(format!("{a_name} to {b_name}: {}", why.told())),
+            }
+            through_doors += u32::from(!opened.is_empty());
+            for door in &opened {
+                ground.obstacles().set_open(*door, false);
+            }
+            let animal = Ask {
+                opens_doors: false,
+                ..ask
+            };
+            match search::find(&routes, &ground, &animal).0 {
+                Ok(route) => {
+                    animal_found += 1;
+                    let mut opened = Vec::new();
+                    match walked(&routes, &ground, *a, &route, false, &mut opened) {
+                        Ok(end) if end.distance_to(*b) <= REACH + 1e-3 => {}
+                        Err(Refused {
+                            by: Some(door), to, ..
+                        }) => {
+                            animal_at_a_leaf.push((door, to));
+                        }
+                        Ok(end) => refused.push(format!(
+                            "{a_name} to {b_name}, an animal: ends at {end:?}, {:.2} m from {b:?}",
+                            end.distance_to(*b)
+                        )),
+                        Err(why) => {
+                            refused.push(format!("{a_name} to {b_name}, an animal: {}", why.told()))
+                        }
+                    }
+                    assert!(opened.is_empty());
+                }
+                Err(_) => animal_no += 1,
+            }
+        }
+    }
+    println!(
+        "{asked} routes asked for between rooms within {APART} m: {found} found, {no_way} no way, \
+         {too_far} too far; {through_doors} of those found led through a shut door"
+    );
+    println!(
+        "a search took up {:.0} ways out on average and {ways_most} at the most (of {WAYS_MOST}); \
+         {:.0} microseconds on average, the slowest {:?} ({:?})",
+        ways as f64 / f64::from(asked.max(1)),
+        spent_asking.as_micros() as f64 / f64::from(asked.max(1)),
+        slowest.0,
+        slowest.1
+    );
+    animal_at_a_leaf.sort_unstable_by_key(|(door, to)| (*door, to.block, to.ix, to.iz));
+    let leaf_routes = animal_at_a_leaf.len();
+    animal_at_a_leaf.dedup();
+    println!(
+        "an animal was given a way in {animal_found} of them and none in {animal_no}; {leaf_routes} \
+         of its ways ended on a row a shut leaf refuses: {animal_at_a_leaf:?}"
+    );
+    // Every room asked from and asked after is a place of the map.
+    assert!(
+        off_the_map.is_empty() && nobody_near.is_empty(),
+        "{off_the_map:?} {nobody_near:?}"
+    );
+    assert!(
+        refused.is_empty(),
+        "{} routes not walked: {:#?}",
+        refused.len(),
+        &refused[..refused.len().min(12)]
+    );
+    assert!(found > 0 && animal_found > 0 && animal_no > 0 && through_doors > 0);
+    assert!(animal_at_a_leaf.len() <= 6, "{animal_at_a_leaf:?}");
+}
+
+/// What a tick spends on creatures that find their way, beside what it spent
+/// on them before: ten of a camp, and forty, after somebody who goes from room
+/// to room of Coldrun, on the zone's own ground with its map and without it. The creatures' own tick and
+/// the tick's answers; printed. By hand, in release, on a quiet machine:
+/// `cargo test --release -p projectdawn-server --lib what_routes_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, for a quiet machine"]
+fn what_routes_cost_a_tick() {
+    use crate::world::entity::{route, EnemyState, Entity};
+    use crate::world::TICK_DT;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    const PLAYER: u64 = 1;
+    const TICKS: u32 = 4_000;
+    let bare = terrain::compiled()
+        .clone()
+        .with_obstacles(Arc::new((**obstacles::compiled()).clone()));
+    let (mapped, told) = file::handed(bare.clone());
+    let routes = mapped.routes().unwrap_or_else(|| panic!("{told:?}"));
+    let rooms: Vec<Vec3f> = spots()
+        .into_iter()
+        .filter_map(|(_, at)| Some(routes.near(&bare, at, AT)?.1))
+        .collect();
+    for many in [10u32, 40] {
+        for (what, ground) in [("without the map", &bare), ("with it", &mapped)] {
+            let start = Instant::now();
+            // (A fixed walk through the rooms: the same for both.)
+            let mut at = rooms[rooms.len() / 2];
+            let mut dice = 0x2545_f491u32;
+            let mut roll = |n: usize| {
+                dice ^= dice << 13;
+                dice ^= dice >> 17;
+                dice ^= dice << 5;
+                dice as usize % n
+            };
+            let mut mobs: HashMap<u64, Entity> = HashMap::new();
+            for k in 0..many {
+                let near: Vec<Vec3f> = rooms
+                    .iter()
+                    .copied()
+                    .filter(|r| r.distance_to(at) < 20.0)
+                    .collect();
+                let template = crate::world::zones::MobTemplate {
+                    name: "Measured".into(),
+                    level: 1,
+                    hp: 50.0,
+                    dmg: 5,
+                    xp: 0,
+                    speed: 3.2,
+                    aggro: 17.5,
+                    leash: None,
+                    melee_range: None,
+                    attack_interval: None,
+                    named_id: None,
+                    faction: None,
+                    alignment: None,
+                    faction_hit: None,
+                    opens_doors: Some(true),
+                    assist: None,
+                };
+                let mut mob =
+                    Entity::from_spawn(k as usize, near[roll(near.len())], template, start);
+                mob.threat.insert(PLAYER, 1e6);
+                mob.target = Some(PLAYER);
+                mob.transition(EnemyState::Chase, start);
+                mobs.insert(mob.id, mob);
+            }
+            let (mut took, mut answers) = (Vec::with_capacity(TICKS as usize), Vec::new());
+            let (mut asked, mut found, mut waited, mut on_route) = (0u64, 0u64, 0u64, 0u64);
+            let (mut gave_up, mut stands_until) = (0, 0);
+            let mut path: Vec<Vec3f> = Vec::new();
+            for tick in 1..=TICKS {
+                let now = start + TICK_DT * tick;
+                // They walk to a room some way off, by a route of their own
+                // (at a run, the doors opened before them), stand there for
+                // three seconds and walk on.
+                if path.is_empty() && tick >= stands_until {
+                    let near: Vec<Vec3f> = rooms
+                        .iter()
+                        .copied()
+                        .filter(|r| (6.0..25.0).contains(&r.distance_to(at)))
+                        .collect();
+                    if !near.is_empty() {
+                        let ask = super::search::Ask {
+                            from: at,
+                            to: near[roll(near.len())],
+                            reach: 0.5,
+                            leash: 60.0,
+                            opens_doors: true,
+                        };
+                        if let (Ok(way), _) = super::search::find(routes, ground, &ask) {
+                            path = way
+                                .corners
+                                .iter()
+                                .rev()
+                                .filter_map(|c| super::search::pos_of(routes, ground, *c))
+                                .collect();
+                        }
+                    }
+                }
+                let mut stride = 5.0 * TICK_DT.as_secs_f32();
+                while let Some(&next) = path.last() {
+                    let far = at.distance_to(next);
+                    if far > stride {
+                        let share = stride / far;
+                        at = Vec3f {
+                            x: at.x + (next.x - at.x) * share,
+                            y: at.y + (next.y - at.y) * share,
+                            z: at.z + (next.z - at.z) * share,
+                        };
+                        break;
+                    }
+                    (at, stride) = (next, stride - far);
+                    path.pop();
+                    stands_until = tick + 60;
+                }
+                let targets = [(PLAYER, at)];
+                let began = Instant::now();
+                for mob in mobs.values_mut() {
+                    let _ = mob.tick_ai(&targets, &[], &[], TICK_DT.as_secs_f32(), now, ground);
+                }
+                let sweep = began.elapsed();
+                let answered = route::answer_all(&mut mobs, &targets, ground, now);
+                let whole = began.elapsed();
+                took.push(whole);
+                answers.push(whole - sweep);
+                asked += u64::from(answered.searches);
+                found += u64::from(answered.found);
+                waited += u64::from(answered.waiting);
+                for mob in mobs.values_mut() {
+                    on_route += u64::from(mob.route.is_on());
+                    if let Some(door) = mob.held_at_door.take() {
+                        ground.obstacles().set_open(door, true);
+                    }
+                    // (One that gave up is another, from a room near by.)
+                    if !matches!(mob.state, EnemyState::Chase | EnemyState::Attack) {
+                        let near = rooms.iter().filter(|r| r.distance_to(at) < 20.0);
+                        let near: Vec<&Vec3f> = near.collect();
+                        mob.pos = *near[roll(near.len())];
+                        gave_up += 1;
+                        mob.threat.insert(PLAYER, 1e6);
+                        mob.target = Some(PLAYER);
+                        mob.transition(EnemyState::Chase, now);
+                    }
+                }
+                if tick % 200 == 0 {
+                    for door in ground.obstacles().open_doors() {
+                        ground.obstacles().set_open(door, false);
+                    }
+                }
+            }
+            let told = |v: &mut Vec<Duration>| {
+                v.sort_unstable();
+                let us = |d: Duration| d.as_secs_f64() * 1e3;
+                let sum: Duration = v.iter().sum();
+                format!(
+                    "{:.3} ms on average, median {:.3}, 99th in 100 {:.3}, worst {:.3}",
+                    us(sum) / v.len() as f64,
+                    us(v[v.len() / 2]),
+                    us(v[v.len() * 99 / 100]),
+                    us(v[v.len() - 1])
+                )
+            };
+            println!("{many} creatures, {what}: a tick {}", told(&mut took));
+            println!("    of that the answers: {}", told(&mut answers));
+            println!(
+                "    {asked} searches, {found} found, {waited} waits, on a route for {:.0} in 100 of their ticks, \
+                 {gave_up} times one gave up",
+                100.0 * on_route as f64 / f64::from(TICKS * many)
+            );
+        }
+    }
+}

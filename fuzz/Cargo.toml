@@ -66,6 +66,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "mob_way_round"
+path = "fuzz_targets/mob_way_round.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "vehicle_voyage"
 path = "fuzz_targets/vehicle_voyage.rs"
 test = false

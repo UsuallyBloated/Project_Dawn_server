@@ -162,6 +162,12 @@ pub struct Config {
     /// None for a running server; only the integration harness hands one in,
     /// to time a crowded ship with real clients aboard.
     pub tick_times: Option<std::sync::Arc<std::sync::Mutex<Vec<u32>>>>,
+    /// A route map of the ground the harness hands in (`world::routes`),
+    /// made by the harness for that very ground. None for a running server,
+    /// which takes the compiled map when it is a map of its own ground
+    /// (`routes::file::handed`), and for every test but the ones about
+    /// routes.
+    pub routes: Option<std::sync::Arc<crate::world::routes::Routes>>,
 }
 
 /// The 32-byte renet netcode private key. A newtype so its `Debug` can never
@@ -243,6 +249,7 @@ impl Config {
             roamers: env::var("PD_NO_ROAMERS").as_deref() != Ok("1"),
             roam_table: None,
             tick_times: None,
+            routes: None,
         })
     }
 }
@@ -294,6 +301,7 @@ mod tests {
             roamers: true,
             roam_table: None,
             tick_times: None,
+            routes: None,
         };
         let shown = format!("{cfg:?}");
         assert!(shown.contains("<redacted>"), "{shown}");

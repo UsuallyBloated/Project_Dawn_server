@@ -442,6 +442,9 @@ pub(super) fn run_enemy_ai(
         // round to a free one. After the sweep, since it reads where every
         // other attacker stands, and before the cell changes are applied,
         // so a step across a cell's edge is told like any other.
+        // The mobs that asked the route map for a way are answered, a few a
+        // tick (entity/route.rs); nobody is moved by an answer.
+        entity::route::answer_all(enemies, &targets_for_enemy_ai, terrain, now);
         entity::spread::make_room_all(
             enemies,
             &targets_for_enemy_ai,

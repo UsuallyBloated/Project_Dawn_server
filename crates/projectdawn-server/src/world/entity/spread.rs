@@ -2521,6 +2521,8 @@ mod tests {
             to: at(0.0, 0.0),
             ends: Walk::There,
             ticks: 0,
+            doors: 0,
+            pace: 5.0,
         });
         let id = second.id;
         let held = |e: &Entity| {
@@ -2543,6 +2545,7 @@ mod tests {
                         e.hp,
                         e.state_entered_at
                     ),
+                    &e.route,
                 )
             )
         };

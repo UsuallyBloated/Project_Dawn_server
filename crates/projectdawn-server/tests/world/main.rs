@@ -29,6 +29,7 @@ mod poses;
 mod presence;
 mod roam;
 mod rooms;
+mod routes;
 mod sea;
 mod smoke;
 mod songs;

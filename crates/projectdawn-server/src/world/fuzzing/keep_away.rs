@@ -88,7 +88,7 @@
 use super::mobs::{draw_on_plate, draw_player, in_swimming_depth, template, with_perches};
 use super::*;
 use crate::world::doors::DOOR_CLOSE_SECS;
-use crate::world::entity::{ActiveCc, CcKind, EnemyState, Entity, StuckClock};
+use crate::world::entity::{ActiveCc, CcKind, EnemyState, Entity, OnItsWay, StuckClock};
 use crate::world::zones::MobTemplate;
 use crate::world::{EVADE_GRACE_SECS, EVADE_REFUSAL_RECENT_SECS, MOB_STUCK_SECS, STUCK_CLEAN_SECS};
 
@@ -188,7 +188,7 @@ pub struct KeepAwayReport {
 }
 
 /// The creature of a fight: one that opens doors, where the ground has them.
-fn creature(speed: f32, opens: bool) -> MobTemplate {
+pub(super) fn creature(speed: f32, opens: bool) -> MobTemplate {
     MobTemplate {
         opens_doors: Some(opens),
         assist: None,
@@ -199,7 +199,7 @@ fn creature(speed: f32, opens: bool) -> MobTemplate {
 /// The ground with doors of its own, all standing open or all shut (a copy
 /// of a ground shares its doors with it). Where a mob that opens doors can
 /// ever get to is asked with them open.
-fn with_doors_of_its_own(terrain: &Terrain, open: bool) -> Terrain {
+pub(super) fn with_doors_of_its_own(terrain: &Terrain, open: bool) -> Terrain {
     let all = terrain.obstacles();
     let prisms: Vec<Prism> = (0..all.len()).filter_map(|i| all.prism(i)).collect();
     let Ok(own) = Obstacles::from_prisms(&prisms) else {
@@ -665,7 +665,7 @@ fn held_up(terrain: &Terrain, at: Vec3f, reach: f32) -> bool {
 /// `to` by the ground and the tops it would walk on, whatever solids stand in
 /// its way: a hand's breadth at a time, never up onto a face nor into swimming
 /// depth.
-fn straight_down_to(terrain: &Terrain, from: Vec3f, to: Vec3f, reach: f32) -> bool {
+pub(super) fn straight_down_to(terrain: &Terrain, from: Vec3f, to: Vec3f, reach: f32) -> bool {
     let len = from.xz_distance_to(to);
     let pieces = (len / 0.1).ceil().max(1.0) as usize;
     let mut at = from;
@@ -740,11 +740,11 @@ fn taunt(mob: &mut Entity, away: &[Away]) -> bool {
 }
 
 /// How fast a mob runs, metres a second, and whether it opens doors.
-type Gait = (f32, bool);
+pub(super) type Gait = (f32, bool);
 
 /// How a mob fares that is sent at somebody (`sent_at`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sent {
+pub(super) enum Sent {
     /// It gets within its reach of them.
     There,
     /// It does not, and the ground stops it on the way.
@@ -755,7 +755,7 @@ enum Sent {
 
 /// How a mob at `from`, fresh and unhindered, fares that is sent at somebody
 /// who stands at `to`.
-fn sent_at(
+pub(super) fn sent_at(
     terrain: &Terrain,
     from: Vec3f,
     to: Vec3f,
@@ -777,8 +777,19 @@ fn sent_on(
     from: Vec3f,
     way: Option<(f32, f32)>,
     to: Vec3f,
+    gait: Gait,
+    start: Instant,
+) -> Sent {
+    sent_with(terrain, from, to, gait, start, |mob| mob.detour = way)
+}
+
+fn sent_with(
+    terrain: &Terrain,
+    from: Vec3f,
+    to: Vec3f,
     (speed, opens): Gait,
     start: Instant,
+    set_off: impl FnOnce(&mut Entity),
 ) -> Sent {
     let (who, dt) = (PLAYERS[0], TICK_DT.as_secs_f32());
     let mut mob = Entity::from_spawn(0, from, creature(speed, opens), start);
@@ -787,7 +798,7 @@ fn sent_on(
     mob.target = Some(who);
     mob.threat.insert(who, 10.0);
     mob.transition(EnemyState::Chase, start);
-    mob.detour = way;
+    set_off(&mut mob);
     for tick in 1..MAX_TICKS {
         let now = start + TICK_DT * tick;
         let by_ground = mob.held_by_ground;
@@ -807,8 +818,28 @@ fn sent_on(
 
 /// Whether a mob at `from`, fresh and unhindered, gets within its reach of
 /// somebody who stands at `to`.
-fn gets_to(terrain: &Terrain, from: Vec3f, to: Vec3f, gait: Gait, start: Instant) -> bool {
+pub(super) fn gets_to(
+    terrain: &Terrain,
+    from: Vec3f,
+    to: Vec3f,
+    gait: Gait,
+    start: Instant,
+) -> bool {
     sent_at(terrain, from, to, gait, start) == Sent::There
+}
+
+/// The same of one that is on its way already, as another is: along a wall by
+/// the end that one has set off for, through the doorway it has lined up
+/// before, at its pace.
+pub(super) fn sent_as(
+    terrain: &Terrain,
+    from: Vec3f,
+    way: OnItsWay,
+    to: Vec3f,
+    gait: Gait,
+    start: Instant,
+) -> Sent {
+    sent_with(terrain, from, to, gait, start, |mob| mob.set_off_as(way))
 }
 
 /// Whether `under` has its feet under a deck `over` stands on: worked out

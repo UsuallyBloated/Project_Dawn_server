@@ -249,6 +249,15 @@ pub async fn run(
         "water"
     );
     let (terrain, routes) = world_ground(&terrain, &obstacles);
+    // A ground the harness hands in may come with a map the harness made
+    // for it (`Config::routes`); a running server has none to hand.
+    let (terrain, routes) = match &cfg.routes {
+        Some(map) => (
+            Arc::new(terrain.as_ref().clone().with_routes(Arc::clone(map))),
+            Ok(map.describe()),
+        ),
+        None => (terrain, routes),
+    };
     match routes {
         Ok(routes) => tracing::info!(%routes, "route map"),
         // A world on a ground of its own (a test's) is owed no map.

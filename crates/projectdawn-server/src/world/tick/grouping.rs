@@ -8,6 +8,7 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
         server,
         connections,
         group_manager,
+        loot_bags,
         ..
     } = world;
     let Intents {
@@ -121,6 +122,7 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
 
     for intent in group_leave_intents.drain(..) {
         let cid = intent.member as ClientId;
+        super::looting::settle_turns(loot_bags, connections, group_manager, cid);
         if let Some((gid, remaining, dissolved)) = group_manager.leave(cid) {
             tracing::info!(
                 member = intent.member,
@@ -197,6 +199,7 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             .get(&target_cid)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| intent.target_name.clone());
+        super::looting::settle_turns(loot_bags, connections, group_manager, target_cid);
         if let Some((_gid, remaining, dissolved)) = group_manager.leave(target_cid) {
             tracing::info!(
                 leader = intent.leader,
@@ -298,7 +301,7 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             group_manager.pass_leadership(intent.leader as ClientId, intent.new_leader as ClientId)
         {
             tracing::info!(
-                from = intent.leader,
+                leader = intent.leader,
                 to = intent.new_leader,
                 gid,
                 "group leadership passed"

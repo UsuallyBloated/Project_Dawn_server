@@ -11,7 +11,8 @@ use super::*;
 /// review, 2026-12-30). What there is no room for is not shown.
 const LITTER_ROOM: usize = 32 * 1024;
 
-/// What a player's own bodies must leave free, with what is on them: a quarter.
+/// What a player's own bodies must leave free, with what is on them, and a bag
+/// something was taken from that is within their reach: a quarter.
 const OWN_LITTER_ROOM: usize = 16 * 1024;
 
 /// What the word that a bag or a body is out of sight must leave free. Six
@@ -31,11 +32,25 @@ pub(super) fn show_litter(
     loot_bags: &HashMap<EntityId, LootBag>,
     corpses: &HashMap<EntityId, crate::world::corpses::Corpse>,
 ) {
+    show_litter_leaving(LITTER_ROOM, server, client, pos, ids, loot_bags, corpses);
+}
+
+/// `show_litter`, with `kept_free` of the client's channel left over by what is
+/// not its own.
+fn show_litter_leaving(
+    kept_free: usize,
+    server: &mut RenetServer,
+    client: ClientId,
+    pos: Vec3f,
+    ids: impl IntoIterator<Item = EntityId>,
+    loot_bags: &HashMap<EntityId, LootBag>,
+    corpses: &HashMap<EntityId, crate::world::corpses::Corpse>,
+) {
     let to = std::slice::from_ref(&client);
     for id in litter_in_order(client, pos, ids, loot_bags, corpses) {
         if let Some(corpse) = corpses.get(&id) {
             let own = corpse.owner_char == client as i64;
-            let kept_free = if own { OWN_LITTER_ROOM } else { LITTER_ROOM };
+            let kept_free = if own { OWN_LITTER_ROOM } else { kept_free };
             if handlers::room_for(server, client, kept_free) {
                 handlers::fan_out_corpse_spawn(server, to, corpse);
                 if own {
@@ -43,7 +58,9 @@ pub(super) fn show_litter(
                 }
             }
         } else if let Some(bag) = loot_bags.get(&id) {
-            show_bag(server, to, bag);
+            if handlers::room_for(server, client, kept_free) {
+                handlers::fan_out_loot_bag_spawn(server, to, bag);
+            }
         }
     }
 }
@@ -52,22 +69,30 @@ pub(super) fn show_litter(
 /// `recipients` who have room for it. Dropping things for ever, or taking one
 /// at a time out of a heap, fills nobody's channel.
 pub(super) fn show_bag(server: &mut RenetServer, recipients: &[ClientId], bag: &LootBag) {
-    show_bag_to(server, recipients, &[], bag);
+    show_what_is_left(server, &HashMap::new(), recipients, &[], bag);
 }
 
-/// `show_bag`, and to those of `recipients` who have just taken something from
-/// it whatever room they have: what they take next they name by its row in
-/// their window.
-pub(super) fn show_bag_to(
+/// `show_bag`, for a bag something was taken from: to whoever took it whatever
+/// room they have, and to the others within reach of it while a quarter of
+/// theirs is left. Any of them may have its window open, and names what they
+/// take next by its row there.
+pub(super) fn show_what_is_left(
     server: &mut RenetServer,
+    connections: &HashMap<ClientId, PerConnection>,
     recipients: &[ClientId],
     takers: &[ClientId],
     bag: &LootBag,
 ) {
+    let at_it = |c: &PerConnection| c.pos.distance_to(bag.pos) <= LOOT_PICKUP_RANGE;
+    let kept_free = |id: &ClientId| match connections.get(id) {
+        _ if takers.contains(id) => 0,
+        Some(conn) if at_it(conn) => OWN_LITTER_ROOM,
+        _ => LITTER_ROOM,
+    };
     let to: Vec<ClientId> = recipients
         .iter()
         .copied()
-        .filter(|id| takers.contains(id) || handlers::room_for(server, *id, LITTER_ROOM))
+        .filter(|id| handlers::room_for(server, *id, kept_free(id)))
         .collect();
     handlers::fan_out_loot_bag_spawn(server, &to, bag);
 }
@@ -93,10 +118,16 @@ const CAUGHT_UP_ROOM: usize = 56 * 1024;
 /// shown everything twice behind one lost message, it gives up the connection.
 const CAUGHT_UP_AFTER: Duration = Duration::from_secs(1);
 
-/// The least time between two showings of everything to one player. Beside a
-/// heap that fills their share every time it is shown, it is this and not the
-/// heap that says how much is sent them.
+/// The least time between two showings of everything to one player.
 const SHOWN_AGAIN_EVERY: Duration = Duration::from_secs(5);
+
+/// What bags and other people's bodies leave free when everything is shown
+/// again: what talk needs, and more than anything else does. The nearest of
+/// them, then, and no more. Beside a heap that filled their share of the
+/// channel each time, a player was short of room the moment they had been
+/// shown it, was shown it again five seconds later, and never heard what was
+/// said to them in between.
+const LITTER_ROOM_AGAIN: usize = handlers::TALK_ROOM;
 
 /// Tells the players who fell behind what is in their view again, once they
 /// have caught up. The last step of a tick.
@@ -184,7 +215,15 @@ fn show_those_who_caught_up(
                 fan_out_pet_buff_snapshot(server, to, entity);
             }
         }
-        show_litter(server, cid, conn.aoi_pos(), in_view, loot_bags, corpses);
+        show_litter_leaving(
+            LITTER_ROOM_AGAIN,
+            server,
+            cid,
+            conn.aoi_pos(),
+            in_view,
+            loot_bags,
+            corpses,
+        );
         tracing::debug!(client_id = cid, "shown what is in view again");
     }
 }
@@ -236,9 +275,10 @@ pub(super) fn say_recipients(
         .collect()
 }
 
-/// Who is told an entity is gone for real: the in-world players who could
-/// see its cell, plus a pet's owner wherever they are (`pet_owner_cid`).
-pub(super) fn despawn_recipients(
+/// Who is told what becomes of an entity (what is on it, that it is gone for
+/// real): the in-world players who can see its cell, plus a pet's owner wherever
+/// they are (`pet_owner_cid`).
+pub(super) fn seen_by(
     visible: &std::collections::HashSet<EntityId>,
     in_world: &[ClientId],
     entity: &Entity,
@@ -752,6 +792,7 @@ pub(super) fn fan_out_events(
     // Chat fan-out. Recipient set depends on channel:
     // - Say: everyone within SAY_RANGE of the sender, sender excluded.
     // - Shout / Ooc: every in-world client, sender excluded.
+    // - Group: the sender's group, sender excluded.
     // - Tell: the one connection whose `name` matches `target_name`
     //   case-insensitively. If not found, fan a system message back
     //   to the sender so they know the tell didn't land.
@@ -780,15 +821,21 @@ pub(super) fn fan_out_events(
                 let Some(group) = group_manager.group_of(sender_id) else {
                     continue; // sender isn't in a group
                 };
-                let recipients: Vec<ClientId> = group
-                    .members
-                    .iter()
-                    .filter(|id| {
-                        **id != sender_id && connections.get(*id).is_some_and(|c| c.in_world)
-                    })
-                    .copied()
-                    .collect();
-                handlers::fan_out_chat_message(&mut *server, &recipients, &speaker, channel, &text);
+                // Whoever had no room for it is named to the sender, who has
+                // the line on their own screen and would think it was heard.
+                let mut missed: Vec<&str> = Vec::new();
+                for id in group.members.iter().filter(|id| **id != sender_id) {
+                    let Some(mate) = connections.get(id).filter(|c| c.in_world) else {
+                        continue;
+                    };
+                    let to = std::slice::from_ref(id);
+                    if !handlers::fan_out_chat_message(server, to, &speaker, channel, &text) {
+                        missed.push(&mate.name);
+                    }
+                }
+                if !missed.is_empty() {
+                    handlers::send_system_line(&mut *server, sender_id, &not_heard(&missed));
+                }
             }
             ChatChannel::Tell => {
                 let Some(target) = target_name.as_deref() else {
@@ -809,7 +856,7 @@ pub(super) fn fan_out_events(
                         if handlers::fan_out_chat_message(server, &to, &speaker, channel, &text) {
                             continue;
                         }
-                        format!("{target} did not hear that. Try again in a moment.")
+                        not_heard(&[target])
                     }
                 };
                 handlers::send_system_line(&mut *server, sender_id, &bounce);
@@ -872,6 +919,12 @@ pub(super) fn fan_out_events(
             slots,
         );
     }
+}
+
+/// What somebody is told whose words those of these `names` had no room for.
+fn not_heard(names: &[&str]) -> String {
+    let names = names.join(" and ");
+    format!("{names} did not hear that. Try again in a moment.")
 }
 
 #[cfg(test)]
@@ -1066,8 +1119,18 @@ mod tests {
     /// program until that word has been sent again, and it holds no more than
     /// the channel does. Shown everything again as soon as the first showing was
     /// acknowledged, it held two of them and gave the connection up.
+    ///
+    /// And shown again they are short of nothing: once is the end of it, however
+    /// long they stay, and however far off they are.
     #[test]
     fn nobody_is_shown_a_heap_twice_behind_one_lost_word() {
+        for ticks_away in [0, 2] {
+            beside_a_heap(ticks_away);
+        }
+    }
+
+    /// ...with everything `ticks_away` on the way, each way.
+    fn beside_a_heap(ticks_away: u32) {
         const VIEWER: ClientId = 7;
         const TICK: Duration = Duration::from_millis(50);
         let start = Instant::now();
@@ -1103,11 +1166,16 @@ mod tests {
         let mut client = renet::RenetClient::new(config());
         client.set_connected();
         let mut shown = Vec::new();
-        for tick in 0..40u32 {
+        let mut on_the_way = std::collections::VecDeque::new();
+        let mut on_the_way_back = std::collections::VecDeque::new();
+        for tick in 0..400u32 {
             server.update(TICK);
             client.update(TICK);
-            for packet in client.get_packets_to_send() {
-                server.process_packet_from(&packet, VIEWER).expect("here");
+            on_the_way_back.push_back(client.get_packets_to_send());
+            if on_the_way_back.len() > ticks_away as usize {
+                for packet in on_the_way_back.pop_front().expect("one of them") {
+                    server.process_packet_from(&packet, VIEWER).expect("here");
+                }
             }
             match tick {
                 0 => handlers::send_system_line(&mut server, VIEWER, "A word."),
@@ -1132,8 +1200,10 @@ mod tests {
                 &groups,
                 now,
             );
-            for packet in server.get_packets_to_send(VIEWER).expect("here") {
-                if tick > 0 {
+            let sent = server.get_packets_to_send(VIEWER).expect("here");
+            on_the_way.push_back(if tick > 0 { sent } else { Vec::new() });
+            if on_the_way.len() > ticks_away as usize {
+                for packet in on_the_way.pop_front().expect("one of them") {
                     client.process_packet(&packet);
                 }
             }
@@ -1147,24 +1217,38 @@ mod tests {
             }
         }
         let count = |from, to| shown.iter().filter(|t| (from..to).contains(*t)).count();
-        assert_eq!(count(0, 3), 0, "held back behind the word that was lost");
-        assert!(count(3, 10) > 300, "the heap, once it had come");
-        assert!(count(10, 40) > 300, "and once more, when that had settled");
+        let there = 3 + ticks_away;
+        assert_eq!(
+            count(0, there),
+            0,
+            "held back behind the word that was lost"
+        );
+        assert!(count(there, there + 7) > 300, "the heap, once it had come");
+        let again = count(there + 7, 60);
+        assert!(again > 100, "the nearest once more, when that had settled");
+        assert_eq!(
+            count(60, 400),
+            0,
+            "and that is all they had missed ({ticks_away} away)"
+        );
     }
 
     /// Who has just taken something from a bag sees what is left in it whatever
-    /// room they have: they name what they take next by its row.
+    /// room they have, and whoever else is at it while they have much at all:
+    /// each names what they take next by its row.
     #[test]
-    fn whoever_took_something_sees_what_is_left() {
+    fn whoever_is_at_a_bag_sees_what_is_left() {
         const TAKER: ClientId = 7;
-        const OTHER: ClientId = 8;
+        const BESIDE: ClientId = 8;
+        const OTHER: ClientId = 9;
+        const ALL: [ClientId; 3] = [TAKER, BESIDE, OTHER];
         let mut server = RenetServer::new(crate::world::connection_config());
-        for id in [TAKER, OTHER] {
+        for id in ALL {
             server.add_connection(id);
             server.send_message(id, CHANNEL_SYSTEM, vec![0; 40_000]);
         }
-        let free = |s: &RenetServer, id| s.channel_available_memory(id, CHANNEL_SYSTEM);
-        let before = free(&server, TAKER);
+        let free = |s: &RenetServer| ALL.map(|id| s.channel_available_memory(id, CHANNEL_SYSTEM));
+        let [before, ..] = free(&server);
         let bag = LootBag::new(
             Vec3f::ZERO,
             Vec::new(),
@@ -1173,14 +1257,40 @@ mod tests {
             None,
             Instant::now(),
         );
-        show_bag(&mut server, &[TAKER, OTHER], &bag);
-        assert_eq!(
-            (free(&server, TAKER), free(&server, OTHER)),
-            (before, before)
-        );
-        show_bag_to(&mut server, &[TAKER, OTHER], &[TAKER], &bag);
-        assert!(free(&server, TAKER) < before);
-        assert_eq!(free(&server, OTHER), before);
+        show_bag(&mut server, &ALL, &bag);
+        assert_eq!(free(&server), [before; 3]);
+        // The taker has walked on since; the last of them stands further off
+        // than anybody can take from.
+        let connections: HashMap<ClientId, PerConnection> = ALL
+            .into_iter()
+            .zip([50.0, LOOT_PICKUP_RANGE - 0.1, LOOT_PICKUP_RANGE + 0.1])
+            .map(|(id, x)| {
+                let mut conn =
+                    PerConnection::from_spawn(crate::world::fuzzing::spawn(), Instant::now());
+                conn.pos = Vec3f { x, ..Vec3f::ZERO };
+                (id, conn)
+            })
+            .collect();
+        let left = |s: &mut RenetServer| show_what_is_left(s, &connections, &ALL, &[TAKER], &bag);
+        left(&mut server);
+        let [taker, beside, other] = free(&server);
+        assert!(taker < before && beside < before);
+        assert_eq!(other, before);
+        for id in ALL {
+            server.send_message(id, CHANNEL_SYSTEM, vec![0; 10_000]);
+        }
+        let [taker, beside, _] = free(&server);
+        left(&mut server);
+        assert!(free(&server)[0] < taker, "whatever room there is");
+        assert_eq!(free(&server)[1], beside);
+    }
+
+    /// A group is spoken to by itself, and who of it did not hear is named.
+    #[test]
+    fn who_did_not_hear_is_named() {
+        let line = "Bob did not hear that. Try again in a moment.";
+        assert_eq!(not_heard(&["Bob"]), line);
+        assert!(not_heard(&["Bob", "Mira"]).starts_with("Bob and Mira did not hear that."));
     }
 
     /// A heap of bodies and bags cuts nobody off. A message past the reliable

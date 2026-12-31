@@ -507,11 +507,13 @@ pub fn bind_world_socket(world_bind: &str) -> std::io::Result<UdpSocket> {
 /// Mint a renet `ConnectToken` signed with the shared netcode key. Called
 /// from the auth handler when the launcher hits `RequestWorldToken`.
 ///
-/// `account_id` (and the account's `is_gm` flag) are packed into the token's
-/// `user_data` so the world server can attribute the connection back to an
-/// account, and know whether it is a GM, without another DB round-trip on
-/// `ClientConnected`. The token is signed with the netcode private key, so a
-/// client cannot forge either field.
+/// `account_id`, the account's `is_gm` flag and `char_id` are packed into the
+/// token's `user_data`, so that the world can say whose the connection is. The
+/// token is signed with the netcode private key, so a client can forge none of
+/// them. It can answer a login with an old handshake of its own, which carries
+/// what was so then: the world asks whether the character is the one the token
+/// is for (`transport::own_places`), and the database whether the account is
+/// still a GM's (`tick/session.rs`).
 ///
 /// Returns `(token_bytes, expires_at_unix)` — the bytes are the wire form
 /// the launcher hands to the game .exe.
@@ -533,11 +535,10 @@ pub fn mint_connect_token(
     // user_data is fixed at 256 bytes. We pack:
     //   [0..8]  account_id (LE u64)
     //   [8]     is_gm (0 / 1)
-    //   [9..]   zeros (future: premium flag, group hint, etc.)
-    // `account_in` and `gm_in`, below, read it.
-    let mut user_data = [0u8; 256];
-    user_data[..8].copy_from_slice(&account_id.to_le_bytes());
-    user_data[8] = is_gm as u8;
+    //   [9..17] char_id (LE u64)
+    //   [17..]  zeros (future: premium flag, group hint, etc.)
+    // `account_in`, `gm_in` and `character_in`, below, read it.
+    let user_data = packed(account_id, is_gm, char_id);
 
     let token = ConnectToken::generate(
         now,
@@ -558,7 +559,17 @@ pub fn mint_connect_token(
     Ok((bytes, expires_at_unix))
 }
 
-/// The account a connect token was made for (`mint_connect_token`).
+/// Whose a connect token is, as it is packed into its `user_data`
+/// (`mint_connect_token`).
+fn packed(account_id: i64, is_gm: bool, char_id: u64) -> [u8; 256] {
+    let mut user_data = [0u8; 256];
+    user_data[..8].copy_from_slice(&account_id.to_le_bytes());
+    user_data[8] = is_gm as u8;
+    user_data[9..17].copy_from_slice(&char_id.to_le_bytes());
+    user_data
+}
+
+/// The account a connect token was made for.
 fn account_in(user_data: &[u8; 256]) -> i64 {
     let mut account = [0u8; 8];
     account.copy_from_slice(&user_data[..8]);
@@ -568,6 +579,13 @@ fn account_in(user_data: &[u8; 256]) -> i64 {
 /// Whether it was a GM's when the token was made.
 fn gm_in(user_data: &[u8; 256]) -> bool {
     user_data[8] != 0
+}
+
+/// The character it lets in.
+fn character_in(user_data: &[u8; 256]) -> u64 {
+    let mut character = [0u8; 8];
+    character.copy_from_slice(&user_data[9..17]);
+    u64::from_le_bytes(character)
 }
 
 /// Production entry — binds from `cfg.world_bind` and runs the tick loop

@@ -58,8 +58,9 @@ pub(super) async fn run_upkeep(
     //    Logged while anyone is in the world, and with nobody in it only
     //    when a tick overran (a slow disk with no players still deserves a
     //    line) or a step was refused (its sender may have left since);
-    //    otherwise the window just resets.
+    //    otherwise the window just resets. And who has filled the journal.
     if now.duration_since(*last_health_report) >= ENEMY_FAN_REPORT_INTERVAL {
+        crate::journal::say_what_was_left_out();
         let report = tick_health.take_report();
         if !in_world_ids.is_empty() || report.demands_a_line() {
             tracing::info!(

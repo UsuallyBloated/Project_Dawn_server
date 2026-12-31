@@ -198,6 +198,14 @@ impl GroupManager {
         }
     }
 
+    /// Whether the two are in one group, and it takes its loot as it comes.
+    pub fn free_for_all(&self, a: ClientId, b: ClientId) -> bool {
+        self.same_group(a, b)
+            && self
+                .group_of(a)
+                .is_some_and(|group| group.loot_mode == LootMode::FreeForAll)
+    }
+
     /// Pick the next Round-Robin loot recipient for a corpse owned by
     /// `killer`'s group, advancing the turn pointer past them. `eligible`
     /// filters candidates (the caller checks online + in range). Returns

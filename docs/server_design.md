@@ -150,8 +150,8 @@ The single most important table in this document. **Server owns everything that 
 Launcher → POST WebSocket `Register { username, password, email? }`.
 
 - Username: 3–20 chars, `[a-zA-Z0-9_]`, unique.
-- Password: ≥8 chars, no other restrictions for alpha. Hashed with **Argon2id** at default parameters before insert.
-- Email: optional in alpha (used later for password reset).
+- Password: 8 to 128 characters, no other restrictions for alpha. Hashed with **Argon2id** at default parameters before insert, two at a time for everybody (a hash is a third of a second of a processor).
+- Email: optional in alpha (used later for password reset), 254 characters at the most.
 
 Server replies `RegisterOk { account_id }` or `Error { code, msg }`.
 
@@ -160,11 +160,12 @@ Server replies `RegisterOk { account_id }` or `Error { code, msg }`.
 Launcher → `Login { username, password, client_version }`.
 
 Server:
-1. Look up account by username.
-2. Verify password against argon2 hash.
-3. Check `client_version` against the minimum in force: `config::MIN_CLIENT_VERSION`, compiled into the server, or the host's `PROJECTDAWN_MIN_CLIENT_VERSION` when that is higher (it can raise the minimum, never lower it). On mismatch → `Error { code: "version_mismatch", msg }`, the message telling the player their copy is out of date. This is the only thing that turns an old build away: the world protocol id does not (the client takes it from the connect token).
-4. Create row in `sessions` table: random 256-bit token, account_id, issued_at, expires_at = now + 30 minutes, last_seen = now.
-5. Reply `LoginOk { session_token, account_id, characters: [...], world_endpoint, is_gm }`.
+1. Check `client_version` against the minimum in force: `config::MIN_CLIENT_VERSION`, compiled into the server, or the host's `PROJECTDAWN_MIN_CLIENT_VERSION` when that is higher (it can raise the minimum, never lower it). On mismatch → `Error { code: "version_mismatch", msg }`, the message telling the player their copy is out of date. This is the only thing that turns an old build away: the world protocol id does not (the client takes it from the connect token).
+2. Ask the rate limiter for this address, unless the host has it off (`PD_NO_RATE_LIMIT`): five wrong logins in a minute. A right one gives back the attempt it took, and only that.
+3. Look up account by username.
+4. Verify password against argon2 hash (against a stand-in when there is no such account, so the time taken says nothing).
+5. Create row in `sessions` table: random 256-bit token, account_id, issued_at, expires_at = now + 30 minutes, last_seen = now; in the same transaction the account's expired rows go. Ten a minute for one account. Nothing is written if the password was changed while it was being verified.
+6. Reply `LoginOk { session_token, account_id, characters: [...], world_endpoint, is_gm }`.
 
 `world_endpoint` is `"<tailscale-ip>:7777"` for the alpha. Provided by server config so the launcher doesn't hardcode it.
 
@@ -172,14 +173,14 @@ Server:
 
 - Tokens expire 30 minutes after they were issued.
 - A request to the auth service that carries one updates its `last_seen`, once a minute at the most (every request did until 2026-12-31, and a client that sent them without end kept the database from everybody's saves).
-- Logout / disconnect → server sets `expires_at = now`.
-- On token expiry mid-game, server kicks with `KickReason { code: "session_expired" }`. Launcher re-auth flow kicks in.
+- Logout → the row is deleted. A connection that closes does nothing to it.
+- A session that expires puts nobody out of the world: it is asked for at the login port alone (the character list, making and deleting one, the way into the world). The launcher logs in again when it is told `session_expired`.
 - Tokens are opaque random bytes, not JWTs (simpler for alpha; revoke is just a DELETE).
 
 ### Banning
 
 - `accounts.is_banned BOOLEAN` and `accounts.ban_reason TEXT NULL`. Login with `is_banned = TRUE` → `Error { code: "banned", msg: ban_reason }`.
-- GM command sets the flag and kicks any active sessions.
+- The operator sets the flag at the host's shell (`admin_account -- ban <username> [reason]`), which also deletes the account's sessions. The world asks for new bans every ten seconds and puts out whoever is one.
 
 ---
 

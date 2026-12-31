@@ -8,7 +8,7 @@ use super::{
     entity::Entity,
     groups::{Group, GroupId, GroupManager},
     loot::LootBag,
-    tick::PVP_OFF_AFTER,
+    tick::{goes_off_at, PVP_OFF_AFTER},
     CHANNEL_POSITION, CHANNEL_SYSTEM,
 };
 use bincode::config::standard as bincode_cfg;
@@ -491,14 +491,15 @@ pub enum Outcome {
     },
     /// Player → server chat. Handler returns this; the tick loop fans
     /// `ChatMessage` to recipients based on `channel`:
-    /// - Say  → in-AOI peers (3×3 cell neighbourhood, sender excluded)
+    /// - Say  → in-world peers within `SAY_RANGE` (sender excluded)
     /// - Shout / Ooc → every in-world peer (sender excluded)
+    /// - Group → the sender's group (sender excluded), who are named to the
+    ///   sender where they had no room for it
     /// - Tell → the one connection whose `name` matches `target_name`
     ///   (case-insensitive). On no-match the tick loop sends a system
     ///   `ChatMessage` back to the sender.
-    /// - Other channels (Group, Guild, Raid, Auction, System) are
-    ///   intentionally ignored here — Group is RPC-driven by
-    ///   GroupManager today; the others are unimplemented.
+    /// - The others (Guild, Raid, Auction, System) are ignored: nobody may
+    ///   speak on them yet.
     ChatFanOut {
         channel: protocol::world::ChatChannel,
         text: String,
@@ -974,9 +975,8 @@ pub fn handle_message(
             // if the app-layer message disagrees, hang up.
             if char_id != conn.char_id as u64 {
                 tracing::warn!(
-                    expected = conn.char_id,
+                    char_id = conn.char_id,
                     got = char_id,
-                    %client_id,
                     "Connect char_id mismatch — kicking"
                 );
                 send_kick(server, client_id, KickCode::Unknown, "char_id mismatch");
@@ -1595,7 +1595,8 @@ pub fn handle_message(
                 conn.pvp_off_at = None;
                 send_system_line(server, client_id, "PvP override: on");
             } else if conn.pvp_override_on {
-                let at = *conn.pvp_off_at.get_or_insert(now + PVP_OFF_AFTER);
+                conn.pvp_off_at.get_or_insert(now + PVP_OFF_AFTER);
+                let at = goes_off_at(conn).unwrap_or(now);
                 let left = at.saturating_duration_since(now).as_secs_f32().ceil();
                 let line = format!("PvP override: off in {left} seconds");
                 send_system_line(server, client_id, &line);
@@ -3240,8 +3241,8 @@ pub fn send_entity_despawn(server: &mut RenetServer, recipient_id: ClientId, ent
 
 /// Private `LootGranted` to a single recipient — the looter whose
 /// `LootItem` / `LootAll` intent landed. The client adds the stack
-/// to local inventory; the bag's wire-side state goes out separately
-/// to every in_world peer as a fresh `LootBagSpawn` snapshot.
+/// to local inventory; what is left in the bag goes out separately
+/// (`fanout::show_what_is_left`).
 pub fn send_loot_granted(
     server: &mut RenetServer,
     recipient_id: ClientId,
@@ -3265,11 +3266,12 @@ pub fn send_loot_rejected(server: &mut RenetServer, recipient_id: ClientId, reas
 }
 
 /// PD_W0014 — private one-line group notice (combat-log text) to a single
-/// recipient. Used by the `/autosplit` toggle fan-out; mirrors
-/// `send_loot_rejected`'s single-recipient shape.
+/// recipient. Used by the `/autosplit` toggle fan-out: whose coin is shared is
+/// told once and never again, so it goes out while there is any room to speak
+/// of (`NOTICE_ROOM`).
 pub fn send_group_notice(server: &mut RenetServer, recipient_id: ClientId, text: String) {
     let msg = ServerWorldMsg::GroupNotice { text };
-    show(server, &[recipient_id], &msg, None);
+    send_with_room(server, &[recipient_id], &msg, &[], NOTICE_ROOM);
 }
 
 /// Track 6 sub-task 5 — forward a pending group invite to the
@@ -3283,7 +3285,7 @@ pub fn send_group_invited(
     from_name: String,
 ) -> bool {
     let msg = ServerWorldMsg::GroupInvited { from_id, from_name };
-    send_with_room(server, &[invitee_id], &msg, None, TALK_ROOM)
+    send_with_room(server, &[invitee_id], &msg, &[], TALK_ROOM)
 }
 
 /// Track 6 sub-task 5 — fan the current group roster to every online
@@ -3306,7 +3308,7 @@ pub fn fan_group_roster(
         members,
         loot_mode,
     };
-    send_with_room(server, recipients, &msg, None, kept_free);
+    send_with_room(server, recipients, &msg, &[], kept_free);
 }
 
 /// The roster rows for a group: each member still connected, with the level
@@ -3353,13 +3355,18 @@ pub fn fan_current_roster(
     }
 }
 
-/// Sends `group`'s roster as it stands to `recipients`, who are in it.
+/// Sends `group`'s roster as it stands to `recipients`, who are in it. Not one
+/// of a single name: whoever has invited somebody, and not been answered, is on
+/// the books as a group of one, and is in no group as far as they know.
 pub fn send_roster(
     server: &mut RenetServer,
     connections: &HashMap<ClientId, PerConnection>,
     group: &Group,
     recipients: &[ClientId],
 ) {
+    if group.members.len() < 2 {
+        return;
+    }
     let rows = group_member_rows(connections, &group.members);
     let mode = group.loot_mode.to_u8();
     fan_group_roster(server, recipients, group.id, group.leader, rows, mode);
@@ -3616,7 +3623,7 @@ pub fn fan_out_health_update(
     max_hp: f32,
 ) {
     let msg = ServerWorldMsg::HealthUpdate { id, hp, max_hp };
-    show(server, recipients, &msg, Some(id));
+    show(server, recipients, &msg, &[id]);
 }
 
 /// Track 6 sub-task 3b — fan out a ManaUpdate. Used by the CastSpell
@@ -3629,7 +3636,7 @@ pub fn fan_out_mana_update(
     max_mp: f32,
 ) {
     let msg = ServerWorldMsg::ManaUpdate { id, mp, max_mp };
-    show(server, recipients, &msg, Some(id));
+    show(server, recipients, &msg, &[id]);
 }
 
 /// Build a Position message for `entity`. Returns encoded bytes for
@@ -3663,7 +3670,7 @@ pub fn fan_out_entity_target(
     target: Option<protocol::world::EntityId>,
 ) {
     let msg = ServerWorldMsg::EntityTarget { id, target };
-    show(server, recipients, &msg, Some(id));
+    show(server, recipients, &msg, &[id]);
 }
 
 /// Tell one client, in plain words, why the server refused something.
@@ -3864,7 +3871,7 @@ pub fn fan_out_chat_message(
     } else {
         TALK_ROOM
     };
-    send_with_room(server, recipients, &msg, None, kept_free)
+    send_with_room(server, recipients, &msg, &[], kept_free)
 }
 
 /// What the room sees somebody do, in words (the eating emote): a System line,
@@ -3877,7 +3884,7 @@ pub fn fan_out_emote(server: &mut RenetServer, recipients: &[ClientId], text: &s
         text: text.to_string(),
         lang: String::new(),
     };
-    send_with_room(server, recipients, &msg, None, TALK_ROOM);
+    send_with_room(server, recipients, &msg, &[], TALK_ROOM);
 }
 
 pub fn send_inspect_result(
@@ -3931,6 +3938,35 @@ pub fn fan_out_enemy_spawn(
     for &recipient_id in recipients {
         server.send_message(recipient_id, CHANNEL_SYSTEM, bytes.clone());
     }
+    fan_out_what_is_on_it(server, recipients, entity);
+}
+
+/// The word that goes with a creature's spawn when there is anything on it. It
+/// is told of again only when that changes (`Entity::status_moved`): whoever
+/// came upon a pet with ten minutes of haste on it, or a creature somebody else
+/// had rooted, saw nothing there, and woke what was asleep.
+fn fan_out_what_is_on_it(server: &mut RenetServer, recipients: &[ClientId], entity: &Entity) {
+    if !entity.status_pairs().is_empty() {
+        fan_out_pet_buff_snapshot(server, recipients, entity);
+    }
+}
+
+/// Track 13 — fan a BuffSnapshot for a pet's or a mob's status under its
+/// id, so the owner + bystanders render its buff bar (the client routes
+/// the snapshot by id partition). Mirror of `fan_out_buff_snapshot`.
+/// Since spell batch step 5 the payload is `Entity::status_pairs`: buffs,
+/// DoTs and crowd control, so a mob's target frame shows what is on it.
+/// Shown like anything else (`show`), to a pet's owner whatever room there is.
+pub fn fan_out_pet_buff_snapshot(
+    server: &mut RenetServer,
+    recipients: &[ClientId],
+    entity: &Entity,
+) {
+    let msg = ServerWorldMsg::BuffSnapshot {
+        target: entity.id,
+        buffs: entity.status_pairs(),
+    };
+    show(server, recipients, &msg, entity.owner.as_slice());
 }
 
 /// Track 13.2 — fan out a full `InventorySnapshot` privately to one
@@ -4024,6 +4060,7 @@ pub fn fan_out_pet_spawn(
     for &recipient_id in recipients {
         server.send_message(recipient_id, CHANNEL_SYSTEM, bytes.clone());
     }
+    fan_out_what_is_on_it(server, recipients, entity);
 }
 
 /// The spawn message for anything in the `enemies` map: `PetSpawn` for a
@@ -4039,13 +4076,6 @@ pub fn fan_out_entity_spawn(server: &mut RenetServer, recipients: &[ClientId], e
     }
 }
 
-/// Fan out `conn`'s cached resources to every recipient as three separate
-/// ServerWorldMsg variants (HealthUpdate / ManaUpdate / StaminaUpdate).
-/// Each variant is encoded once and the bytes cloned per recipient —
-/// matches the Position fan-out pattern.
-///
-/// No-op if the connection has never broadcast a `ResourceUpdate` (we
-/// have nothing meaningful to send and don't want to broadcast zeros).
 /// Fan out a CastStart for `caster` to every recipient. Encoded once and
 /// cloned per recipient. Used both for live broadcast (sender → other
 /// in_world peers) and late-joiner seed (server → newcomer with remaining
@@ -4062,14 +4092,14 @@ pub fn fan_out_cast_start(
         spell_name,
         duration,
     };
-    show(server, recipients, &msg, None);
+    show(server, recipients, &msg, &[]);
 }
 
 /// A jump's one-shot to the players who can see the jumper (the jumper is
 /// not among `recipients`; their own client already played the hop).
 pub fn fan_out_player_jumped(server: &mut RenetServer, recipients: &[ClientId], id: u64) {
     let msg = ServerWorldMsg::PlayerJumped { id };
-    show(server, recipients, &msg, None);
+    show(server, recipients, &msg, &[]);
 }
 
 pub fn fan_out_cast_complete(
@@ -4079,7 +4109,7 @@ pub fn fan_out_cast_complete(
     spell_name: String,
 ) {
     let msg = ServerWorldMsg::CastComplete { caster, spell_name };
-    show(server, recipients, &msg, None);
+    show(server, recipients, &msg, &[]);
 }
 
 pub fn fan_out_cast_fail(
@@ -4089,12 +4119,16 @@ pub fn fan_out_cast_fail(
     reason: String,
 ) {
     let msg = ServerWorldMsg::CastFail { caster, reason };
-    show(server, recipients, &msg, Some(caster));
+    show(server, recipients, &msg, &[caster]);
 }
 
 /// Fan out a combat hit. The attacker's `caster` id, the target's id,
 /// and the damage payload travel verbatim. Encoded once, cloned per
 /// recipient — same pattern as the other fan-outs.
+///
+/// A blow, like a miss and all else below, is about both of the two, and either
+/// is told whatever room there is: one that lands stands a seated player up, and
+/// their own client has only this to know it by.
 pub fn fan_out_hit(
     server: &mut RenetServer,
     recipients: &[ClientId],
@@ -4111,7 +4145,7 @@ pub fn fan_out_hit(
         crit,
         dmg_type,
     };
-    show(server, recipients, &msg, None);
+    show(server, recipients, &msg, &[attacker, target]);
 }
 
 /// PD_W0025 — announce a server-authoritative weapon proc so the client renders
@@ -4137,7 +4171,7 @@ pub fn fan_out_proc_triggered(
         crit,
         dmg_type,
     };
-    show(server, recipients, &msg, None);
+    show(server, recipients, &msg, &[attacker, target]);
 }
 
 /// Track 6 — broadcast a DamageShieldTrigger so both attacker + defender
@@ -4156,12 +4190,12 @@ pub fn fan_out_damage_shield_trigger(
         amount,
         shield_name,
     };
-    show(server, recipients, &msg, None);
+    show(server, recipients, &msg, &[attacker, defender]);
 }
 
 pub fn fan_out_miss(server: &mut RenetServer, recipients: &[ClientId], attacker: u64, target: u64) {
     let msg = ServerWorldMsg::Miss { attacker, target };
-    show(server, recipients, &msg, None);
+    show(server, recipients, &msg, &[attacker, target]);
 }
 
 pub fn fan_out_evade(
@@ -4171,7 +4205,7 @@ pub fn fan_out_evade(
     target: u64,
 ) {
     let msg = ServerWorldMsg::Evade { attacker, target };
-    show(server, recipients, &msg, None);
+    show(server, recipients, &msg, &[attacker, target]);
 }
 
 pub fn fan_out_entity_died(server: &mut RenetServer, recipients: &[ClientId], entity_id: u64) {
@@ -4200,7 +4234,7 @@ pub fn fan_out_buff_snapshot(
         target: conn.char_id as u64,
         buffs: payload,
     };
-    show(server, recipients, &msg, Some(conn.char_id as ClientId));
+    show(server, recipients, &msg, &[conn.char_id as ClientId]);
 }
 
 // ── PD_W0028 — trade window fans, all private per-party. ──
@@ -4465,7 +4499,7 @@ pub fn fan_out_resources(server: &mut RenetServer, recipients: &[ClientId], conn
         },
     ];
     for update in &updates {
-        show(server, recipients, update, Some(id));
+        show(server, recipients, update, &[id]);
     }
 }
 
@@ -4543,7 +4577,10 @@ pub const SHOW_ROOM: usize = 32 * 1024;
 /// How much has to be free for what others say: three quarters. Talk fills a
 /// quarter of a channel and no more, so that two people shouting never take
 /// the room that health bars and loot are shown in.
-const TALK_ROOM: usize = 48 * 1024;
+pub const TALK_ROOM: usize = 48 * 1024;
+
+/// How much has to be free for what is told a group once: a quarter.
+const NOTICE_ROOM: usize = 16 * 1024;
 
 /// Whether what `client` has yet to acknowledge leaves `kept_free` bytes of its
 /// channel over.
@@ -4553,12 +4590,13 @@ pub fn room_for(server: &RenetServer, client: ClientId, kept_free: usize) -> boo
 
 /// Sends `msg` to those of `recipients` who have room to be shown it
 /// (`SHOW_ROOM`), and to `whose` whether there is room or not: what is about a
-/// player's own character is theirs to know.
+/// player's own character is theirs to know. (An id that is no player's is
+/// nobody's.)
 pub fn show(
     server: &mut RenetServer,
     recipients: &[ClientId],
     msg: &ServerWorldMsg,
-    whose: Option<ClientId>,
+    whose: &[ClientId],
 ) {
     send_with_room(server, recipients, msg, whose, SHOW_ROOM);
 }
@@ -4569,7 +4607,7 @@ fn send_with_room(
     server: &mut RenetServer,
     recipients: &[ClientId],
     msg: &ServerWorldMsg,
-    whose: Option<ClientId>,
+    whose: &[ClientId],
     kept_free: usize,
 ) -> bool {
     if recipients.is_empty() {
@@ -4580,7 +4618,7 @@ fn send_with_room(
     };
     let mut all = true;
     for &recipient in recipients {
-        if whose == Some(recipient) || room_for(server, recipient, kept_free) {
+        if whose.contains(&recipient) || room_for(server, recipient, kept_free) {
             server.send_message(recipient, CHANNEL_SYSTEM, bytes.clone());
         } else {
             all = false;
@@ -4662,7 +4700,7 @@ fn warn_decode_failure(client_id: ClientId, error: &dyn std::fmt::Display) {
         }
         _ => {
             let suppressed = window.map(|(_, count)| count).unwrap_or(0);
-            tracing::warn!(%client_id, error = %error, suppressed_last_second = suppressed, "failed to bincode-decode ClientWorldMsg");
+            tracing::warn!(client_id, error = %error, suppressed_last_second = suppressed, "failed to bincode-decode ClientWorldMsg");
             *window = Some((now, 0));
         }
     }
@@ -4768,7 +4806,7 @@ mod tests {
         let to = &[PLAYER];
         type Tell<'a> = &'a dyn Fn(&mut RenetServer, u64);
         let ordinary = protocol::world::DamageType::Physical;
-        let shown: [(&str, Tell); 14] = [
+        let shown: [(&str, Tell); 13] = [
             ("a cast begun", &|s, id| {
                 fan_out_cast_start(s, to, id, "Smite".into(), 1.0)
             }),
@@ -4792,9 +4830,6 @@ mod tests {
             ("a line of chat", &|s, _| {
                 fan_out_chat_message(s, to, "Somebody", ChatChannel::Shout, &longest);
             }),
-            ("a group's notice", &|s, _| {
-                send_group_notice(s, PLAYER, "Somebody has a new hat.".into())
-            }),
             ("an invitation", &|s, id| {
                 send_group_invited(s, PLAYER, id, "Somebody".into());
             }),
@@ -4809,11 +4844,28 @@ mod tests {
             assert!(server.is_connected(PLAYER), "cut off by {what}");
             assert!(free(&server) >= SHOW_ROOM - 2_048, "{what}");
         }
-        // Their own health, a refusal of theirs, a word from the server.
+        // Their own blows, health and mana, a refusal of theirs, a word from the
+        // server.
         let mut before = free(&server);
-        for (what, tell) in &shown[7..9] {
+        for (what, tell) in shown[3..6].iter().chain(&shown[7..9]) {
             tell(&mut server, PLAYER);
             assert!(free(&server) < before, "their own {what}");
+            before = free(&server);
+        }
+        // And the blows they take, whoever deals them.
+        let hit = |s: &mut RenetServer| fan_out_hit(s, to, OTHER, PLAYER, 3, false, ordinary);
+        let shield = |s: &mut RenetServer| {
+            fan_out_damage_shield_trigger(s, to, PLAYER, OTHER, 3, "Thorns".into())
+        };
+        let taken: [&dyn Fn(&mut RenetServer); 4] = [
+            &hit,
+            &|s| fan_out_miss(s, to, OTHER, PLAYER),
+            &|s| fan_out_evade(s, to, OTHER, PLAYER),
+            &shield,
+        ];
+        for (n, tell) in taken.iter().enumerate() {
+            tell(&mut server);
+            assert!(free(&server) < before, "blow {n}");
             before = free(&server);
         }
         fan_out_cast_fail(&mut server, to, PLAYER, "You are stunned.".into());
@@ -4821,6 +4873,91 @@ mod tests {
         before = free(&server);
         send_system_line(&mut server, PLAYER, "The world is being restarted.");
         assert!(free(&server) < before, "the server's word");
+        // Whose coin is shared is told once, and has the next quarter to itself.
+        before = free(&server);
+        send_group_notice(&mut server, PLAYER, "Somebody set auto-split off.".into());
+        assert!(free(&server) < before, "a group's notice");
+        for _ in 0..10_000 {
+            send_group_notice(&mut server, PLAYER, "Somebody set auto-split off.".into());
+        }
+        assert!(free(&server) >= NOTICE_ROOM - 2_048 && server.is_connected(PLAYER));
+    }
+
+    /// Whoever is sent a creature is told what is on it in the same breath, and
+    /// nothing where there is nothing.
+    #[test]
+    fn a_creature_comes_into_view_with_what_is_on_it() {
+        const VIEWER: ClientId = 7;
+        let mut server = RenetServer::new(connection_config());
+        let mut client = server.new_local_client(VIEWER);
+        let now = Instant::now();
+        let template = super::super::pet_templates::lookup("skeleton").expect("a skeleton");
+        for owner in [None, Some(99)] {
+            let mut entity = Entity::from_spawn(0, Vec3f::ZERO, template.clone(), now);
+            if owner.is_some() {
+                entity.id = super::super::entity::mint_pet_id();
+                entity.owner = owner;
+            }
+            for held in [false, true] {
+                if held {
+                    entity.apply_cc(super::super::entity::ActiveCc::new_root(30.0));
+                }
+                fan_out_entity_spawn(&mut server, &[VIEWER], &entity);
+                server
+                    .process_local_client(VIEWER, &mut client)
+                    .expect("the viewer's client");
+                let mut told = Vec::new();
+                while let Some(bytes) = client.receive_message(CHANNEL_SYSTEM) {
+                    let (msg, _): (ServerWorldMsg, _) =
+                        bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
+                            .expect("ours");
+                    told.push(msg);
+                }
+                let (spawn, rest) = told.split_first().expect("the spawn");
+                let of_its_kind = match owner {
+                    None => {
+                        matches!(spawn, ServerWorldMsg::EnemySpawn { id, .. } if *id == entity.id)
+                    }
+                    Some(_) => {
+                        matches!(spawn, ServerWorldMsg::PetSpawn { id, .. } if *id == entity.id)
+                    }
+                };
+                assert!(of_its_kind, "{spawn:?}");
+                match rest {
+                    [] => assert!(!held, "nobody was told it is rooted"),
+                    [ServerWorldMsg::BuffSnapshot { target, buffs }] => {
+                        assert!(held && *target == entity.id, "{buffs:?}");
+                        assert_eq!(buffs.len(), 1);
+                        assert_eq!(buffs[0].0, "Rooted");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
+    /// Whoever has invited somebody and not been answered is on the books as a
+    /// group of one, and is told of no group; two are one.
+    #[test]
+    fn a_group_of_one_is_no_group_to_anybody() {
+        let now = Instant::now();
+        let mut server = RenetServer::new(connection_config());
+        let mut connections = HashMap::new();
+        for id in [1, 2] {
+            server.add_connection(id);
+            let conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+            connections.insert(id, conn);
+        }
+        let mut groups = GroupManager::new();
+        let gid = groups.record_invite(1, 2);
+        let free = |s: &RenetServer, id| s.channel_available_memory(id, CHANNEL_SYSTEM);
+        let whole = free(&server, 1);
+        let group = groups.group_of(1).expect("on the books");
+        send_roster(&mut server, &connections, group, &[1]);
+        assert_eq!(free(&server, 1), whole);
+        assert_eq!(groups.accept(2, 1), Some(gid));
+        fan_current_roster(&mut server, &connections, &groups, gid);
+        assert!(free(&server, 1) < whole && free(&server, 2) < whole);
     }
 
     /// Somebody of `fuzzing::spawn` in the world, and what one message of
@@ -4870,12 +5007,14 @@ mod tests {
     }
 
     /// /pvp goes off in its own time, counted from when that was first asked
-    /// for; and turned on again it is on, with nothing left of the asking.
+    /// for and from the last blow of whoever asked; and turned on again it is
+    /// on, with nothing left of the asking.
     #[test]
     fn pvp_goes_off_in_its_own_time() {
         let start = Instant::now();
         let (mut server, mut conn, id) = in_the_world(start);
-        for (after, on, is_on, off_at, what) in [
+        let after = |secs| start + std::time::Duration::from_secs(secs);
+        for (at, on, is_on, off_at, what) in [
             (0, false, false, None, "it was not on"),
             (1, true, true, None, "on"),
             (2, false, true, Some(12), "asked"),
@@ -4883,12 +5022,23 @@ mod tests {
             (6, true, true, None, "on after all"),
             (7, false, true, Some(17), "and asked once more"),
         ] {
-            let now = start + std::time::Duration::from_secs(after);
             let turn = ClientWorldMsg::PvpToggle { on };
-            handle_message(&mut server, &mut conn, id, turn, now);
-            let at = conn.pvp_off_at.map(|at| (at - start).as_secs());
+            handle_message(&mut server, &mut conn, id, turn, after(at));
+            let at = goes_off_at(&conn).map(|at| (at - start).as_secs());
             assert_eq!((conn.pvp_override_on, at), (is_on, off_at), "{what}");
         }
+        // Whoever struck before they asked is out no later for it, and whoever
+        // strikes in the last of the ten seconds has ten more.
+        for (struck, off_at) in [(3, 17), (16, 26)] {
+            conn.struck_a_player_at = Some(after(struck));
+            assert_eq!(
+                goes_off_at(&conn),
+                Some(after(off_at)),
+                "struck at {struck}"
+            );
+        }
+        conn.pvp_off_at = None;
+        assert_eq!(goes_off_at(&conn), None, "nobody asked");
     }
 
     /// A gem with nothing in it has nothing to forget, and nothing is written.

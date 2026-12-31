@@ -28,8 +28,10 @@ pub async fn open(database_url: &str) -> anyhow::Result<SqlitePool> {
     open_with(database_url, 8).await
 }
 
-/// The login port's own few, so that what strangers ask of it never stands in
-/// line before what the world is waiting for in the middle of a tick.
+/// The login port's own few, so that no crowd of strangers has the world wait
+/// for a connection in the middle of a tick. The database's one writer they
+/// share: what an account may have written over these is limited by itself
+/// (`auth/account_budget.rs`).
 pub async fn open_for_logins(database_url: &str) -> anyhow::Result<SqlitePool> {
     open_with(database_url, 4).await
 }
@@ -107,10 +109,13 @@ pub async fn create_account(
 
 // ─── Login & sessions ────────────────────────────────────────────────────
 
-pub struct LoginOutcome {
+/// Somebody who has given the right password for an account, and has no session
+/// yet.
+pub struct RightPassword {
     pub account_id: i64,
     pub is_gm: bool,
-    pub session_token_hex: String,
+    /// What the password was compared with.
+    password_hash: String,
 }
 
 #[derive(FromRow)]
@@ -126,7 +131,7 @@ pub async fn verify_login(
     pool: &SqlitePool,
     username: &str,
     password: &str,
-) -> AuthResult<LoginOutcome> {
+) -> AuthResult<RightPassword> {
     let row: Option<AccountAuthRow> = sqlx::query_as(
         "SELECT id, password_hash, is_gm, is_banned, ban_reason
          FROM accounts WHERE username = ?1 COLLATE NOCASE",
@@ -156,21 +161,24 @@ pub async fn verify_login(
         return Err(AuthError::AuthFailed);
     }
 
-    let token = issue_session(pool, row.id).await?;
-
-    sqlx::query("UPDATE accounts SET last_login = CURRENT_TIMESTAMP WHERE id = ?1")
-        .bind(row.id)
-        .execute(pool)
-        .await?;
-
-    Ok(LoginOutcome {
+    Ok(RightPassword {
         account_id: row.id,
         is_gm: row.is_gm,
-        session_token_hex: token,
+        password_hash: row.password_hash,
     })
 }
 
-pub async fn issue_session(pool: &SqlitePool, account_id: i64) -> AuthResult<String> {
+/// Begins a session for whoever gave the right password, and answers its token.
+///
+/// Comparing a password takes a while, and an operator may have changed it
+/// meanwhile: the reset ends every session there is, and this one would have
+/// begun after it, for somebody who only knows the old one. So the password
+/// must still be the one that was compared. (A ban made meanwhile bites at the
+/// session's first use, `touch_session`.)
+///
+/// The account's sessions that have run out go with it. Nothing else takes them
+/// away, and there was one for every login there had ever been.
+pub async fn begin_session(pool: &SqlitePool, login: &RightPassword) -> AuthResult<String> {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     let token_hex = hex::encode(bytes);
@@ -178,16 +186,31 @@ pub async fn issue_session(pool: &SqlitePool, account_id: i64) -> AuthResult<Str
     let now = Utc::now();
     let expires = now + SESSION_TTL;
 
-    sqlx::query(
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM sessions WHERE account_id = ?1 AND expires_at < ?2")
+        .bind(login.account_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    let begun = sqlx::query(
         "INSERT INTO sessions (token, account_id, issued_at, expires_at, last_seen)
-         VALUES (?1, ?2, ?3, ?4, ?3)",
+         SELECT ?1, id, ?3, ?4, ?3 FROM accounts WHERE id = ?2 AND password_hash = ?5",
     )
     .bind(&bytes[..])
-    .bind(account_id)
+    .bind(login.account_id)
     .bind(now)
     .bind(expires)
-    .execute(pool)
+    .bind(&login.password_hash)
+    .execute(&mut *tx)
     .await?;
+    if begun.rows_affected() == 0 {
+        return Err(AuthError::AuthFailed);
+    }
+    sqlx::query("UPDATE accounts SET last_login = CURRENT_TIMESTAMP WHERE id = ?1")
+        .bind(login.account_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
 
     Ok(token_hex)
 }
@@ -233,12 +256,21 @@ pub async fn touch_session(pool: &SqlitePool, token_hex: &str) -> AuthResult<i64
     Ok(account_id)
 }
 
+/// Ends a session. One that was made up is looked for and no more: a DELETE
+/// takes the database's one writer whether or not there is anything to delete,
+/// and this asks for no password.
 pub async fn revoke_session(pool: &SqlitePool, token_hex: &str) -> AuthResult<()> {
     let bytes = decode_token(token_hex)?;
-    sqlx::query("DELETE FROM sessions WHERE token = ?1")
+    let there = sqlx::query("SELECT 1 FROM sessions WHERE token = ?1")
         .bind(&bytes[..])
-        .execute(pool)
+        .fetch_optional(pool)
         .await?;
+    if there.is_some() {
+        sqlx::query("DELETE FROM sessions WHERE token = ?1")
+            .bind(&bytes[..])
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 
@@ -2242,6 +2274,14 @@ mod test_support {
         (pool, tmp)
     }
 
+    /// A session for somebody who knows the password.
+    pub(super) async fn log_in(pool: &SqlitePool, username: &str, password: &str) -> String {
+        let login = verify_login(pool, username, password)
+            .await
+            .expect("the password is right");
+        begin_session(pool, &login).await.expect("a session")
+    }
+
     /// Bound from birth (spell batch step 1): a new character loads with a
     /// bind at the starter spawn, never with none.
     #[tokio::test]
@@ -2265,7 +2305,7 @@ mod test_support {
 
 #[cfg(test)]
 mod session_tests {
-    use super::test_support::fresh_pool;
+    use super::test_support::{fresh_pool, log_in};
     use super::*;
 
     /// When a session was last used is written once a minute and not for each
@@ -2274,10 +2314,10 @@ mod session_tests {
     #[tokio::test]
     async fn a_session_in_use_is_written_once_a_minute() {
         let (pool, _tmp) = fresh_pool().await;
-        let account = create_account(&pool, "often", "password123", None)
+        create_account(&pool, "often", "password123", None)
             .await
             .expect("account");
-        let session = issue_session(&pool, account).await.expect("session");
+        let session = log_in(&pool, "often", "password123").await;
         let last_seen = || async {
             sqlx::query_scalar::<_, DateTime<Utc>>("SELECT last_seen FROM sessions")
                 .fetch_one(&pool)
@@ -2299,13 +2339,41 @@ mod session_tests {
         touch_session(&pool, &session).await.expect("it is good");
         assert!(last_seen().await > a_minute_ago);
     }
+
+    /// An account's sessions that have run out go when it begins another, and
+    /// nobody else's do.
+    #[tokio::test]
+    async fn a_login_clears_away_what_has_run_out() {
+        let (pool, _tmp) = fresh_pool().await;
+        for name in ["often", "seldom"] {
+            create_account(&pool, name, "password123", None)
+                .await
+                .expect("account");
+        }
+        log_in(&pool, "often", "password123").await;
+        log_in(&pool, "seldom", "password123").await;
+        sqlx::query("UPDATE sessions SET expires_at = ?1")
+            .bind(Utc::now() - Duration::seconds(1))
+            .execute(&pool)
+            .await
+            .expect("all have run out");
+        let in_use = log_in(&pool, "often", "password123").await;
+        log_in(&pool, "often", "password123").await;
+        let left: Vec<i64> =
+            sqlx::query_scalar("SELECT account_id FROM sessions ORDER BY account_id")
+                .fetch_all(&pool)
+                .await
+                .expect("the sessions");
+        assert_eq!(left, [1, 1, 2], "two that are good, and one of another's");
+        touch_session(&pool, &in_use).await.expect("still good");
+    }
 }
 
 #[cfg(test)]
 mod ban_tests {
     //! The operator ban: login is refused with the reason, every session dies
     //! in the same transaction, and an unban restores the account cleanly.
-    use super::test_support::fresh_pool;
+    use super::test_support::{fresh_pool, log_in};
     use super::*;
 
     #[tokio::test]
@@ -2314,11 +2382,14 @@ mod ban_tests {
         create_account(&pool, "griefer", "longpassword", None)
             .await
             .expect("create");
-        let session = issue_session(&pool, 1).await.expect("session");
+        let session = log_in(&pool, "griefer", "longpassword").await;
         assert!(
             touch_session(&pool, &session).await.is_ok(),
             "live before the ban"
         );
+        let in_flight = verify_login(&pool, "griefer", "longpassword")
+            .await
+            .expect("not banned yet");
 
         let out = set_account_banned(&pool, "GRIEFER", true, Some("  corpse camping  "))
             .await
@@ -2355,7 +2426,9 @@ mod ban_tests {
         // The in-flight login: its `is_banned` read happened before the ban,
         // its Argon2 verify ran across it, and its session row lands AFTER
         // the ban's purge committed. Redemption must still refuse it.
-        let late = issue_session(&pool, 1).await.expect("late session");
+        let late = begin_session(&pool, &in_flight)
+            .await
+            .expect("late session");
         assert!(
             matches!(touch_session(&pool, &late).await, Err(AuthError::Banned(_))),
             "a session that slipped in after the purge is still unusable"
@@ -2539,7 +2612,7 @@ mod reset_password_tests {
     //! The operator reset: the new password works, the OLD one stops working,
     //! and every session dies with it (a live session outliving a reset is the
     //! whole reason the purge is in the same transaction).
-    use super::test_support::fresh_pool;
+    use super::test_support::{fresh_pool, log_in};
     use super::*;
 
     #[tokio::test]
@@ -2549,27 +2622,28 @@ mod reset_password_tests {
             .await
             .expect("create");
         // Two live sessions, as if they logged in from two machines.
-        let s1 = issue_session(&pool, 1).await.expect("session 1");
-        let _s2 = issue_session(&pool, 1).await.expect("session 2");
-        assert!(
-            verify_login(&pool, "forgetful", "oldpassword")
-                .await
-                .is_ok(),
-            "the old password works before the reset"
-        );
+        let s1 = log_in(&pool, "forgetful", "oldpassword").await;
+        log_in(&pool, "forgetful", "oldpassword").await;
+        // And a third login under way: its password has been compared.
+        let in_flight = verify_login(&pool, "forgetful", "oldpassword")
+            .await
+            .expect("the old password works before the reset");
 
         let (id, purged) = reset_password(&pool, "forgetful", "brandnewpassword")
             .await
             .expect("reset");
         assert_eq!(id, 1);
-        // Three, not two: `verify_login` mints a session of its own on success,
-        // so the "old password works" probe above left one behind. That is the
-        // point of the purge — every way in is closed, not just the ones the
-        // operator knows about.
-        assert_eq!(purged, 3, "every session for the account is purged");
+        assert_eq!(purged, 2, "every session for the account is purged");
+        assert!(
+            matches!(
+                begin_session(&pool, &in_flight).await,
+                Err(AuthError::AuthFailed)
+            ),
+            "the old password begins no session after the reset"
+        );
 
         assert!(
-            verify_login(&pool, "forgetful", "brandnewpassword")
+            touch_session(&pool, &log_in(&pool, "forgetful", "brandnewpassword").await)
                 .await
                 .is_ok(),
             "the new password works"

@@ -104,8 +104,8 @@ pub fn warm_login_timing_defense() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::time::{sleep, timeout};
 
     #[tokio::test]
     async fn a_password_matches_its_own_hash_and_no_other() {
@@ -134,25 +134,28 @@ mod tests {
     /// on a runtime with one thread everything else goes on while they are made.
     #[tokio::test]
     async fn hashing_holds_nobody_up() {
-        static NOW: AtomicUsize = AtomicUsize::new(0);
-        static MOST: AtomicUsize = AtomicUsize::new(0);
-        let slow = || {
-            in_turn(|| {
-                MOST.fetch_max(NOW.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(60));
-                NOW.fetch_sub(1, Ordering::SeqCst);
-            })
-        };
-        let crowd = tokio::spawn(futures_util::future::join_all((0..6).map(|_| slow())));
+        let kept = hash("password123").await.expect("hashed");
+
+        // With every turn taken a password waits, to be compared or kept.
+        let all = HASHING.acquire_many(AT_ONCE as u32).await.expect("open");
+        let a_while = Duration::from_millis(300);
+        let compared = timeout(a_while, matches("password123", &kept)).await;
+        assert!(compared.is_err(), "compared out of turn");
+        let hashed = timeout(a_while, hash("password123")).await;
+        assert!(hashed.is_err(), "hashed out of turn");
+        drop(all);
+
+        let crowd = futures_util::future::join_all((0..6).map(|_| matches("password123", &kept)));
+        tokio::pin!(crowd);
         let mut ticks = 0;
-        while !crowd.is_finished() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            ticks += 1;
-        }
-        let made = crowd.await.expect("the crowd was seen to");
-        assert!(made.len() == 6 && made.iter().all(Result::is_ok));
+        let compared = loop {
+            tokio::select! {
+                compared = &mut crowd => break compared,
+                () = sleep(Duration::from_millis(5)) => ticks += 1,
+            }
+        };
+        assert!(compared.into_iter().all(|right| right.expect("read")));
         // (Made on this thread, they let it go round once.)
         assert!(ticks >= 3, "the world stood still: {ticks} ticks");
-        assert!(MOST.load(Ordering::SeqCst) <= AT_ONCE);
     }
 }

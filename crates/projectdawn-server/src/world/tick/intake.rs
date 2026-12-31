@@ -174,7 +174,7 @@ where
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "a panic with no message".to_string());
             tracing::error!(
-                %client_id,
+                client_id,
                 char_id = conn.char_id,
                 %reason,
                 "handling a message panicked: the player's tick is undone and they drop as if cut off, the world carries on"

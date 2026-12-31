@@ -1239,9 +1239,11 @@ async fn player_crossing_into_view_of_an_existing_pet_gets_pet_spawn() {
 async fn owner_keeps_seeing_a_pet_parked_two_cells_away() {
     let h = start_both().await;
     let (a_session, a_char_id, a_token) =
-        provision_client(&h.auth_url, "petfar_w", "Petfarw", "Human", "Warrior").await;
+        provision_client(&h.auth_url, "petfar_w", "Petfarw", "Human", "Druid").await;
     let (b_session, b_char_id, b_token) =
         provision_client(&h.auth_url, "petfar_o", "Petfaro", "Human", "Necromancer").await;
+    set_char_level(&h.db_url, a_char_id, 6).await;
+    set_char_pos(&h.db_url, a_char_id, 122.0, 82.0).await;
     set_char_level(&h.db_url, b_char_id, 6).await;
     // B in cell (0,0) a metre short of the x=120 line; the summon lands the
     // pet 1.5 m east of B, in cell (1,0). Row z = 80: the walk west passes no
@@ -1348,6 +1350,18 @@ async fn owner_keeps_seeing_a_pet_parked_two_cells_away() {
         !pet_despawned,
         "B was sent an EntityDespawn for its own pet while parked out of view"
     );
+
+    // What becomes of it out there its owner is told as well.
+    a.send_pvp_toggle(true);
+    b.send_pvp_toggle(true);
+    pump_both_for(&mut a, &mut b, Duration::from_millis(200)).await;
+    a.send_cast_spell("Snare", Some(pet_id));
+    let on_it = |m: &ServerWorldMsg| {
+        matches!(m, ServerWorldMsg::BuffSnapshot { target, buffs }
+            if *target == pet_id && !buffs.is_empty())
+    };
+    let told = wait_on_a_pumping_b(&mut b, &mut a, Duration::from_secs(3), on_it).await;
+    assert!(told.is_some(), "somebody has snared it, out of B's sight");
 
     // The point of the rule: the pet can be called back from out of view.
     // The proof is that the owner SEES it set off (a few metres west of

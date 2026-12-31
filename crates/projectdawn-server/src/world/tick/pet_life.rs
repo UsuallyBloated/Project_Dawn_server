@@ -336,7 +336,7 @@ pub(super) fn return_charmed_mob(
     let cell = aoi::cell_for(pet.pos.x, pet.pos.z);
     aoi.remove(pet.id, cell);
     let visible = aoi.entities_visible_from(cell);
-    for recipient in despawn_recipients(&visible, in_world, &pet) {
+    for recipient in seen_by(&visible, in_world, &pet) {
         handlers::send_entity_despawn(server, recipient, pet.id);
     }
     let mut mob = Entity::released_from_charm(&pet, now);

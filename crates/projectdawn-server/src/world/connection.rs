@@ -559,9 +559,12 @@ pub struct PerConnection {
     /// damage. Future duel-acceptance / PvP-zone / PvP-server rules
     /// will layer atop the same flag.
     pub pvp_override_on: bool,
-    /// When it goes off, once its owner has turned it off
-    /// (`tick/pvp.rs`, `PVP_OFF_AFTER`).
+    /// Since its owner turned it off: when it goes off, if they strike nobody
+    /// meanwhile (`tick/pvp.rs::goes_off_at`).
     pub pvp_off_at: Option<Instant>,
+    /// When this player last struck another, or somebody's pet: by their own
+    /// hand, or through a pet or a DoT of theirs (`tick/pvp.rs::note_blow`).
+    pub struck_a_player_at: Option<Instant>,
 
     /// True when the server was started with `PD_DEV_CMDS=1`. A process-wide
     /// switch: same for every connection. Good for local solo iteration, but
@@ -578,11 +581,12 @@ pub struct PerConnection {
     /// panics its handler. Always `None` on a running server.
     pub panic_probe: Option<String>,
 
-    /// Per-account GM flag, carried from the signed connect token's `user_data`
-    /// (the auth service reads it from `accounts.is_gm` at token mint). Unlike
-    /// `is_dev`, this is per-connection, so a hosted server run with
-    /// `PD_DEV_CMDS` off can grant dev tools to a GM account only. A modified
-    /// client can't forge it: `user_data` rides the signed netcode token.
+    /// Per-account GM flag: the signed connect token says the account is a
+    /// GM's, and so does the database at the login. (Either alone will not do:
+    /// a login can be answered with an old handshake, which carries what the
+    /// account was then.) Unlike `is_dev`, this is per-connection, so a hosted
+    /// server run with `PD_DEV_CMDS` off can grant dev tools to a GM account
+    /// only.
     pub is_gm: bool,
 
     /// Authorized dev/GM commands issued this tick, waiting for the tick's
@@ -984,6 +988,7 @@ impl PerConnection {
             equipped_armor: 0,
             pvp_override_on: false,
             pvp_off_at: None,
+            struck_a_player_at: None,
             is_dev: dev_cmds_enabled(),
             fizzles: true,
             panic_probe: None,

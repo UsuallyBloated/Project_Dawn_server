@@ -2,8 +2,12 @@
 //! library crate.
 
 use anyhow::Context;
-use projectdawn_server::{auth, db, journal::OneLineEach, world, Config};
-use tracing_subscriber::EnvFilter;
+use projectdawn_server::{
+    auth, db,
+    journal::{OneLineEach, SoManyAPlayer},
+    world, Config,
+};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 /// A plain synchronous `main`, so `.env` is loaded before the tokio runtime
 /// (and its worker threads) exist: `dotenv_load` calls `std::env::set_var`,
@@ -18,12 +22,20 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run() -> anyhow::Result<()> {
+    // Colours are for a terminal, not for the journal or a log file.
+    let colours = std::io::IsTerminal::is_terminal(&std::io::stdout());
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("projectdawn_server=info,sqlx=warn")),
         )
-        .with_writer(|| OneLineEach(std::io::stdout()))
+        .with_ansi(colours)
+        .with_writer(move || OneLineEach {
+            to: std::io::stdout(),
+            colours,
+        })
+        .finish()
+        .with(SoManyAPlayer::default())
         .init();
 
     // `Config::load` enforces PROJECTDAWN_NETCODE_KEY presence — we'll fail

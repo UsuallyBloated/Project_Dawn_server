@@ -782,7 +782,7 @@ pub(super) fn run_movement(
             }
         }
         // The bags and bodies among them, last: there is room for only so
-        // many, and nothing else is left out for want of it.
+        // many.
         let mover_pos = connections
             .get(mover_id)
             .map(|c| c.aoi_pos())

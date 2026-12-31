@@ -29,6 +29,14 @@ async fn start_server() -> (String, TempDir) {
 async fn start_server_with_min(
     min_client_version: projectdawn_server::config::semver::Version,
 ) -> (String, TempDir) {
+    start_server_as(min_client_version, None).await
+}
+
+/// `places`: how many connections it has at once, where that is what is tested.
+async fn start_server_as(
+    min_client_version: projectdawn_server::config::semver::Version,
+    places: Option<usize>,
+) -> (String, TempDir) {
     let tmp = TempDir::new().expect("tempdir");
     let db_path = tmp.path().join("auth_test.db");
     let url = format!("sqlite://{}?mode=rwc", db_path.display());
@@ -39,8 +47,8 @@ async fn start_server_with_min(
         world_endpoint: "127.0.0.1:7777".into(),
         database_url: url.clone(),
         min_client_version,
-        // Fixed bytes — auth tests never actually mint a token, so the
-        // value doesn't matter; we just need *some* 32-byte array.
+        // Fixed bytes: no token these tests are given is ever shown to a
+        // world, so any 32 will do.
         netcode_private_key: projectdawn_server::config::NetcodeKey([0xA5; 32]),
         fizzles: true,
         panic_probe: None,
@@ -56,7 +64,7 @@ async fn start_server_with_min(
     db::migrate(&pool).await.expect("migrate");
 
     let cfg = Arc::new(cfg);
-    let (addr, _handle) = auth::serve_bound(cfg, pool).await.expect("bind");
+    let (addr, _handle) = auth::serve_bound(cfg, pool, places).await.expect("bind");
     (format!("ws://{addr}"), tmp)
 }
 
@@ -190,11 +198,11 @@ async fn rejects_old_client_version() {
 }
 
 /// A server that runs at the minimum it compiles in, as the host does when its
-/// `.env` says nothing (or names something older): the previous build (0.7.0,
-/// the last one without Coldrun) is turned away at login with a line that tells the player
-/// what to do; a build at the compiled minimum logs in. Without this the old
-/// build logs in and plays in a world it draws wrongly, or sits at one it can
-/// never enter, with nothing on screen to say why.
+/// `.env` says nothing (or names something older): the previous build (0.11.0,
+/// the last one without the vehicles) is turned away at login with a line that
+/// tells the player what to do; a build at the compiled minimum logs in.
+/// Without this the old build logs in and plays in a world it draws wrongly, or
+/// sits at one it can never enter, with nothing on screen to say why.
 #[tokio::test]
 async fn the_compiled_minimum_turns_the_previous_build_away_at_login() {
     use projectdawn_server::config::{effective_min_client_version, MIN_CLIENT_VERSION};
@@ -320,7 +328,7 @@ async fn character_creation_accepts_only_the_creation_lists() {
 }
 
 /// A world token is a place at the world's door, and the door has so many for everybody
-/// together (`auth/world_tokens.rs`): an account is given twenty in a minute, the next is
+/// together (`auth/account_budget.rs`): an account is given twenty in a minute, the next is
 /// refused with a line the launcher shows, and another account has its own.
 #[tokio::test]
 async fn an_account_is_given_so_many_ways_into_the_world_a_minute() {
@@ -363,6 +371,107 @@ async fn an_account_is_given_so_many_ways_into_the_world_a_minute() {
         given["type"], "WorldConnectToken",
         "another account: {given}"
     );
+}
+
+/// A session begun and a character made or deleted are each a write, and the
+/// database has one writer for everybody (`auth/account_budget.rs`): an account
+/// is given ten of the one in a minute and thirty of the other in ten.
+#[tokio::test]
+async fn an_account_has_so_much_written_and_no_more() {
+    let (url, _tmp) = start_server().await;
+    let account = serde_json::json!({
+        "type": "Register", "username": "greedy", "password": "hunter2!",
+    });
+    let login = serde_json::json!({
+        "type": "Login", "username": "greedy", "password": "hunter2!", "client_version": "0.1.0",
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("connect");
+    assert_eq!(rpc(&mut ws, account).await["type"], "RegisterOk");
+    let mut session = serde_json::Value::Null;
+    for i in 0..10 {
+        let given = rpc(&mut ws, login.clone()).await;
+        assert_eq!(given["type"], "LoginOk", "login {i}: {given}");
+        session = given["session_token"].clone();
+    }
+    let refused = rpc(&mut ws, login.clone()).await;
+    let line = refused["msg"].as_str().expect("a refusal");
+    assert!(line.contains("wait a minute"), "{line}");
+
+    // (A connection is answered twenty times at once, so each has fifteen.)
+    for character in 0..2 {
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("connect");
+        let made = serde_json::json!({
+            "type": "CharCreate", "session_token": session,
+            "name": (["Onely", "Twoly"][character]), "race": "Human", "class": "Warrior",
+        });
+        assert_eq!(rpc(&mut ws, made).await["type"], "CharCreated");
+        for i in 0..14 {
+            let deleted = serde_json::json!({
+                "type": "CharDelete", "session_token": session, "char_id": 1,
+            });
+            let answer = rpc(&mut ws, deleted).await;
+            let expected = if character == 0 && i == 0 {
+                "CharDeleted"
+            } else {
+                "Error"
+            };
+            assert_eq!(answer["type"], expected, "{character}, {i}: {answer}");
+            let line = answer["msg"].as_str().unwrap_or_default();
+            assert!(!line.contains("wait"), "{character}, {i}: {line}");
+        }
+    }
+    let one_more = serde_json::json!({
+        "type": "CharCreate", "session_token": session,
+        "name": "Threely", "race": "Human", "class": "Warrior",
+    });
+    let refused = rpc(&mut ws, one_more).await;
+    let line = refused["msg"].as_str().expect("a refusal");
+    assert!(line.contains("wait ten minutes"), "{line}");
+}
+
+/// The port has so many places, and a connection's is free again when it ends,
+/// whatever it left behind: thousands of Pongs, which nothing is written for,
+/// were seen to at its pace for hours after whoever sent them had gone.
+#[tokio::test]
+async fn nobody_who_has_gone_holds_a_place() {
+    let any = projectdawn_server::config::semver::Version {
+        major: 0,
+        minor: 1,
+        patch: 0,
+    };
+    let (url, _tmp) = start_server_as(any, Some(2)).await;
+    let ask = serde_json::json!({ "type": "CharList", "session_token": "00" });
+    let mut there = Vec::new();
+    for _ in 0..2 {
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("a place");
+        assert_eq!(rpc(&mut ws, ask.clone()).await["type"], "Error");
+        there.push(ws);
+    }
+    assert!(
+        tokio_tungstenite::connect_async(&url).await.is_err(),
+        "a third was let in"
+    );
+    for mut ws in there {
+        for _ in 0..200 {
+            // The server may have ended it by now.
+            let _ = ws.send(Message::Pong(Vec::new())).await;
+        }
+    }
+    let left = Instant::now();
+    let mut ws = loop {
+        match tokio_tungstenite::connect_async(&url).await {
+            Ok((ws, _)) => break ws,
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+        assert!(left.elapsed() < Duration::from_secs(5), "still taken");
+    };
+    assert_eq!(rpc(&mut ws, ask).await["type"], "Error");
 }
 
 /// Somebody who sends without end over one connection is answered twenty times,

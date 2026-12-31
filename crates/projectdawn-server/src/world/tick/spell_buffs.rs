@@ -305,22 +305,3 @@ pub(super) fn apply_pet_spell_buffs(pet: &mut Entity, spell: &spells::Spell, now
     }
     changed
 }
-
-/// Track 13 — fan a BuffSnapshot for a pet's or a mob's status under its
-/// id, so the owner + bystanders render its buff bar (the client routes
-/// the snapshot by id partition). Mirror of `handlers::fan_out_buff_snapshot`.
-/// Since spell batch step 5 the payload is `Entity::status_pairs`: buffs,
-/// DoTs and crowd control, so a mob's target frame shows what is on it.
-/// Shown like anything else (`handlers::show`), to a pet's owner whatever room
-/// there is.
-pub(super) fn fan_out_pet_buff_snapshot(
-    server: &mut renet::RenetServer,
-    recipients: &[renet::ClientId],
-    pet: &Entity,
-) {
-    let msg = protocol::world::ServerWorldMsg::BuffSnapshot {
-        target: pet.id,
-        buffs: pet.status_pairs(),
-    };
-    handlers::show(server, recipients, &msg, pet.owner);
-}

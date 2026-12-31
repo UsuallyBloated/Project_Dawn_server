@@ -82,7 +82,8 @@ pub enum ServerAuthMsg {
     CharDeleted,
     LogoutOk,
     /// Reply to `RequestWorldToken`. `token_bytes` is the serialized renet
-    /// `ConnectToken` (single-use, expires in ~30 s). `world_endpoint` is
+    /// `ConnectToken`: it lets one address in, as often as it asks, and
+    /// expires in ~30 s. `world_endpoint` is
     /// where the game .exe should aim its UDP socket. `expires_at_unix`
     /// lets the launcher abort early if it sat on the token too long.
     WorldConnectToken {

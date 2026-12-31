@@ -137,13 +137,17 @@ journalctl -u projectdawn -f
 misconfigurations become visible:
 
 ```
-starting projectdawn-server auth_bind=0.0.0.0:8765 world_bind=0.0.0.0:7777
-  world_endpoint=100.x.y.z:7777 db=sqlite:///opt/projectdawn/world.db
-  min_client=0.1.0 dev_cmds=false
+starting projectdawn-server build="<the commit>" auth_bind=0.0.0.0:8765
+  world_bind=0.0.0.0:7777 world_endpoint=100.x.y.z:7777
+  db=sqlite:///opt/projectdawn/world.db min_client=0.12.0 dev_cmds=false
+  rate_limit=false roamers=on terrain=... obstacles=... routes=...
 ```
 
+- `build` must be the commit you have just built. The old one means the `cp` was forgotten.
 - `world_endpoint` must be the **tailnet** IP, not `127.0.0.1`.
 - `dev_cmds` must be **false**. If it says `true`, every player has dev commands.
+- `rate_limit` is `false` on the tailnet, by choice (`PD_NO_RATE_LIMIT=1`). It must be
+  **true** before anybody else can reach the host.
 
 ## 6. Network
 
@@ -175,8 +179,9 @@ save that fails is tried again for up to 12 s, and the process ends with an erro
 could not be saved. A second stop signal ends it at once, unsaved.
 
 **Get everyone to log out first all the same.** It costs nothing, and a crash is never clean:
-that loses up to `CHECKPOINT_INTERVAL` (60 s) of position, HP/MP, XP and coins for everybody
-online.
+that loses up to `CHECKPOINT_INTERVAL` (60 s) of what everybody online did: position, HP/MP
+and XP, and what was bought, sold, eaten, worn or banked. (What passes between two owners, a
+drop, a trade, a corpse, is saved as it happens.)
 
 ## 8. Backups
 

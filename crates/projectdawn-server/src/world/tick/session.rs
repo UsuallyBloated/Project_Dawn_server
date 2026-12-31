@@ -95,12 +95,14 @@ pub(super) async fn reap_connection(
     aoi: &mut AoiGrid,
     enemies: &mut HashMap<EntityId, Entity>,
     group_manager: &mut GroupManager,
+    loot_bags: &mut HashMap<EntityId, LootBag>,
     pool: &SqlitePool,
     client_id: ClientId,
     now: std::time::Instant,
     pending_saves: &mut Vec<PendingSave>,
     air_ledger: &mut super::breath::AirLedger,
     cooldown_ledger: &mut super::cooldown_ledger::CooldownLedger,
+    account_ledger: &mut super::account_ledger::AccountLedger,
 ) {
     // Track 7: remove the leaver from the AOI grid BEFORE computing recipients
     // so entities_visible_from gives the correct set of peers who could see
@@ -151,6 +153,7 @@ pub(super) async fn reap_connection(
     // Track 6 sub-task 5 — remove the leaver from their group. If the group
     // dissolves (one member left), notify them too. The rest of the roster
     // gets a fresh GroupRoster.
+    super::looting::settle_turns(loot_bags, connections, group_manager, client_id);
     if let Some((gid, remaining, dissolved)) = group_manager.leave(client_id) {
         if dissolved {
             // Group dissolved. Survivors (0 or 1) get an empty roster so their
@@ -172,6 +175,8 @@ pub(super) async fn reap_connection(
         // And what it still has on cooldown: a relog was a fresh set of
         // cooldowns (the review of 2026-12-23).
         super::cooldown_ledger::note_departure(cooldown_ledger, &conn, now);
+        // And its account's budgets, and whether it quit out of a fight.
+        super::account_ledger::note_departure(account_ledger, &conn, now);
         // Whatever the audit queue still holds goes out with the connection.
         // The per-tick flush runs before the reaps, so this is normally
         // empty; it is here so a dev command handled in the same pass as a
@@ -347,9 +352,11 @@ pub(super) async fn handle_transport_events(
         pending_saves,
         enemies,
         group_manager,
+        loot_bags,
         terrain,
         air_ledger,
         cooldown_ledger,
+        account_ledger,
         ..
     } = world;
     // 2. Drain transport-level events (Connected/Disconnected).
@@ -358,19 +365,24 @@ pub(super) async fn handle_transport_events(
             ServerEvent::ClientConnected { client_id } => {
                 // Come and gone in one tick: there is nobody to load.
                 let Some(user_data) = transport.user_data(client_id) else {
-                    tracing::debug!(%client_id, "a login was gone again before it was seen");
+                    tracing::debug!(client_id, "a login was gone again before it was seen");
                     continue;
                 };
                 let account_id = crate::world::account_in(&user_data);
                 if !may_knock(logins, account_id, now) {
-                    tracing::debug!(%client_id, account_id, "logins too close together");
+                    tracing::debug!(client_id, account_id, "logins too close together");
                     server.disconnect(client_id);
                     continue;
                 }
                 // The renet ClientId equals the ConnectToken's `client_id`,
                 // which the auth handler set to `char_id`.
                 let char_id = client_id_to_char(client_id);
-                tracing::info!(%client_id, char_id, account_id, "client connected (transport)");
+                tracing::info!(
+                    client_id,
+                    char_id,
+                    account_id,
+                    "client connected (transport)"
+                );
 
                 match db::load_character(pool, char_id).await {
                     Ok(spawn) => {
@@ -382,7 +394,6 @@ pub(super) async fn handle_transport_events(
                                 "ConnectToken account_id mismatch — kicking"
                             );
                             turn_away(
-                                &mut *server,
                                 &mut *turned_away,
                                 client_id,
                                 KickCode::Unknown,
@@ -435,12 +446,36 @@ pub(super) async fn handle_transport_events(
                                 }
                             };
                             turn_away(
-                                &mut *server,
                                 &mut *turned_away,
                                 client_id,
                                 KickCode::DuplicateLogin,
                                 &reason,
                                 reconnect_after_secs,
+                            );
+                            continue;
+                        }
+                        // It quit while somebody it had struck could still
+                        // have struck it back (account_ledger.rs). The end of
+                        // the line is the one above's: the client puts its own
+                        // countdown in the place of it.
+                        if let Some(to_go) =
+                            super::account_ledger::kept_out_for(account_ledger, account_id, now)
+                        {
+                            let secs = to_go.as_secs_f32().ceil() as u32;
+                            tracing::info!(
+                                account_id,
+                                char_id,
+                                secs,
+                                "relogin refused — the account quit out of a fight with a player"
+                            );
+                            turn_away(
+                                &mut *turned_away,
+                                client_id,
+                                KickCode::DuplicateLogin,
+                                &format!(
+                                    "You left in the middle of a fight with another player. You can try again in about {secs}s."
+                                ),
+                                Some(secs),
                             );
                             continue;
                         }
@@ -461,7 +496,6 @@ pub(super) async fn handle_transport_events(
                                 "relogin refused — the last session's save is still pending"
                             );
                             turn_away(
-                                &mut *server,
                                 &mut *turned_away,
                                 client_id,
                                 KickCode::DuplicateLogin,
@@ -482,7 +516,6 @@ pub(super) async fn handle_transport_events(
                                 tracing::error!(account_id, char_id, error = %e,
                                     "could not read the account's standing at connect — refusing");
                                 turn_away(
-                                    &mut *server,
                                     &mut *turned_away,
                                     client_id,
                                     KickCode::Unknown,
@@ -504,7 +537,6 @@ pub(super) async fn handle_transport_events(
                                 "banned account refused at world connect"
                             );
                             turn_away(
-                                &mut *server,
                                 &mut *turned_away,
                                 client_id,
                                 KickCode::BannedNow,
@@ -555,7 +587,6 @@ pub(super) async fn handle_transport_events(
                                 tracing::error!(account_id, char_id, error = %e,
                                         "could not load the character's stores at connect — refusing");
                                 turn_away(
-                                    &mut *server,
                                     &mut *turned_away,
                                     client_id,
                                     KickCode::Unknown,
@@ -587,6 +618,7 @@ pub(super) async fn handle_transport_events(
                         }
                         super::breath::note_return(air_ledger, &mut fresh);
                         super::cooldown_ledger::note_return(cooldown_ledger, &mut fresh, now);
+                        super::account_ledger::note_return(account_ledger, &mut fresh);
                         fresh.fizzles = cfg.fizzles;
                         fresh.panic_probe = cfg.panic_probe.clone();
                         connections.insert(client_id, fresh);
@@ -678,19 +710,12 @@ pub(super) async fn handle_transport_events(
                             crate::error::DbError::NotFound => "character not found",
                             crate::error::DbError::Sqlx(_) => COULD_NOT_LOAD,
                         };
-                        turn_away(
-                            &mut *server,
-                            &mut *turned_away,
-                            client_id,
-                            KickCode::Unknown,
-                            why,
-                            None,
-                        );
+                        turn_away(&mut *turned_away, client_id, KickCode::Unknown, why, None);
                     }
                 }
             }
             ServerEvent::ClientDisconnected { client_id, reason } => {
-                tracing::debug!(%client_id, ?reason, "client disconnected (transport)");
+                tracing::debug!(client_id, ?reason, "client disconnected (transport)");
 
                 // A login that was refused has gone. Because client_id ==
                 // char_id, a body may be lingering linkdead under the same id
@@ -708,11 +733,11 @@ pub(super) async fn handle_transport_events(
                 // transport saying so as well. Its half minute runs on.
                 let body = connections.get(&client_id);
                 if body.is_some_and(|c| c.linkdead_since.is_some()) {
-                    tracing::debug!(%client_id, "the body is linkdead already");
+                    tracing::debug!(client_id, "the body is linkdead already");
                     continue;
                 }
                 if body.is_some() {
-                    tracing::info!(%client_id, ?reason, "client disconnected (transport)");
+                    tracing::info!(client_id, ?reason, "client disconnected (transport)");
                 }
 
                 // Camp + linkdead: a CLEAN leave (Quit Game, or a completed
@@ -742,7 +767,7 @@ pub(super) async fn handle_transport_events(
                     .unwrap_or((true, false));
                 if quit_in_the_air {
                     tracing::info!(
-                        %client_id,
+                        client_id,
                         "clean leave in mid-air: the body lingers to land first"
                     );
                 }
@@ -753,12 +778,14 @@ pub(super) async fn handle_transport_events(
                         &mut *aoi,
                         &mut *enemies,
                         &mut *group_manager,
+                        &mut *loot_bags,
                         pool,
                         client_id,
                         now,
                         &mut *pending_saves,
                         &mut *air_ledger,
                         &mut *cooldown_ledger,
+                        &mut *account_ledger,
                     )
                     .await;
                 } else {
@@ -776,29 +803,66 @@ pub(super) async fn handle_transport_events(
     }
 }
 
-/// Refuses a login: the client is told why, nothing it sends is read
-/// (`intake::drain_messages`), and `KICK_FLUSH_GRACE` later it is disconnected
-/// (`reap_timed_out`), whether or not it has gone by itself. Not at once: a
-/// disconnect throws away what is waiting to be sent, and the player would see
-/// a lost connection where the reason should be.
-///
-/// Until 2026-12-31 the server waited for the client to go. A modified one that
-/// stayed, and answered the session's keep-alives, held one of the world's
-/// `MAX_CLIENTS` places until a restart, where neither a ban nor the heartbeat
-/// could reach it.
+/// A login that was refused and is not gone yet.
+pub(super) struct TurnedAway {
+    /// What it is to be told, until it has been: the code, the reason, and in
+    /// how many seconds it may try again.
+    why: Option<(KickCode, String, Option<u32>)>,
+    /// When it was refused, and from then on when it was told.
+    since: Instant,
+}
+
+/// Refuses a login. Nothing it sends is read (`intake::drain_messages`), and
+/// `see_out_the_turned_away` tells it why and closes it.
 fn turn_away(
-    server: &mut RenetServer,
-    turned_away: &mut HashMap<ClientId, Instant>,
+    turned_away: &mut HashMap<ClientId, TurnedAway>,
     client_id: ClientId,
     code: KickCode,
     reason: &str,
     reconnect_after_secs: Option<u32>,
 ) {
-    handlers::send_kick_with_reconnect(server, client_id, code, reason, reconnect_after_secs);
-    // From now and not from the top of the tick, which a database that would
-    // not answer may have held up for longer than the reason is given to get
-    // there.
-    turned_away.insert(client_id, Instant::now());
+    let refused = TurnedAway {
+        why: Some((code, reason.to_string(), reconnect_after_secs)),
+        // From now and not from the top of the tick, which a database that
+        // would not answer may have held up for longer than anybody is given.
+        since: Instant::now(),
+    };
+    turned_away.insert(client_id, refused);
+}
+
+/// Step 4-ter: the logins that were refused are told why, and `KICK_FLUSH_GRACE`
+/// later disconnected, whether or not they have gone by themselves. Not at once:
+/// a disconnect throws away what is waiting to be sent, and the player would see
+/// a lost connection where the reason should be.
+///
+/// Told once something of theirs has come, which says that they know they are
+/// in. The word that they are can be lost on the way, and the library says it
+/// again only while nothing else is sent to them, so a reason sent at once kept
+/// it from them: they waited fifteen seconds and were told that the server had
+/// not answered (found by a review, 2026-12-31). One that says nothing at all is
+/// told anyway, after as long.
+///
+/// Until 2026-12-31 the server waited for the client to go. A modified one that
+/// stayed, and answered the session's keep-alives, held one of the world's
+/// `MAX_CLIENTS` places until a restart, where neither a ban nor the heartbeat
+/// could reach it.
+pub(super) fn see_out_the_turned_away(
+    server: &mut RenetServer,
+    turned_away: &mut HashMap<ClientId, TurnedAway>,
+    now: Instant,
+    transport: &WorldTransport,
+) {
+    for (client_id, refused) in turned_away.iter_mut() {
+        let waited = now.saturating_duration_since(refused.since) >= KICK_FLUSH_GRACE;
+        match refused.why.take() {
+            Some((code, reason, again_in)) if waited || transport.heard_from(*client_id) => {
+                handlers::send_kick_with_reconnect(server, *client_id, code, &reason, again_in);
+                refused.since = now;
+            }
+            None if waited => server.disconnect(*client_id),
+            not_yet => refused.why = not_yet,
+        }
+    }
 }
 
 /// Mark a connection whose transport is gone without a clean leave as
@@ -925,7 +989,6 @@ pub(super) fn reap_timed_out(world: &mut WorldState, q: &mut Intents, now: Insta
     let WorldState {
         server,
         connections,
-        turned_away,
         ..
     } = world;
     let Intents { to_disconnect, .. } = q;
@@ -961,14 +1024,6 @@ pub(super) fn reap_timed_out(world: &mut WorldState, q: &mut Intents, now: Insta
     for client_id in to_disconnect.iter() {
         server.disconnect(*client_id);
     }
-
-    // A login that was refused has been told why by now, and goes. (Kept apart
-    // from `to_disconnect`: a body in the world may have the same id.)
-    for (client_id, told) in turned_away.iter() {
-        if now.duration_since(*told) >= KICK_FLUSH_GRACE {
-            server.disconnect(*client_id);
-        }
-    }
 }
 
 pub(super) async fn reap_linkdead(world: &mut WorldState, _q: &mut Intents, now: Instant) {
@@ -980,8 +1035,10 @@ pub(super) async fn reap_linkdead(world: &mut WorldState, _q: &mut Intents, now:
         pending_saves,
         enemies,
         group_manager,
+        loot_bags,
         air_ledger,
         cooldown_ledger,
+        account_ledger,
         ..
     } = world;
     // 4-bis. Linkdead reaper. A connection marked linkdead on an unclean
@@ -995,19 +1052,21 @@ pub(super) async fn reap_linkdead(world: &mut WorldState, _q: &mut Intents, now:
         .map(|(id, _)| *id)
         .collect();
     for client_id in to_reap {
-        tracing::info!(%client_id, "linkdead window elapsed — reaping");
+        tracing::info!(client_id, "linkdead window elapsed — reaping");
         reap_connection(
             &mut *server,
             &mut *connections,
             &mut *aoi,
             &mut *enemies,
             &mut *group_manager,
+            &mut *loot_bags,
             pool,
             client_id,
             now,
             &mut *pending_saves,
             &mut *air_ledger,
             &mut *cooldown_ledger,
+            &mut *account_ledger,
         )
         .await;
     }
@@ -1021,11 +1080,10 @@ mod tests {
     // silently, so pin it.
     #[test]
     fn user_data_roundtrips_account_id_and_gm_flag() {
-        use crate::world::{account_in, gm_in};
-        let mut ud = [0u8; 256];
-        ud[..8].copy_from_slice(&12345i64.to_le_bytes());
-        ud[8] = 1;
-        assert_eq!(account_in(&ud), 12345);
+        use crate::world::{account_in, character_in, gm_in, packed};
+        let mut ud = packed(12345, true, 678);
+        assert_eq!(ud[..9], [0x39, 0x30, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!((account_in(&ud), character_in(&ud)), (12345, 678));
         assert!(gm_in(&ud));
         ud[8] = 0;
         assert!(!gm_in(&ud));
@@ -1047,6 +1105,66 @@ mod tests {
         // Knocking too soon is no reason to wait longer.
         assert!(may_knock(&mut logins, 1, t + LOGINS_APART));
         assert_eq!(logins.len(), 1, "and nobody is remembered for good");
+    }
+
+    /// Somebody who is refused reads why, also when the word that they are in
+    /// was lost on the way to them, and is out of the world soon after. A
+    /// modified client that never says a word is told, and goes, all the same.
+    /// Fails with the reason sent in the tick of the refusal.
+    #[test]
+    fn a_refused_login_reads_why_on_a_link_that_loses_packets() {
+        use super::*;
+        use crate::world::fuzzing::wire::{Peer, World};
+        const WHY: &str = "You already have a character in this world.";
+        for (what, loses, speaks) in [
+            ("a good link", false, true),
+            ("one that loses the word", true, true),
+            ("one who never speaks", false, false),
+        ] {
+            let mut world = World::new();
+            let mut peer = Peer::of(1, 1, world.at);
+            if speaks {
+                peer.says(vec![1]);
+            }
+            let mut turned_away = HashMap::new();
+            let (start, mut heard) = (Instant::now(), Vec::new());
+            let (mut refused_at, mut gone_at) = (None, None);
+            for tick in 0..100 {
+                let now = start + TICK_DT * tick;
+                peer.turn();
+                world.turn();
+                let is_in = world.server.is_connected(1);
+                if is_in && refused_at.is_none() {
+                    refused_at = Some(now);
+                    turn_away(&mut turned_away, 1, KickCode::DuplicateLogin, WHY, Some(12));
+                    if loses {
+                        peer.loses_what_has_come();
+                    }
+                }
+                see_out_the_turned_away(&mut world.server, &mut turned_away, now, &world.transport);
+                heard.extend(peer.has_heard());
+                if refused_at.is_some() && !is_in {
+                    gone_at = Some(now);
+                    break;
+                }
+            }
+            let reasons: Vec<String> = heard
+                .iter()
+                .map(|bytes| {
+                    bincode::serde::decode_from_slice::<protocol::world::ServerWorldMsg, _>(
+                        bytes,
+                        bincode::config::standard(),
+                    )
+                })
+                .filter_map(|read| match read.expect("a message of ours").0 {
+                    protocol::world::ServerWorldMsg::Kick { reason, .. } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reasons, [WHY], "{what}");
+            let stayed = gone_at.expect("gone") - refused_at.expect("refused");
+            assert!(stayed <= KICK_FLUSH_GRACE * 5 / 2, "{what}: {stayed:?}");
+        }
     }
 
     /// A pulled cable is no healing either: the link that drops takes the

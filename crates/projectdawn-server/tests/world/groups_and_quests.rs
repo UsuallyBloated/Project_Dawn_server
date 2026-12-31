@@ -844,3 +844,116 @@ async fn the_server_confirms_a_group_command_when_it_is_done() {
     b.send_group_leave();
     lines_through(&mut b, "You have left the group.").await;
 }
+
+/// A kill is the whole group's that made it, whether by a swing, a spell or a pet; and whose turn
+/// it is, is settled before anybody goes. Who leaves the group, is put out of it or quits the
+/// game takes nobody's share along: a killer had only to leave to have all of it (found by a
+/// review, 2026-12-31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_leaves_a_group_takes_nobodys_share_of_its_kills() {
+    tokio::join!(
+        three_kills_and_the_killer_goes("leaves", ["swing", "spell", "pet"]),
+        three_kills_and_the_killer_goes("is put out", ["spell", "pet", "swing"]),
+        three_kills_and_the_killer_goes("quits", ["pet", "swing", "spell"]),
+    );
+}
+
+async fn three_kills_and_the_killer_goes(how: &str, by: [&str; 3]) {
+    use protocol::world::pet_command::{ATTACK, GUARD};
+    const MOB: &str = "Share Dummy";
+    let h = start_both().await;
+    let (mut killer, killer_id) = gm_at(&h, "killer", "Beast Master", 20, 0.0, 80.0).await;
+    let (mut leader, leader_id) = player_at(&h, "leader", 1.5, 78.0).await;
+    let (mut third, _) = player_at(&h, "third", -1.5, 78.0).await;
+    for (name, joins) in [("killera", &mut killer), ("thirda", &mut third)] {
+        leader.send_group_invite(name);
+        leader.pump_for(Duration::from_millis(200)).await;
+        joins.pump_for(Duration::from_millis(200)).await;
+        joins.send_group_accept(leader_id as u64);
+        let joined = |m: &ServerWorldMsg| is_line(m, "You have joined the group.");
+        let joined = joins.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), joined);
+        assert!(joined.await.is_some(), "{how}: {name} joins");
+    }
+
+    // Three kills that nobody reaches into.
+    let mut bags = Vec::new();
+    for way in by {
+        killer.send_pet_command(GUARD, None);
+        killer.send_dev_spawn(MOB, 1, 5.0, 0, 0.0, 0.0);
+        let mob = killer
+            .wait_for(
+                CHANNEL_SYSTEM,
+                Duration::from_secs(3),
+                |m| matches!(m, ServerWorldMsg::EnemySpawn { mob_name, .. } if mob_name == MOB),
+            )
+            .await;
+        let Some(ServerWorldMsg::EnemySpawn { id: mob, .. }) = mob else {
+            panic!("{how}: something to kill: {mob:?}");
+        };
+        let mut bag = None;
+        for _ in 0..8 {
+            match way {
+                "swing" => killer.send_attack(mob, "", false, DamageType::Physical),
+                "spell" => killer.send_cast_spell("Feral Shriek", Some(mob)),
+                _ => killer.send_pet_command(ATTACK, Some(mob)),
+            }
+            let falls = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::LootBagSpawn { .. });
+            bag = killer
+                .wait_for(CHANNEL_SYSTEM, Duration::from_millis(1_800), falls)
+                .await;
+            pump_both_for(&mut leader, &mut third, Duration::from_millis(50)).await;
+            if bag.is_some() {
+                break;
+            }
+        }
+        let Some(ServerWorldMsg::LootBagSpawn { bag_id, .. }) = bag else {
+            panic!("{how}: a kill by {way} of {killer_id}'s leaves something");
+        };
+        bags.push(bag_id);
+    }
+
+    match how {
+        "leaves" => killer.send_group_leave(),
+        "is put out" => leader.send_group_kick("killera"),
+        _ => killer.send_disconnect(),
+    }
+    let mut all = [&mut killer, &mut leader, &mut third];
+    pump_all_for(&mut all, Duration::from_millis(400)).await;
+
+    /// Whether `who` has what is in `bag`, or is told that it is another's turn.
+    async fn takes(who: &mut WorldClient, bag: u64) -> bool {
+        who.send_loot_all(bag);
+        let answer = who
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| match m {
+                ServerWorldMsg::EntityDespawn { id } => *id == bag,
+                ServerWorldMsg::LootRejected { .. } => true,
+                _ => false,
+            })
+            .await;
+        match answer {
+            Some(ServerWorldMsg::EntityDespawn { .. }) => true,
+            Some(ServerWorldMsg::LootRejected { reason }) => {
+                assert_eq!(reason, "Not your turn to loot.");
+                false
+            }
+            other => panic!("an answer: {other:?}"),
+        }
+    }
+    // By turns, and whoever has quit has none.
+    let turns = match how {
+        "quits" => ["leader", "third", "leader"],
+        _ => ["leader", "killer", "third"],
+    };
+    for (bag, turn) in bags.into_iter().zip(turns) {
+        let mut seats = vec![("leader", &mut leader), ("third", &mut third)];
+        if how != "quits" {
+            seats.push(("killer", &mut killer));
+        }
+        // Everybody else tries first.
+        seats.sort_by_key(|(name, _)| *name == turn);
+        for (name, seat) in seats {
+            let theirs = name == turn;
+            assert_eq!(takes(seat, bag).await, theirs, "{how}: {name}, at {turn}'s");
+        }
+    }
+}

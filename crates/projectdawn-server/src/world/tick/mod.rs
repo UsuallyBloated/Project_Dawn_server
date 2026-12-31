@@ -13,7 +13,7 @@ use super::{
     connection::{PerConnection, Vec3f},
     entity::{self, ActiveCc, EnemyState, Entity, HitIntent},
     groups::{self, GroupManager},
-    handlers::{self, Outcome},
+    handlers::{self, fan_out_pet_buff_snapshot, Outcome},
     hunger, inventory, items,
     ledger::{self, ItemAction},
     loot::{self, LootBag},
@@ -42,6 +42,7 @@ mod state;
 use state::*;
 
 // The steps, in the order `run` calls them.
+mod account_ledger;
 mod banking;
 mod binds_and_res;
 mod breath;
@@ -84,7 +85,7 @@ use cast_rules::{
     cast_resolution_lost, cast_target_refusal, refund_spell_cost, refuse_cast, roll_cast_interrupt,
     song_pulse, stop_song, tell_interrupt_charge, InterruptOutcome, ResolvedTarget,
 };
-use fanout::{despawn_recipients, fan_entity_cell_crossing, say_recipients, show_bag, show_bag_to};
+use fanout::{fan_entity_cell_crossing, say_recipients, seen_by, show_bag, show_what_is_left};
 use kills::{
     apply_spell_damage_to_enemy, award_kill, clear_player_dots_from, kill_enemy, kill_pays,
     wipe_hate, FactionKill,
@@ -92,11 +93,11 @@ use kills::{
 use pet_life::{
     charm_mob, despawn_owned_pets, pet_owner_cid, return_charmed_mob, summon_scaled_pet,
 };
-pub(in crate::world) use pvp::PVP_OFF_AFTER;
+pub(in crate::world) use pvp::{goes_off_at, PVP_OFF_AFTER};
 use session::{shut_down_world, PENDING_SAVE_GIVE_UP, PENDING_SAVE_RETRY};
 use spell_buffs::{
     apply_buff, apply_mp_regen_exclusive, apply_pet_spell_buffs, apply_player_spell_buffs,
-    apply_stat_buff, fan_out_pet_buff_snapshot,
+    apply_stat_buff,
 };
 use swing::{
     carried_haste, honest_swing_pace, min_swing_interval_secs, skill_swing, stamp_swing_haste,
@@ -392,6 +393,7 @@ pub async fn run(
         vehicles: HashMap::new(),
         open_since: HashMap::new(),
         cooldown_ledger: cooldown_ledger::CooldownLedger::new(),
+        account_ledger: account_ledger::AccountLedger::new(),
     };
 
     loop {
@@ -460,6 +462,13 @@ pub async fn run(
         session::flush_gm_audit(&mut world, &mut q, now).await;
 
         session::reap_timed_out(&mut world, &mut q, now);
+
+        session::see_out_the_turned_away(
+            &mut world.server,
+            &mut world.turned_away,
+            now,
+            &transport,
+        );
 
         session::reap_linkdead(&mut world, &mut q, now).await;
 

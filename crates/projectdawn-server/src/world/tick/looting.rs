@@ -21,9 +21,11 @@ const OUT_OF_REACH: &str = "That is gone, or out of your reach.";
 /// into a Round Robin group's kill gives it to the next of them who could take
 /// it now, and moves the group's turn on. `None`: anyone with rights to it.
 ///
-/// It stays theirs while they are there. Somebody whose link has dropped, or
-/// who has left the group, cannot take it, and until 2026-12-31 nobody else
-/// could either: it lay there, coin and all, until it was gone.
+/// It stays theirs while they are in the world, whoever leaves the group, but
+/// for one thing: a leader who sets the group to Free-for-all sets free what
+/// lies there as well. Somebody whose link has dropped cannot take it, and until
+/// 2026-12-31 nobody else could either: it lay there, coin and all, until it was
+/// gone.
 fn whose_turn(
     bag: &mut LootBag,
     connections: &HashMap<ClientId, PerConnection>,
@@ -33,26 +35,52 @@ fn whose_turn(
     let here = |id: &ClientId| {
         connections
             .get(id)
-            .is_some_and(|c| c.in_world && c.linkdead_since.is_none())
+            .is_some_and(|c| c.in_world && c.linkdead_since.is_none() && !c.clean_disconnect)
     };
-    let still =
-        |id: &ClientId| here(id) && (*id == killer || group_manager.same_group(*id, killer));
-    if let Some(turn) = bag.assigned_looter.filter(still) {
-        return Some(turn);
+    if let Some(turn) = bag.assigned_looter.filter(here) {
+        return (!group_manager.free_for_all(killer, turn)).then_some(turn);
     }
-    let bag_pos = bag.pos;
-    bag.assigned_looter = group_manager.next_loot_turn(killer, |id| {
+    let next = group_manager.next_loot_turn(killer, |id| {
         // Never the dead, nor someone who cannot loot (in flight, or aboard a
         // vehicle): the turn would be wasted.
-        here(&id)
+        bag.can_loot(id)
+            && here(&id)
             && connections.get(&id).is_some_and(|c| {
                 !c.untouchable()
                     && !c.death_processed
                     && c.hp > 0.0
-                    && c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE
+                    && c.pos.distance_to(bag.pos) <= GROUP_SHARE_RANGE
             })
     });
-    bag.assigned_looter
+    bag.assigned_looter = next;
+    next
+}
+
+/// Somebody is about to leave their group, or to be put out of it: the group's
+/// kills that nobody has reached into yet are given out in turn first, the
+/// oldest to whoever is next.
+///
+/// The turns are the group's, and go with it. Without this a killer had only to
+/// leave, or a leader to put out whoever was next, to take what was another's.
+pub(super) fn settle_turns(
+    loot_bags: &mut HashMap<EntityId, LootBag>,
+    connections: &HashMap<ClientId, PerConnection>,
+    group_manager: &mut GroupManager,
+    leaver: ClientId,
+) {
+    let mut unclaimed: Vec<&mut LootBag> = loot_bags
+        .values_mut()
+        .filter(|bag| {
+            bag.assigned_looter.is_none()
+                && bag
+                    .owner_killer
+                    .is_some_and(|killer| group_manager.same_group(killer, leaver))
+        })
+        .collect();
+    unclaimed.sort_unstable_by_key(|bag| bag.id);
+    for bag in unclaimed {
+        whose_turn(bag, connections, group_manager);
+    }
 }
 
 pub(super) async fn apply_loot_intents(
@@ -79,8 +107,9 @@ pub(super) async fn apply_loot_intents(
     // 4ka. Apply loot pickup intents. For each: validate bag, slot
     //      bounds, and looter range. On success drain the relevant
     //      stack(s), send LootGranted privately to the looter, and
-    //      either re-broadcast LootBagSpawn (bag still has items)
-    //      or EntityDespawn (bag is empty) to every in_world peer.
+    //      either show what is left (LootBagSpawn) to whoever is
+    //      in view and has room, and to the looter always, or take
+    //      the empty bag out of their view (EntityDespawn).
     //      Every refusal is answered: a loot window stays open when
     //      its player walks off or somebody else empties the bag.
     //
@@ -483,10 +512,8 @@ pub(super) async fn apply_loot_intents(
             };
             // Loot rights: only the kill-creditor and their group may
             // take an owned corpse. Public bags (dropped items) are
-            // open to anyone in range. Strangers are rejected; a
-            // user-facing "that isn't your loot" message rides in with
-            // the wire changes (Layer 4).
-            if !bag.can_loot(intent.looter as ClientId, group_manager) {
+            // open to anyone in range.
+            if !bag.can_loot(intent.looter as ClientId) {
                 tracing::info!(
                     char_id = intent.looter,
                     bag_id = intent.bag_id,
@@ -779,7 +806,7 @@ pub(super) async fn apply_loot_intents(
                 .copied()
                 .filter(|id| visible.contains(id))
                 .collect();
-            show_bag_to(&mut *server, &to, &takers, bag);
+            show_what_is_left(&mut *server, connections, &to, &takers, bag);
         }
     }
 
@@ -806,7 +833,7 @@ pub(super) async fn apply_loot_intents(
                     handlers::send_refusal(&mut *server, looter_cid, OUT_OF_REACH);
                     continue;
                 };
-                if !bag.can_loot(looter_cid, group_manager) {
+                if !bag.can_loot(looter_cid) {
                     tracing::info!(
                         looter,
                         bag_id,
@@ -1025,6 +1052,7 @@ pub(super) async fn remove_corpse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use groups::LootMode;
 
     /// A turn stays with whoever has it while they are there to take it: with
     /// their link gone, or out of the group, it goes on to the next; and it is
@@ -1032,7 +1060,7 @@ mod tests {
     /// somebody who had gone, and what lay there was nobody's until it was
     /// gone too, the coin with it.
     #[test]
-    fn a_turn_stays_with_nobody_who_has_gone() {
+    fn a_turn_is_somebodys_who_can_take_it_whoever_leaves_the_group() {
         const KILLER: ClientId = 1;
         let now = Instant::now();
         let mut connections: HashMap<ClientId, PerConnection> = HashMap::new();
@@ -1047,22 +1075,16 @@ mod tests {
                 assert!(group.accept(id, KILLER).is_some());
             }
         }
-        let new_bag = |killer| {
-            let name = "Gnoll".to_string();
-            LootBag::new(
-                Vec3f::ZERO,
-                Vec::new(),
-                Default::default(),
-                name,
-                killer,
-                now,
-            )
+        let kill = |group: &GroupManager| {
+            let (name, coins) = ("Gnoll".to_string(), Default::default());
+            LootBag::new(Vec3f::ZERO, Vec::new(), coins, name, Some(KILLER), now)
+                .shared_with_the_group(group)
         };
-        let mut bag = new_bag(Some(KILLER));
         let turn = |bag: &mut LootBag, conns: &_, group: &mut _| whose_turn(bag, conns, group);
+        let mut bag = kill(&group);
         assert_eq!(turn(&mut bag, &connections, &mut group), Some(1));
         assert_eq!(turn(&mut bag, &connections, &mut group), Some(1), "still");
-        let mut bag = new_bag(Some(KILLER));
+        let mut bag = kill(&group);
         assert_eq!(
             turn(&mut bag, &connections, &mut group),
             Some(2),
@@ -1079,20 +1101,102 @@ mod tests {
         connections.get_mut(&1).expect("one").hp = 0.0;
         assert_eq!(turn(&mut bag, &connections, &mut group), Some(1));
 
-        // Four comes near, has a turn, and leaves the group.
+        // Four comes near, has a turn, and the killer leaves the group: what
+        // was four's still is.
         connections.get_mut(&4).expect("four").pos.x = 0.0;
-        let mut bag = new_bag(Some(KILLER));
+        let mut bag = kill(&group);
         assert_eq!(turn(&mut bag, &connections, &mut group), Some(4));
-        group.leave(4);
+        group.leave(KILLER);
         connections.get_mut(&1).expect("one").hp = 1.0;
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(4));
+        assert!(bag.can_loot(4) && bag.can_loot(3) && bag.can_loot(KILLER));
+        // Unless they quit the game.
+        connections.get_mut(&4).expect("four").clean_disconnect = true;
+        assert_eq!(turn(&mut bag, &connections, &mut group), None);
+        connections.get_mut(&4).expect("four").clean_disconnect = false;
+
+        // A leader who sets their group to Free-for-all sets what lies there
+        // free, and it is whose it was when they think better of it. A killer
+        // who has left can do no such thing with a group of their own.
+        let mut group = GroupManager::new();
+        for (from, id) in [(KILLER, 2), (KILLER, 3), (5, 6)] {
+            group.record_invite(from, id);
+            assert!(group.accept(id, from).is_some());
+        }
+        let set = |group: &mut GroupManager, leader, mode| {
+            let gid = group.group_of(leader).expect("their group").id;
+            group.groups.get_mut(&gid).expect("it").loot_mode = mode;
+        };
+        connections.get_mut(&2).expect("two").linkdead_since = None;
+        let mut bag = kill(&group);
         assert_eq!(turn(&mut bag, &connections, &mut group), Some(1));
-        // And one who has left the world altogether.
-        connections.remove(&1);
-        connections.get_mut(&3).expect("three").hp = 1.0;
-        assert_eq!(turn(&mut bag, &connections, &mut group), Some(3));
+        let mut bag = kill(&group);
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(2));
+        set(&mut group, KILLER, LootMode::FreeForAll);
+        assert_eq!(turn(&mut bag, &connections, &mut group), None);
+        set(&mut group, KILLER, LootMode::RoundRobin);
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(2));
+        group.leave(KILLER);
+        set(&mut group, 5, LootMode::FreeForAll);
+        group.record_invite(5, KILLER);
+        assert!(group.accept(KILLER, 5).is_some());
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(2));
 
         // Nobody's kill is nobody's turn.
-        assert_eq!(turn(&mut new_bag(None), &connections, &mut group), None);
+        let (name, coins) = ("Sack".to_string(), Default::default());
+        let mut dropped = LootBag::new(Vec3f::ZERO, Vec::new(), coins, name, None, now);
+        assert_eq!(turn(&mut dropped, &connections, &mut group), None);
+        assert!(dropped.can_loot(99));
+    }
+
+    /// A kill is the group's that made it. Leaving the group, or putting
+    /// somebody out of it, gains nobody what was another's, and who joins it
+    /// afterwards has no part in it.
+    #[test]
+    fn leaving_the_group_takes_nobodys_share() {
+        let now = Instant::now();
+        let mut connections: HashMap<ClientId, PerConnection> = HashMap::new();
+        for id in 1..=4 {
+            let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+            conn.in_world = true;
+            conn.pos = Vec3f::ZERO;
+            connections.insert(id, conn);
+        }
+        let join = |group: &mut GroupManager, id| {
+            group.record_invite(1, id);
+            assert!(group.accept(id, 1).is_some());
+        };
+        for leaver in [1, 2] {
+            let mut group = GroupManager::new();
+            join(&mut group, 2);
+            // Four bodies nobody has reached into: one's, two's, one's, two's.
+            let mut bags = HashMap::new();
+            for _ in 0..4 {
+                let (name, coins) = ("Gnoll".to_string(), Default::default());
+                let bag = LootBag::new(Vec3f::ZERO, Vec::new(), coins, name, Some(1), now)
+                    .shared_with_the_group(&group);
+                bags.insert(bag.id, bag);
+            }
+            join(&mut group, 3);
+            settle_turns(&mut bags, &connections, &mut group, 4);
+            assert!(
+                bags.values().all(|b| b.assigned_looter.is_none()),
+                "somebody else's leaving is nothing to them"
+            );
+            settle_turns(&mut bags, &connections, &mut group, leaver);
+            group.leave(leaver);
+            let mut ids: Vec<EntityId> = bags.keys().copied().collect();
+            ids.sort_unstable();
+            let turns = ids.iter().map(|id| {
+                let bag = bags.get_mut(id).expect("there");
+                assert!(!bag.can_loot(3) && !bag.can_loot(4));
+                assert!(bag.can_loot(1) && bag.can_loot(2));
+                whose_turn(bag, &connections, &mut group)
+            });
+            let turns: Vec<_> = turns.collect();
+            let by_turns = [Some(1), Some(2), Some(1), Some(2)];
+            assert_eq!(turns, by_turns, "{leaver} left");
+        }
     }
 
     #[test]

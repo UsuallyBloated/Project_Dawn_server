@@ -1,14 +1,45 @@
-//! The /pvp flag goes off (step 3b): some seconds after its owner asked for it.
+//! Whoever strikes another player can be struck back: how long that lasts, when
+//! the /pvp flag goes off (step 3b), and what counts as a blow.
 
 use super::*;
 
-/// How long /pvp stays on once it is turned off: long enough for whoever was
-/// struck to strike back.
+/// How long whoever strikes another player can be struck back, from the last
+/// blow of theirs. So long /pvp stays on once it is turned off, and so long a
+/// quit is a quit out of a fight (`tick/account_ledger.rs`).
 ///
-/// It went off at once until 2026-12-31. Somebody who turned it on in the tick
-/// their blow landed and off in the next could be struck back in one tick in
-/// forty, for as long as they liked, and a chat macro would do it.
+/// The flag went off at once until 2026-12-31. Somebody who turned it on in the
+/// tick their blow landed and off in the next could be struck back in one tick
+/// in forty, for as long as they liked, and a chat macro would do it.
 pub(in crate::world) const PVP_OFF_AFTER: Duration = Duration::from_secs(10);
+
+/// `striker` has struck another player, or somebody's pet: with a weapon, a
+/// skill or a spell, whether or not it did them harm, or through a pet, a song
+/// or a DoT of theirs. Every place that does so says so here.
+pub(super) fn note_blow(
+    connections: &mut HashMap<ClientId, PerConnection>,
+    striker: EntityId,
+    now: Instant,
+) {
+    if let Some(conn) = connections.get_mut(&(striker as ClientId)) {
+        conn.struck_a_player_at = Some(now);
+    }
+}
+
+/// Whether this player struck another so lately that they can still be struck
+/// back.
+pub(super) fn in_a_fight(conn: &PerConnection, now: Instant) -> bool {
+    conn.struck_a_player_at
+        .is_some_and(|at| now.saturating_duration_since(at) < PVP_OFF_AFTER)
+}
+
+/// When /pvp goes off, once its owner has asked for it: `PVP_OFF_AFTER` later,
+/// and as long after the last blow of theirs. (Counted from the asking alone, a
+/// blow in the last tick of the ten seconds could be answered by nobody.)
+pub(in crate::world) fn goes_off_at(conn: &PerConnection) -> Option<Instant> {
+    let asked = conn.pvp_off_at?;
+    let struck = conn.struck_a_player_at.map(|at| at + PVP_OFF_AFTER);
+    struck.max(Some(asked))
+}
 
 pub(super) fn turn_pvp_off(world: &mut WorldState, now: Instant) {
     let WorldState {
@@ -17,7 +48,7 @@ pub(super) fn turn_pvp_off(world: &mut WorldState, now: Instant) {
         ..
     } = world;
     for (cid, conn) in connections.iter_mut() {
-        if conn.pvp_off_at.is_none_or(|at| now < at) {
+        if goes_off_at(conn).is_none_or(|at| now < at) {
             continue;
         }
         conn.pvp_off_at = None;

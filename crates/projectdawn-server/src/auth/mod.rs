@@ -1,11 +1,12 @@
 //! Auth WebSocket service.
 //!
 //! One Tokio task per connection. Reads JSON frames, dispatches to the DB
-//! layer, writes JSON responses. No connection-level state — every
-//! message except `Register`/`Login` carries its own `session_token`.
+//! layer, writes JSON responses. A connection remembers nothing about who is on
+//! it, only how fast it has been answered (`limits::Pace`): every message
+//! except `Register`/`Login` carries its own `session_token`.
 
+mod account_budget;
 mod limits;
-mod world_tokens;
 
 use crate::{
     config::semver::Version,
@@ -13,6 +14,7 @@ use crate::{
     error::{AuthError, AuthResult},
     world, Config,
 };
+use account_budget::{AccountBudget, Ask};
 use futures_util::{SinkExt, StreamExt};
 use limits::LineBudget;
 use protocol::auth::{ClientAuthMsg, ServerAuthMsg};
@@ -30,12 +32,13 @@ use tokio_tungstenite::tungstenite::Message;
 // throttle THEIR OWN source address — a victim's account can never be locked out
 // by someone guessing at it. A slot is consumed per attempt at CHECK TIME (one
 // atomic lock), so concurrent same-IP attempts can't all slip through before the
-// count catches up; a successful LOGIN clears the IP so an honest user's earlier
-// fumbles don't linger. Shared across every per-connection task behind a Mutex
-// (the critical section is tiny and never held across an await).
+// count catches up; a successful LOGIN gives its own slot back, and only that.
+// Shared across every per-connection task behind a Mutex (the critical section
+// is tiny and never held across an await).
 
 /// Auth attempts allowed per IP per `LOGIN_WINDOW` before further attempts are
-/// rejected until the window rolls over. A successful login clears the count.
+/// rejected until the window rolls over. A login with the right password does
+/// not count.
 const MAX_LOGIN_ATTEMPTS: u32 = 5;
 /// The rolling window for `MAX_LOGIN_ATTEMPTS`.
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
@@ -67,10 +70,10 @@ struct Window {
 }
 
 /// Which auth flow an attempt belongs to. Login and Register keep SEPARATE
-/// per-IP budgets: a login success clears only the Login budget, so it can't
-/// wipe an in-progress Register (enumeration) budget. Without this split, the
-/// launcher's auto-login after a Register would clear the shared counter every
-/// account, and Register would never throttle (playtest 2026-07-30).
+/// per-IP budgets: a login that succeeds gives back a Login slot and never a
+/// Register one. Without this split, the launcher's auto-login after a Register
+/// would free the shared counter every account, and Register would never
+/// throttle (playtest 2026-07-30).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum AuthKind {
     Login,
@@ -79,15 +82,15 @@ enum AuthKind {
 
 pub struct LoginRateLimiter {
     inner: Mutex<HashMap<(IpAddr, AuthKind), Window>>,
-    /// The ways into the world each account has been given.
-    world_tokens: world_tokens::WorldTokenBudget,
+    /// What each account has asked for with the right password.
+    accounts: AccountBudget,
 }
 
 impl LoginRateLimiter {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
-            world_tokens: Default::default(),
+            accounts: AccountBudget::default(),
         }
     }
 
@@ -123,15 +126,18 @@ impl LoginRateLimiter {
         true
     }
 
-    /// Clear `(ip, kind)` after a success so a legit user isn't penalized for
-    /// earlier fumbles. Only ever called for `Login` — a Register success must
-    /// NOT clear (its budget is what throttles enumeration), and clearing Login
-    /// must not touch the Register budget (hence the per-kind key).
-    fn clear(&self, ip: IpAddr, kind: AuthKind) {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(ip, kind));
+    /// A login from `ip` had the right password: it does not count. The wrong
+    /// ones before it still do. Until 2026-12-31 they were forgiven with it, and
+    /// whoever had an account of their own could guess at everybody else's
+    /// without end, a login of their own after every four.
+    ///
+    /// Never for a Register: its budget is what throttles asking which names
+    /// are taken.
+    fn give_back_login(&self, ip: IpAddr) {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(w) = map.get_mut(&(ip, AuthKind::Login)) {
+            w.count = w.count.saturating_sub(1);
+        }
     }
 }
 
@@ -189,31 +195,39 @@ pub async fn serve(cfg: Arc<Config>, pool: SqlitePool) -> anyhow::Result<()> {
     let listener = TcpListener::bind(&cfg.auth_bind).await?;
     let actual = listener.local_addr()?;
     tracing::info!(addr = %actual, "auth WS listening");
-    accept_loop(listener, cfg, pool).await;
+    accept_loop(listener, cfg, pool, limits::Open::half_of_what_may_be()).await;
     Ok(())
 }
 
 /// Like `serve` but returns the bound address. Used by integration tests
-/// to start the server on an ephemeral port and discover where it landed.
+/// to start the server on an ephemeral port and discover where it landed;
+/// `places` is how many connections it has at once, where the test is about
+/// that.
 pub async fn serve_bound(
     cfg: Arc<Config>,
     pool: SqlitePool,
+    places: Option<usize>,
 ) -> anyhow::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(&cfg.auth_bind).await?;
     let addr = listener.local_addr()?;
-    let handle = tokio::spawn(accept_loop(listener, cfg, pool));
+    let open = places.map_or_else(limits::Open::half_of_what_may_be, limits::Open::so_many);
+    let handle = tokio::spawn(accept_loop(listener, cfg, pool, open));
     Ok((addr, handle))
 }
 
 /// The accept loop both entry points run, so the tests exercise the same
 /// one the server does.
-async fn accept_loop(listener: TcpListener, cfg: Arc<Config>, pool: SqlitePool) {
+async fn accept_loop(
+    listener: TcpListener,
+    cfg: Arc<Config>,
+    pool: SqlitePool,
+    open: limits::Open,
+) {
     // Precompute the auth-timing equalizer hash now so no live request pays the
     // one-time init (see db::verify_login's enumeration defense).
     db::warm_login_timing_defense();
 
     let limiter = Arc::new(LoginRateLimiter::new());
-    let open = limits::Open::new();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(p) => p,
@@ -283,8 +297,11 @@ async fn handle_connection(
                 write.send(Message::Pong(p)).await?;
                 continue;
             }
-            Message::Close(_) => break,
-            Message::Pong(_) | Message::Frame(_) => continue,
+            // A Pong answers a Ping, and none is ever sent from here. Somebody
+            // who left thousands of them behind kept this connection's place
+            // for hours after they had gone: nothing is written for one, so
+            // nothing noticed.
+            Message::Close(_) | Message::Pong(_) | Message::Frame(_) => break,
         };
 
         let parsed: Result<ClientAuthMsg, _> = serde_json::from_str(&text);
@@ -369,9 +386,9 @@ async fn dispatch(
             // Brute-force gate: consume one attempt slot for this IP BEFORE the
             // expensive Argon2 verify — reserving at check time closes the
             // concurrent-burst TOCTOU. Applies to loopback too (so it's testable +
-            // protected locally): a SUCCESSFUL login clears the IP, so dev / the
-            // PD_DEV_CMDS relog loop (which logs in fine) never accumulates — only
-            // a burst of BAD logins throttles, and it clears after the window.
+            // protected locally): a SUCCESSFUL login gives its slot back, so dev /
+            // the PD_DEV_CMDS relog loop (which logs in fine) never accumulates —
+            // only BAD logins throttle, until the window is over.
             let now = Instant::now();
             if !limiter.try_acquire(client_ip, AuthKind::Login, now) {
                 log_throttle(client_ip, AuthKind::Login);
@@ -379,25 +396,19 @@ async fn dispatch(
                     "Too many login attempts. Please wait a minute and try again.".into(),
                 ));
             }
-            match db::verify_login(pool, &username, &password).await {
-                Ok(outcome) => {
-                    // Valid credentials: clear the IP's LOGIN budget so earlier
-                    // fumbles by an honest user (or a NAT-mate) stop counting. Does
-                    // NOT touch the Register budget.
-                    limiter.clear(client_ip, AuthKind::Login);
-                    let chars = db::list_characters(pool, outcome.account_id).await?;
-                    Ok(ServerAuthMsg::LoginOk {
-                        session_token: outcome.session_token_hex,
-                        account_id: outcome.account_id,
-                        is_gm: outcome.is_gm,
-                        world_endpoint: cfg.world_endpoint.clone(),
-                        characters: chars,
-                    })
-                }
-                // Any failure keeps the slot already consumed at try_acquire
-                // (wrong password, banned, etc.) — nothing more to record.
-                Err(e) => Err(e),
-            }
+            // Any failure keeps the slot already consumed at try_acquire
+            // (wrong password, banned, etc.) — nothing more to record.
+            let login = db::verify_login(pool, &username, &password).await?;
+            limiter.give_back_login(client_ip);
+            limiter.accounts.take(login.account_id, Ask::Session, now)?;
+            let session_token = db::begin_session(pool, &login).await?;
+            Ok(ServerAuthMsg::LoginOk {
+                session_token,
+                account_id: login.account_id,
+                is_gm: login.is_gm,
+                world_endpoint: cfg.world_endpoint.clone(),
+                characters: db::list_characters(pool, login.account_id).await?,
+            })
         }
         ClientAuthMsg::CharList { session_token } => {
             let account_id = db::touch_session(pool, &session_token).await?;
@@ -411,6 +422,9 @@ async fn dispatch(
             class,
         } => {
             let account_id = db::touch_session(pool, &session_token).await?;
+            limiter
+                .accounts
+                .take(account_id, Ask::Character, Instant::now())?;
             let id = db::create_character(pool, account_id, &name, &race, &class).await?;
             Ok(ServerAuthMsg::CharCreated { char_id: id })
         }
@@ -419,6 +433,9 @@ async fn dispatch(
             char_id,
         } => {
             let account_id = db::touch_session(pool, &session_token).await?;
+            limiter
+                .accounts
+                .take(account_id, Ask::Character, Instant::now())?;
             db::delete_character(pool, account_id, char_id).await?;
             Ok(ServerAuthMsg::CharDeleted)
         }
@@ -431,12 +448,9 @@ async fn dispatch(
             char_id,
         } => {
             let account_id = db::touch_session(pool, &session_token).await?;
-            if !limiter.world_tokens.take(account_id, Instant::now()) {
-                return Err(AuthError::RateLimited(
-                    "You have tried to enter the world too many times. Please wait a minute and try again."
-                        .into(),
-                ));
-            }
+            limiter
+                .accounts
+                .take(account_id, Ask::WorldToken, Instant::now())?;
             db::verify_char_owned(pool, account_id, char_id).await?;
             let is_gm = db::account_is_gm(pool, account_id).await?;
             let (token_bytes, expires_at_unix) = world::mint_connect_token(
@@ -474,7 +488,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn try_acquire_caps_per_ip_window_and_clear_resets() {
+    fn an_address_has_so_many_wrong_logins_in_a_window() {
         use AuthKind::Login;
         let lim = LoginRateLimiter::new();
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
@@ -493,43 +507,64 @@ mod tests {
         assert!(lim.try_acquire(ip2, Login, t0));
         // Window rollover frees the original IP.
         assert!(lim.try_acquire(ip, Login, t0 + LOGIN_WINDOW + Duration::from_secs(1)));
-        // clear() (login success) frees the budget immediately.
-        lim.clear(ip, Login);
-        let t = t0 + LOGIN_WINDOW + Duration::from_secs(2);
-        for _ in 0..MAX_LOGIN_ATTEMPTS {
-            assert!(lim.try_acquire(ip, Login, t));
-        }
-        assert!(
-            !lim.try_acquire(ip, Login, t),
-            "cap re-applies after clear + reuse"
-        );
     }
 
-    // The launcher auto-logs-in after each Register; a login success clears the
-    // LOGIN budget but must NOT wipe the REGISTER budget, or Register never
-    // throttles (playtest 2026-07-30: 8 accounts in 30s with no error).
+    /// A login of one's own forgives nothing: whoever has an account has no
+    /// more guesses at other people's passwords than somebody who has none, and
+    /// one's own logins are never counted.
     #[test]
-    fn register_budget_survives_login_success_clear() {
+    fn a_right_password_buys_no_more_wrong_ones() {
+        use AuthKind::Login;
+        let lim = LoginRateLimiter::new();
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        let t = Instant::now();
+        let mut guesses = 0;
+        for _ in 0..100 {
+            if lim.try_acquire(ip, Login, t) {
+                lim.give_back_login(ip); // their own, and it is right
+            }
+            guesses += u32::from(lim.try_acquire(ip, Login, t));
+        }
+        assert_eq!(guesses, MAX_LOGIN_ATTEMPTS);
+        let next = t + LOGIN_WINDOW;
+        for i in 0..100 {
+            assert!(lim.try_acquire(ip, Login, next), "login {i}");
+            lim.give_back_login(ip);
+        }
+        // Nothing is given back that was not taken.
+        lim.give_back_login("5.6.7.8".parse().unwrap());
+        lim.give_back_login(ip);
+        let left = (0..100)
+            .filter(|_| lim.try_acquire(ip, Login, next))
+            .count();
+        assert_eq!(left, MAX_LOGIN_ATTEMPTS as usize);
+    }
+
+    // The launcher auto-logs-in after each Register; a login success gives back
+    // a LOGIN slot but never a REGISTER one, or Register never throttles
+    // (playtest 2026-07-30: 8 accounts in 30s with no error).
+    #[test]
+    fn register_budget_survives_a_login_that_succeeds() {
         use AuthKind::{Login, Register};
         let lim = LoginRateLimiter::new();
         let ip: IpAddr = "9.9.9.9".parse().unwrap();
         let t = Instant::now() + Duration::from_secs(3600);
         // Simulate register-then-login-success MAX times: each register consumes a
-        // Register slot; each login success clears only the Login budget.
+        // Register slot; each login success gives back only its Login slot.
         for i in 0..MAX_LOGIN_ATTEMPTS {
             assert!(
                 lim.try_acquire(ip, Register, t),
                 "register {i} within budget"
             );
             assert!(lim.try_acquire(ip, Login, t)); // the auto-login attempt
-            lim.clear(ip, Login); // login succeeded -> clears LOGIN only
+            lim.give_back_login(ip);
         }
-        // Register budget is now exhausted despite all the login-success clears.
+        // Register budget is now exhausted despite all the logins that succeeded.
         assert!(
             !lim.try_acquire(ip, Register, t),
             "register throttles at the cap"
         );
-        // And Login is still freely available (its budget was cleared each time).
+        // And Login is still freely available (each gave its slot back).
         assert!(lim.try_acquire(ip, Login, t));
     }
 }

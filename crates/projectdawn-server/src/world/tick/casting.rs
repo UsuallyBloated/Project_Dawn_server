@@ -773,6 +773,7 @@ fn cast_enemy(ctx: CastContext<'_>, w: CastWorld<'_>) {
         }
     };
     if let Some(target_cid) = pvp_target {
+        pvp::note_blow(connections, intent.caster, now);
         // Track 6 sub-task 4c — absorb pool +
         // damage shield apply on PvP spell hit
         // too. Armor reduction is skipped for

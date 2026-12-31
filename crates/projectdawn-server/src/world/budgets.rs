@@ -16,8 +16,11 @@
 //!    library keeps for them and is disconnected by it, alone
 //!    (`tick/intake.rs`).
 //! 2. **So many of the kinds that cost others more** (`IntentClass`). What is
-//!    over is dropped, and the player told. What is written in the database
-//!    waits its turn besides: `BOOKS_PER_TICK` of them a tick.
+//!    over is dropped, and the player told where an honest one could come to it
+//!    (`over_budget_line`). What is written in the database waits its turn
+//!    besides: `BOOKS_PER_TICK` of them a tick.
+//!
+//! A quit and a login are no way to fresh ones (`tick/account_ledger.rs`).
 //!
 //! Everything the game itself sends comes from a click or a key, but for a few
 //! things that send a handful at once: Stack All (one move for each pair of

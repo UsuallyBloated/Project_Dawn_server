@@ -175,7 +175,7 @@ pub(super) fn run_spawning(
             let cell = aoi::cell_for(entity.pos.x, entity.pos.z);
             aoi.remove(entity.id, cell);
             let visible = aoi.entities_visible_from(cell);
-            for recipient in despawn_recipients(&visible, &in_world, &entity) {
+            for recipient in seen_by(&visible, &in_world, &entity) {
                 handlers::send_entity_despawn(&mut *server, recipient, entity.id);
             }
             spawner.on_enemy_died(entity.spawn_point_idx, now);

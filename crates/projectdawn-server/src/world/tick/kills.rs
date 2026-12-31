@@ -353,7 +353,8 @@ pub(super) fn kill_enemy(
             mob_name.clone(),
             owner_cid_opt,
             now,
-        );
+        )
+        .shared_with_the_group(group_manager);
         let bag_id = bag.id;
         let bag_cell = aoi::cell_for(bag.pos.x, bag.pos.z);
         aoi.insert(bag_id, bag_cell);
@@ -367,7 +368,7 @@ pub(super) fn kill_enemy(
             show_bag(server, &bag_recipients, &bag);
         }
         loot_bags.insert(bag.id, bag);
-        tracing::info!(mob = %mob_name, bag_id, "loot bag spawned ({source})");
+        tracing::info!(owner = owner_cid_opt, mob = %mob_name, bag_id, "loot bag spawned ({source})");
     }
 }
 
@@ -406,6 +407,9 @@ pub(super) fn apply_spell_damage_to_enemy(
         };
         if !entity.is_alive() {
             return false;
+        }
+        if entity.owner.is_some() {
+            pvp::note_blow(connections, caster_id, now);
         }
         let flat = spell.base_damage.max(0.0) as i32;
         let (dmg, crit) = if flat > 0 {

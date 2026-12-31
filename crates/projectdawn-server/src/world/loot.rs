@@ -66,10 +66,12 @@ pub struct LootBag {
     /// EMPTY for a player-dropped public bag (keeps the old sack visual).
     pub creature_name: String,
     /// The player credited with the kill that dropped this bag (top
-    /// damager). Loot rights extend to this player and — resolved at
-    /// loot time — their current group. `None` marks a public bag (e.g.
-    /// a player-dropped item) that anyone in range may take.
+    /// damager). `None` marks a public bag (e.g. a player-dropped item)
+    /// that anyone in range may take.
     pub owner_killer: Option<ClientId>,
+    /// Who may take from it: that player and the group they were in when it
+    /// died (`shared_with_the_group`). Empty for a public bag.
+    rights: Vec<ClientId>,
     /// Round-robin claim. In a Round Robin group the first loot attempt
     /// assigns this corpse to the next eligible member (advancing the
     /// group's turn); only they may take its items. `None` = unclaimed,
@@ -94,9 +96,21 @@ impl LootBag {
             coins,
             creature_name,
             owner_killer,
+            rights: owner_killer.into_iter().collect(),
             assigned_looter: None,
             spawned_at: now,
         }
+    }
+
+    /// Gives the killer's group, as it is now, rights to the kill. They keep
+    /// them whoever leaves it afterwards: until 2026-12-31 rights went by the
+    /// group of the moment, and a killer who left it had everybody else's
+    /// share. Whoever joins it afterwards has none.
+    pub fn shared_with_the_group(mut self, groups: &GroupManager) -> Self {
+        if let Some(group) = self.owner_killer.and_then(|k| groups.group_of(k)) {
+            self.rights = group.members.clone();
+        }
+        self
     }
 
     /// A bag is empty (and should despawn) only once both its items and
@@ -115,15 +129,9 @@ impl LootBag {
     }
 
     /// Whether `looter` is allowed to take from this bag. Public bags
-    /// (no owner) are open to anyone in range; owned bags are restricted
-    /// to the kill-creditor and their current group-mates. Group rights
-    /// are resolved live so they follow the group's present membership,
-    /// not whoever happened to land the killing blow.
-    pub fn can_loot(&self, looter: ClientId, groups: &GroupManager) -> bool {
-        match self.owner_killer {
-            None => true,
-            Some(owner) => looter == owner || groups.same_group(looter, owner),
-        }
+    /// (no owner) are open to anyone in range.
+    pub fn can_loot(&self, looter: ClientId) -> bool {
+        self.owner_killer.is_none() || self.rights.contains(&looter)
     }
 
     /// Wire-format conversion for `LootBagSpawn` payloads. The protocol
@@ -631,21 +639,15 @@ mod tests {
 
     #[test]
     fn public_bag_loots_for_anyone() {
-        let gm = GroupManager::new();
-        let bag = empty_bag(None);
-        assert!(bag.can_loot(1, &gm));
-        assert!(bag.can_loot(99, &gm));
+        let bag = empty_bag(None).shared_with_the_group(&GroupManager::new());
+        assert!(bag.can_loot(1) && bag.can_loot(99));
     }
 
     #[test]
     fn owned_bag_loots_only_for_owner_when_solo() {
-        let gm = GroupManager::new();
-        let bag = empty_bag(Some(7));
-        assert!(bag.can_loot(7, &gm));
-        assert!(
-            !bag.can_loot(8, &gm),
-            "a stranger must not loot a solo kill"
-        );
+        let bag = empty_bag(Some(7)).shared_with_the_group(&GroupManager::new());
+        assert!(bag.can_loot(7));
+        assert!(!bag.can_loot(8), "a stranger must not loot a solo kill");
     }
 
     #[test]
@@ -655,9 +657,9 @@ mod tests {
         let mut gm = GroupManager::new();
         gm.record_invite(7, 8);
         assert!(gm.accept(8, 7).is_some());
-        let bag = empty_bag(Some(7));
-        assert!(bag.can_loot(7, &gm));
-        assert!(bag.can_loot(8, &gm), "a group-mate must be able to loot");
-        assert!(!bag.can_loot(9, &gm), "a non-member must not loot");
+        let bag = empty_bag(Some(7)).shared_with_the_group(&gm);
+        assert!(bag.can_loot(7));
+        assert!(bag.can_loot(8), "a group-mate must be able to loot");
+        assert!(!bag.can_loot(9), "a non-member must not loot");
     }
 }

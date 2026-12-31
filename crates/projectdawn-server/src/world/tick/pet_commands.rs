@@ -69,16 +69,12 @@ pub(super) fn apply_pet_commands(world: &mut WorldState, q: &mut Intents, now: I
                     // need /pvp on, can't target self).
                     if IdKind::of(target_id) == IdKind::Player {
                         let target_cid = target_id as ClientId;
-                        let allowed = if target_cid == owner_cid {
-                            false
-                        } else {
-                            match (connections.get(&owner_cid), connections.get(&target_cid)) {
-                                (Some(a), Some(t)) if t.in_world && t.hp > 0.0 => {
-                                    combat::can_attack(a, t, a.zone.as_deref(), t.zone.as_deref())
-                                }
-                                _ => false,
-                            }
-                        };
+                        let alive = connections.get(&target_cid).is_some_and(|t| t.hp > 0.0);
+                        let allowed = target_cid != owner_cid
+                            && alive
+                            && connections.get(&owner_cid).is_some_and(|owner| {
+                                enemy_ai::may_strike(owner, target_id, connections, enemies)
+                            });
                         if !allowed {
                             let t_name = connections
                                 .get(&target_cid)
@@ -153,16 +149,10 @@ pub(super) fn apply_pet_commands(world: &mut WorldState, q: &mut Intents, now: I
                             );
                             continue;
                         }
-                        let allowed = match target_owner_opt {
-                            Some(t_owner) => {
-                                let t_cid = t_owner as ClientId;
-                                match (connections.get(&owner_cid), connections.get(&t_cid)) {
-                                    (Some(a), Some(b)) => combat::can_attack_pet_of(a, b),
-                                    _ => false,
-                                }
-                            }
-                            None => true, // unowned pet (charm etc.) — treat as enemy
-                        };
+                        // (One that is nobody's, of a charm perhaps, is a creature.)
+                        let allowed = connections.get(&owner_cid).is_some_and(|owner| {
+                            enemy_ai::may_strike(owner, target_id, connections, enemies)
+                        });
                         if !allowed {
                             let t_owner_name = target_owner_opt
                                 .and_then(|id| {

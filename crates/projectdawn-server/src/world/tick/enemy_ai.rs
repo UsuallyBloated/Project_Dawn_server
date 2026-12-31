@@ -3,9 +3,14 @@
 
 use super::*;
 
-/// Whether `owner` may strike `target`, as things stand now: a creature of the
-/// world's own, always; a player, or somebody's pet, by the rules of
-/// `combat`; and nothing and nobody that has left the world.
+/// Whether what strikes by itself for `owner`, a pet of theirs or a song, may
+/// strike `target` as things stand now: a creature of the world's own, always;
+/// a player, or somebody's pet, by the rules of `combat`; and nothing and
+/// nobody that has left the world.
+///
+/// Asking for /pvp to go off calls it off a player at once. Their owner's own
+/// hand may answer a blow for as long as the flag is on, but a pet left at it
+/// would keep it on for good (`pvp::goes_off_at`).
 pub(super) fn may_strike(
     owner: &PerConnection,
     target: EntityId,
@@ -14,14 +19,17 @@ pub(super) fn may_strike(
 ) -> bool {
     if IdKind::of(target) == IdKind::Player {
         return connections.get(&(target as ClientId)).is_some_and(|t| {
-            t.in_world && combat::can_attack(owner, t, owner.zone.as_deref(), t.zone.as_deref())
+            owner.pvp_off_at.is_none()
+                && t.in_world
+                && combat::can_attack(owner, t, owner.zone.as_deref(), t.zone.as_deref())
         });
     }
     match enemies.get(&target).map(|e| e.owner) {
         None => false,
         Some(None) => true,
         Some(Some(other)) => {
-            other != owner.char_id as EntityId
+            owner.pvp_off_at.is_none()
+                && other != owner.char_id as EntityId
                 && connections
                     .get(&(other as ClientId))
                     .is_some_and(|o| combat::can_attack_pet_of(owner, o))
@@ -518,6 +526,10 @@ pub(super) fn run_enemy_ai(
         // killed goes through the one kill step, so a DoT kill pays
         // exactly what a direct hit would.
         for (entity_id, tick, hp_after, max_hp, died) in dot_ticks {
+            // At somebody's pet it is a blow like any other.
+            if enemies.get(&entity_id).is_some_and(|e| e.owner.is_some()) {
+                pvp::note_blow(connections, tick.caster, now);
+            }
             handlers::fan_out_hit(
                 &mut *server,
                 in_world_recipients_now,
@@ -585,17 +597,13 @@ pub(super) fn run_enemy_ai(
                 now,
             );
         }
-        // Status snapshots go to the players who can see the mob, as the
-        // pet buff sweep's do, not to everyone in the world.
+        // Status snapshots go to the players who can see the mob, and to a
+        // pet's owner wherever they are, not to everyone in the world.
         for entity_id in status_changed {
             if let Some(entity) = enemies.get(&entity_id) {
                 let cell = aoi::cell_for(entity.pos.x, entity.pos.z);
                 let visible = aoi.entities_visible_from(cell);
-                let audience: Vec<ClientId> = in_world_recipients_now
-                    .iter()
-                    .copied()
-                    .filter(|cid| visible.contains(cid))
-                    .collect();
+                let audience = seen_by(&visible, in_world_recipients_now, entity);
                 fan_out_pet_buff_snapshot(&mut *server, &audience, entity);
             }
         }
@@ -834,6 +842,9 @@ pub(super) fn run_enemy_ai(
                     // Owned victims (pets / charmed mobs) grant no quest
                     // credit — the warder is literally named "Wolf".
                     let victim_owned = target_entity.owner.is_some();
+                    if let Some(owner) = owner_id_opt.filter(|_| victim_owned) {
+                        pvp::note_blow(connections, owner, now);
+                    }
                     // Capture the dying entity's owner so a
                     // warder-template kill can schedule the
                     // owner's respawn after the borrow drops. None
@@ -946,7 +957,8 @@ pub(super) fn run_enemy_ai(
                                     mob_name.clone(),
                                     owner_cid_opt,
                                     now,
-                                );
+                                )
+                                .shared_with_the_group(group_manager);
                                 let bag_id = bag.id;
                                 let bag_cell = aoi::cell_for(bag.pos.x, bag.pos.z);
                                 aoi.insert(bag_id, bag_cell);
@@ -961,6 +973,7 @@ pub(super) fn run_enemy_ai(
                                 }
                                 loot_bags.insert(bag.id, bag);
                                 tracing::info!(
+                                    owner = owner_cid_opt,
                                     mob = %mob_name,
                                     bag_id,
                                     "loot bag spawned (pet kill)"
@@ -982,6 +995,10 @@ pub(super) fn run_enemy_ai(
             // The fan_out_hit amount tracks the post-reduction
             // value so the floating number matches the bar drop.
             let mut damaged_player: Option<u64> = None;
+            // A pet's blow at a player is its owner's.
+            if let Some(owner) = enemies.get(&attacker).and_then(|e| e.owner) {
+                pvp::note_blow(connections, owner, now);
+            }
             let mut shield_to_attacker: f32 = 0.0;
             let mut shield_name_pve: Option<String> = None;
             let mut absorb_buff_to_strip: Option<usize> = None;
@@ -1300,7 +1317,7 @@ pub(super) async fn clean_up_enemy_corpses(
         let enemy_cell = aoi::cell_for(entity.pos.x, entity.pos.z);
         aoi.remove(entity.id, enemy_cell);
         let visible = aoi.entities_visible_from(enemy_cell);
-        for recipient in despawn_recipients(&visible, in_world_recipients_now, &entity) {
+        for recipient in seen_by(&visible, in_world_recipients_now, &entity) {
             handlers::send_entity_despawn(&mut *server, recipient, entity.id);
         }
         spawner.on_enemy_died(entity.spawn_point_idx, now);
@@ -1356,6 +1373,13 @@ mod tests {
                 })
                 .collect()
         };
+        let mut goes_on_at = |target: Option<EntityId>, people: &HashMap<_, _>| {
+            let mut mine = enemies.remove(&pet).expect("the pet");
+            mine.target = target;
+            let goes_on = may_go_on_at(&mine, people, &enemies);
+            enemies.insert(pet, mine);
+            goes_on
+        };
         let both = [true, true];
         for (what, target, flags, there, may) in [
             ("nothing at all", None, both, true, true),
@@ -1387,11 +1411,26 @@ mod tests {
                 false,
             ),
         ] {
-            let mut mine = enemies.remove(&pet).expect("the pet");
-            mine.target = target;
-            let goes_on = may_go_on_at(&mine, &people(flags, there), &enemies);
+            let goes_on = goes_on_at(target, &people(flags, there));
             assert_eq!(goes_on, may, "{what}");
-            enemies.insert(pet, mine);
+        }
+        // Whoever asks for /pvp to go off calls it off people and their pets,
+        // though the flag stays on for a while. The other side's asking is no
+        // reason to stop.
+        for (asked, may) in [(OWNER, false), (OTHER, true)] {
+            let mut people = people(both, true);
+            people.get_mut(&asked).expect("one of them").pvp_off_at = Some(now);
+            for target in [OTHER, theirs] {
+                assert_eq!(
+                    goes_on_at(Some(target), &people),
+                    may,
+                    "{asked} at {target}"
+                );
+            }
+            assert!(
+                goes_on_at(Some(wild), &people),
+                "and at a creature it goes on"
+            );
         }
     }
 }

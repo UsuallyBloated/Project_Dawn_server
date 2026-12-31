@@ -27,11 +27,14 @@ pub(super) struct Open(Arc<Semaphore>);
 impl Open {
     /// As many as leave half of what the process may have open for everything
     /// else: the world's own socket, and the files of the database.
-    pub(super) fn new() -> Self {
+    pub(super) fn half_of_what_may_be() -> Self {
         let handles = std::fs::read_to_string("/proc/self/limits")
             .ok()
             .and_then(|limits| most_handles(&limits));
-        let most = handles.map_or(MOST_OPEN, |handles| (handles / 2).min(MOST_OPEN));
+        Self::so_many(handles.map_or(MOST_OPEN, |handles| (handles / 2).min(MOST_OPEN)))
+    }
+
+    pub(super) fn so_many(most: usize) -> Self {
         tracing::info!(most_connections = most, "auth connections open at once");
         Self(Arc::new(Semaphore::new(most)))
     }
@@ -213,12 +216,13 @@ mod tests {
 
     #[test]
     fn a_place_is_free_again_when_its_connection_ends() {
-        let open = Open(Arc::new(Semaphore::new(2)));
+        let open = Open::so_many(2);
         let (first, second) = (open.take(), open.take());
         assert!(first.is_some() && second.is_some());
         assert!(open.take().is_none(), "both are taken");
         drop(first);
         assert!(open.take().is_some());
-        assert!(Open::new().take().is_some(), "and the real port has some");
+        let of_this_process = Open::half_of_what_may_be();
+        assert!(of_this_process.take().is_some(), "the real port has some");
     }
 }

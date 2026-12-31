@@ -149,7 +149,7 @@ async fn set_banned(
 
 async fn list(pool: &sqlx::SqlitePool) -> Result<()> {
     // Live sessions are the unexpired rows. `expires_at` is bound from chrono
-    // on both sides (here and in `db::issue_session`), so the comparison is
+    // on both sides (here and in `db::begin_session`), so the comparison is
     // between two values in the same encoding.
     let rows = sqlx::query(
         "SELECT a.id, a.username, a.is_gm, a.is_banned, a.ban_reason,

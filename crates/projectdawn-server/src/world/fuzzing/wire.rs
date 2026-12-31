@@ -10,7 +10,9 @@
 //! along is still heard at the end.
 
 use crate::world::transport::WorldTransport;
-use crate::world::{connection_config, CHANNEL_POSITION, CHANNEL_SYSTEM, TICK_DT};
+use crate::world::{
+    bind_world_socket, connection_config, CHANNEL_POSITION, CHANNEL_SYSTEM, TICK_DT,
+};
 use arbitrary::Unstructured;
 use protocol::world::WORLD_PROTOCOL_ID;
 use renet::{ClientId, RenetClient, RenetServer};
@@ -72,8 +74,7 @@ impl Peer {
 
     /// The character `id` of the account `account`.
     pub(in crate::world) fn of(id: ClientId, account: i64, world: SocketAddr) -> Self {
-        let mut user_data = [0u8; 256];
-        user_data[..8].copy_from_slice(&account.to_le_bytes());
+        let user_data = crate::world::packed(account, false, id);
         let connect_token = ConnectToken::generate(
             START,
             WORLD_PROTOCOL_ID,
@@ -115,6 +116,26 @@ impl Peer {
         }
     }
 
+    /// Puts `message` where the game puts all but its Moves.
+    #[cfg(test)]
+    pub(in crate::world) fn says(&mut self, message: Vec<u8>) {
+        self.renet.send_message(CHANNEL_SYSTEM, message);
+    }
+
+    /// The messages that have come for it since it was last asked.
+    #[cfg(test)]
+    pub(in crate::world) fn has_heard(&mut self) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| self.renet.receive_message(CHANNEL_SYSTEM))
+            .map(|message| message.to_vec())
+            .collect()
+    }
+
+    /// The link loses all that is on the way to it now.
+    #[cfg(test)]
+    pub(in crate::world) fn loses_what_has_come(&self) {
+        while self.socket.recv_from(&mut [0u8; 1400]).is_ok() {}
+    }
+
     /// Seals `packet` as this session's and sends it. The bytes that went.
     fn send(&mut self, packet: &[u8]) -> Vec<u8> {
         match self.netcode.generate_payload_packet(packet) {
@@ -148,7 +169,9 @@ impl World {
 
     /// A world whose machine's clock stood at `start`, since 1970.
     pub(in crate::world) fn begun_at(start: Duration) -> Self {
-        let socket = loopback();
+        // With the receive buffer the world has: a test may send as much
+        // before it is read as the system's own would lose some of.
+        let socket = bind_world_socket("127.0.0.1:0").expect("a loopback socket");
         let at = socket.local_addr().expect("its address");
         let config = ServerConfig {
             current_time: start,
@@ -167,9 +190,14 @@ impl World {
 
     /// A tick's worth of the network, as the world loop does it.
     pub(in crate::world) fn turn(&mut self) {
+        self.turn_after(TICK_DT);
+    }
+
+    /// The same, `elapsed` after the last.
+    fn turn_after(&mut self, elapsed: Duration) {
         self.server.update(TICK_DT);
         self.transport
-            .advance(TICK_DT, &mut self.server)
+            .advance(elapsed, &mut self.server)
             .expect("the loopback");
         while self.server.get_event().is_some() {}
         for id in self.server.clients_id() {
@@ -512,7 +540,9 @@ mod tests {
     }
 
     impl Knocker {
+        /// The character `id`, of an account that has no other.
         fn new(id: ClientId, world: SocketAddr) -> Self {
+            let user_data = crate::world::packed(id as i64, false, id);
             let token = ConnectToken::generate(
                 START,
                 WORLD_PROTOCOL_ID,
@@ -520,7 +550,7 @@ mod tests {
                 id,
                 15,
                 vec![world],
-                None,
+                Some(&user_data),
                 &KEY,
             )
             .expect("a token");
@@ -588,24 +618,35 @@ mod tests {
     /// With a challenge recorded from another character of theirs, one player
     /// answered for this one at every door at once, and held every place in
     /// the world: nobody else could log in for as long as one of them was kept
-    /// alive. Now the second place a character comes to closes them all.
+    /// alive. Now whoever answers with another's is shown the door, and with
+    /// those of many accounts as well, of which none would hold too many.
     #[test]
     fn one_character_never_holds_every_place() {
+        for accounts in [1, PLACES] {
+            answered_with_the_challenges_of(accounts);
+        }
+    }
+
+    fn answered_with_the_challenges_of(accounts: usize) {
         let mut world = World::new();
-        let spare = Knocker::new(100, world.at);
-        spare.knock(world.at);
-        world.turn();
-        let recorded = spare.challenge();
+        let spares = (0..accounts as u64).map(|n| {
+            let spare = Knocker::new(100 + n, world.at);
+            spare.knock(world.at);
+            world.turn();
+            spare.challenge()
+        });
+        let recorded: Vec<Vec<u8>> = spares.collect();
 
         let doors: Vec<Knocker> = (0..PLACES).map(|_| Knocker::new(5, world.at)).collect();
         for door in &doors {
             door.knock(world.at);
         }
         world.turn();
-        for door in &doors {
-            door.answer(&recorded, world.at);
+        for (door, challenge) in doors.iter().zip(recorded.iter().cycle()) {
+            door.answer(challenge, world.at);
         }
         world.turn();
+        assert!(!world.server.is_connected(5), "{accounts} accounts");
 
         // Whoever comes next is let in, and stays.
         let mut honest = world.log_in(1);
@@ -616,55 +657,84 @@ mod tests {
         assert!(honest.netcode.is_connected() && world.server.is_connected(1));
     }
 
-    /// A character that comes to a second place loses both, and may log in
-    /// again as anybody may.
+    /// A character at two doors, each answered with the challenge it was given
+    /// there, has one place: the library asks for itself, now that it is asked
+    /// about the character the place is for.
     #[test]
-    fn a_character_with_two_places_has_neither() {
+    fn a_character_holds_one_place_whatever_door_it_comes_to() {
         let mut world = World::new();
-        let spare = Knocker::new(100, world.at);
-        spare.knock(world.at);
-        world.turn();
-        let recorded = spare.challenge();
         let doors = [Knocker::new(5, world.at), Knocker::new(5, world.at)];
         for door in &doors {
             door.knock(world.at);
         }
         world.turn();
-        doors[0].answer(&recorded, world.at);
-        world.turn();
-        assert!(world.server.is_connected(5), "one place is anybody's right");
-        doors[1].answer(&recorded, world.at);
-        world.turn();
-        assert!(!world.server.is_connected(5));
-        world.log_in(5);
+        for door in &doors {
+            door.answer(&door.challenge(), world.at);
+            world.turn();
+        }
+        let held = |world: &World| {
+            let ids = world.server.clients_id();
+            ids.into_iter().filter(|id| *id == 5).count()
+        };
+        assert_eq!(held(&world), 1, "one place is anybody's right");
+        assert!(world.transport.user_data(5).is_some());
+        // And the ones the other door goes on asking for are not.
+        for _ in 0..3 {
+            doors[1].knock(world.at);
+            world.turn();
+        }
+        assert_eq!(held(&world), 1);
     }
 
-    /// A session has so many packets read in a tick, and somebody who sends
-    /// more takes nothing from anybody else's.
+    /// A session has so many packets read for each tick gone by, and somebody
+    /// who sends more takes nothing from anybody else's.
     #[test]
     fn a_session_has_its_share_of_a_tick_and_no_more() {
-        let mut world = World::new();
-        let mut witness = world.log_in(1);
-        let mut flooder = world.log_in(2);
-        world.heard.clear();
-        // Moves, as far as the libraries can tell: what nothing waits for.
-        for sequence in 0..600u64 {
-            let mut packet = vec![1u8];
-            packet.extend(((sequence as u16) | 0x4000).to_be_bytes());
-            packet.push(CHANNEL_POSITION);
-            packet.extend([0, 1, 1, 9]);
-            flooder.send(&packet);
+        const SENT: usize = 300;
+        let share = crate::world::transport::PACKETS_PER_SESSION as usize;
+        // Behind a tick that was held up there are that many ticks' packets.
+        for (held_up_for, read) in [(TICK_DT, share), (TICK_DT * 2, SENT)] {
+            let mut world = World::new();
+            world.transport.read_for(Duration::from_secs(5));
+            let mut witness = world.log_in(1);
+            let mut flooder = world.log_in(2);
+            world.heard.clear();
+            // Moves, as far as the libraries can tell: what nothing waits for.
+            for sequence in 0..SENT {
+                let mut packet = vec![1u8];
+                packet.extend(((sequence as u16) | 0x4000).to_be_bytes());
+                packet.push(CHANNEL_POSITION);
+                packet.extend([0, 1, 1, 9]);
+                flooder.send(&packet);
+            }
+            witness.renet.send_message(CHANNEL_SYSTEM, vec![1u8, 2, 3]);
+            witness.turn();
+            world.turn_after(held_up_for);
+            let from = |id| world.heard.iter().filter(|(who, _)| *who == id).count();
+            assert_eq!(from(2), read, "after {held_up_for:?}");
+            assert_eq!(from(1), 1, "the other player is heard in the same tick");
+            assert!(world.server.is_connected(2), "too many is not a crime");
         }
-        witness.renet.send_message(CHANNEL_SYSTEM, vec![1u8, 2, 3]);
-        witness.turn();
+    }
+
+    /// Whoever is let in is heard from once they know that they are.
+    #[test]
+    fn a_login_is_heard_from_once_it_knows() {
+        let mut world = World::new();
+        let mut peer = Peer::new(1, world.at);
+        peer.says(vec![1]);
+        let mut let_in_before_it_knew = false;
+        for _ in 0..12 {
+            peer.turn();
+            world.turn();
+            let_in_before_it_knew |= world.server.is_connected(1) && !world.transport.heard_from(1);
+            if world.transport.heard_from(1) {
+                break;
+            }
+        }
+        assert!(let_in_before_it_knew && world.transport.heard_from(1));
         world.turn();
-        let from = |id| world.heard.iter().filter(|(who, _)| *who == id).count();
-        assert_eq!(
-            from(2),
-            usize::from(crate::world::transport::PACKETS_PER_SESSION)
-        );
-        assert_eq!(from(1), 1, "the other player is heard in the same tick");
-        assert!(world.server.is_connected(2), "too many is not a crime");
+        assert!(!world.transport.heard_from(1), "this tick, and not once");
     }
 
     /// A tell to a name as long as the line lets it be, in the longest letters

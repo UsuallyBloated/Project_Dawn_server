@@ -650,6 +650,9 @@ pub(super) fn song_pulse(
                 {
                     e.apply_cc(ActiveCc::new_attack_slow(effects.attack_slow, linger));
                     e.resent(cid as EntityId, 0.0);
+                    if e.owner.is_some() {
+                        pvp::note_blow(connections, cid as EntityId, now);
+                    }
                 }
                 true
             }
@@ -868,6 +871,12 @@ mod tests {
                     assert_eq!(
                         !mob.active_cc.is_empty(),
                         slowed,
+                        "{what}, evades: {evades}"
+                    );
+                    // At somebody's pet it is a blow at them.
+                    assert_eq!(
+                        connections[&singer].struck_a_player_at,
+                        (slowed && owner == THEIRS).then_some(now),
                         "{what}, evades: {evades}"
                     );
                     assert_eq!(hate >= 1.0, slowed, "{what}, evades: {evades}: {hate}");

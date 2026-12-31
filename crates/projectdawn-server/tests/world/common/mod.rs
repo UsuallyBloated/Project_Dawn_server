@@ -318,7 +318,7 @@ async fn start_with_routes(
         world::serve_with_socket_until(cfg.clone(), pool.clone(), world_socket, shutdown_rx)
             .await
             .expect("world serve_with_socket_until");
-    let (auth_addr, _auth_handle) = auth::serve_bound(cfg, pool).await.expect("auth bind");
+    let (auth_addr, _auth_handle) = auth::serve_bound(cfg, pool, None).await.expect("auth bind");
 
     let auth_url = format!("ws://{auth_addr}");
     DB_FOR_AUTH
@@ -1901,9 +1901,6 @@ pub async fn gm_world_token(
     request_world_token(auth_url, session_token_hex, char_id).await
 }
 
-/// Request a FRESH world ConnectToken for an existing session + char. Used when
-/// account state changed after the initial `provision_client` (e.g. `is_gm` was
-/// flipped), so the new token reflects it â€” the flag is packed at mint time.
 /// One more character, a Human Warrior, for the account whose session this is.
 pub async fn one_more_character(auth_url: &str, session_token_hex: &str, name: &str) -> i64 {
     let (mut ws, _) = tokio_tungstenite::connect_async(auth_url)
@@ -1923,6 +1920,9 @@ pub async fn one_more_character(auth_url: &str, session_token_hex: &str, name: &
     resp["char_id"].as_i64().expect("a character")
 }
 
+/// Request a FRESH world ConnectToken for an existing session + char. Used when
+/// account state changed after the initial `provision_client` (e.g. `is_gm` was
+/// flipped), so the new token reflects it â€” the flag is packed at mint time.
 pub async fn request_world_token(auth_url: &str, session_token_hex: &str, char_id: i64) -> Vec<u8> {
     let (mut ws, _) = tokio_tungstenite::connect_async(auth_url)
         .await

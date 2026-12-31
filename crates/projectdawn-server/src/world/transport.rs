@@ -21,16 +21,16 @@
 //!    the socket is empty, which somebody sending faster than it reads can put
 //!    off for good.
 //! 3. **A character holds one place, and an account a few** (`own_places`).
-//!    The library asks whether a login's character is connected already of the
-//!    wrong half of the handshake, so one modified client with two characters
-//!    could take every place there is for one of them, and nobody else could
-//!    log in.
+//!    The library gives a login's place to one half of its handshake and asks
+//!    whether it is connected already of the other, so one modified client with
+//!    two characters could take every place there is for one of them, and
+//!    nobody else could log in.
 //! 4. **A panic in the libraries costs what caused it, not the world**
 //!    (`contained`), as one in a message's handler does
 //!    (`tick/intake.rs::handle_batch`). The first rule leaves none that we know
 //!    of, and the tests below look for more; this is for the one they miss.
 
-use super::{CHANNEL_POSITION, CHANNEL_SYSTEM};
+use super::{CHANNEL_POSITION, CHANNEL_SYSTEM, CONNECT_TOKEN_EXPIRE_SECS, TICK_DT};
 use renet::{ClientId, RenetServer};
 use renetcode::{
     NetcodeServer, ServerConfig, ServerResult, NETCODE_MAX_PACKET_BYTES, NETCODE_USER_DATA_BYTES,
@@ -61,12 +61,16 @@ const READ_AT_ONCE: usize = 64;
 /// which the world has not missed yet, and the new one, which is told to wait.
 const PLACES_AN_ACCOUNT: usize = 3;
 
-/// The most packets read from one session in a tick. The rest are lost, as a
-/// network loses them, and what matters among them is sent again. A game
-/// drawing a thousand frames a second sends a hundred; a modified client can
-/// send packets that take renet a hundred times as long to read as a Move, and
-/// this many of them are two or three milliseconds.
-pub(in crate::world) const PACKETS_PER_SESSION: u16 = 256;
+/// The most packets read from one session for each tick that has gone by. The
+/// rest are lost, as a network loses them, and what matters among them is sent
+/// again. A game drawing a thousand frames a second sends a hundred; a modified
+/// client can send packets that take renet a hundred times as long to read as a
+/// Move, and this many of them are two or three milliseconds.
+///
+/// For each tick gone by and not for each reading: behind a tick that was held
+/// up for seconds an honest player has as many seconds' packets waiting, and
+/// the last of them, the first to be lost, may be that they have quit.
+pub(in crate::world) const PACKETS_PER_SESSION: u32 = 256;
 
 /// The bytes that seal a datagram (its Poly1305 tag).
 const SEAL: usize = 16;
@@ -267,8 +271,10 @@ pub struct WorldTransport {
     clock: Instant,
     /// How long of a tick may go to reading (`READ_FOR`, but for a test's).
     read_for: Duration,
-    /// How many packets each session has had read this tick.
-    packets: HashMap<ClientId, u16>,
+    /// How many packets each session has had read this tick, and how many it
+    /// may have (`PACKETS_PER_SESSION`).
+    packets: HashMap<ClientId, u32>,
+    share: u32,
     journal: Journal,
     /// How often one of the libraries has panicked over something from the
     /// network. Each time is logged as an error: it is a rule missing above.
@@ -285,6 +291,7 @@ impl WorldTransport {
             clock: Instant::now(),
             read_for: READ_FOR,
             packets: HashMap::new(),
+            share: PACKETS_PER_SESSION,
             journal: Journal::default(),
             panics: 0,
         })
@@ -296,9 +303,22 @@ impl WorldTransport {
         self.panics
     }
 
+    /// For a test that is about how much is read and not how fast.
+    #[cfg(test)]
+    pub(in crate::world) fn read_for(&mut self, read_for: Duration) {
+        self.read_for = read_for;
+    }
+
     /// What the auth service packed into a connected client's token.
     pub fn user_data(&self, client_id: ClientId) -> Option<[u8; NETCODE_USER_DATA_BYTES]> {
         self.netcode.user_data(client_id)
+    }
+
+    /// Whether a packet of this client's session was read this tick. The first
+    /// one says that they know they are connected: until then what is sent to
+    /// them is thrown away at their end.
+    pub fn heard_from(&self, client_id: ClientId) -> bool {
+        self.packets.contains_key(&client_id)
     }
 
     /// A tick of the network: reads what has come (`READ_FOR`), then keeps the
@@ -314,17 +334,21 @@ impl WorldTransport {
 
     /// A login's token is good until a moment read off this machine's clock,
     /// and the sessions count on from where that clock stood at the start. One
-    /// that was fast then and has been put right since leaves every token out
-    /// of date, and nobody can log in: said, because nothing else would say it.
+    /// that was fast then and has been put right since takes as much off every
+    /// token's half minute, and past that nobody can log in. The two run at the
+    /// same pace from then on, so only a restart mends it: said, because
+    /// nothing else would say it.
     fn compare_clocks(&mut self) {
         let Ok(clock) = SystemTime::now().duration_since(UNIX_EPOCH) else {
             return;
         };
         let ahead = self.netcode.current_time().saturating_sub(clock);
         if ahead > CLOCK_AHEAD && self.journal.clock.again().is_some() {
+            let left = CONNECT_TOKEN_EXPIRE_SECS.saturating_sub(ahead.as_secs());
             tracing::error!(
-                seconds = ahead.as_secs(),
-                "this machine's clock was set back: logins are refused as out of date until it has caught up or the server is restarted"
+                set_back_secs = ahead.as_secs(),
+                a_login_has_secs = left,
+                "this machine's clock was set back since the server started, and a login has so much less time (at 0 none gets in): restart the server"
             );
         }
     }
@@ -337,6 +361,8 @@ impl WorldTransport {
     ) -> io::Result<()> {
         self.netcode.update(elapsed);
         self.packets.clear();
+        let ticks = (elapsed.as_secs_f32() / TICK_DT.as_secs_f32()).round();
+        self.share = PACKETS_PER_SESSION.saturating_mul((ticks as u32).max(1));
         let mut failed = None;
         let began = Instant::now();
         'reading: loop {
@@ -390,11 +416,11 @@ impl WorldTransport {
         match contained(|| netcode.process_packet(from, datagram)) {
             Some(ServerResult::Payload { client_id, payload }) => {
                 let read = self.packets.entry(client_id).or_default();
-                *read += 1;
-                if *read > PACKETS_PER_SESSION {
-                    *read = PACKETS_PER_SESSION;
-                } else if !take_packet(payload, client_id, server, &mut self.journal.cheats) {
-                    self.panics += 1;
+                if *read < self.share {
+                    *read += 1;
+                    if !take_packet(payload, client_id, server, &mut self.journal.cheats) {
+                        self.panics += 1;
+                    }
                 }
             }
             Some(result) => {
@@ -414,19 +440,18 @@ impl WorldTransport {
     }
 
     /// Keeps a login that has just been let in to the places that are its own:
-    /// closes every session of a character that has come to hold more than one,
-    /// and the login itself where its account holds `PLACES_AN_ACCOUNT` without
-    /// it.
+    /// closes it where it answered with another character's challenge, or its
+    /// account holds `PLACES_AN_ACCOUNT` without it.
     ///
-    /// The library refuses a login whose character is connected already, but
-    /// it asks that of the challenge the login answers with, and the place
-    /// goes to the login's own token. A challenge answers for good and for
-    /// anybody: with one recorded from another character of theirs, somebody
-    /// could answer it from sixty-three addresses with sixty-three tokens for
-    /// this one, and hold every place for as long as one session was kept
-    /// alive (found 2026-12-31). No honest login comes to a second session, so
-    /// there is none here to spare; the tokens are the account's own, and so
-    /// is what it loses by this.
+    /// The place goes to the character the login's token names, and everything
+    /// else is asked of the challenge it answers with: whether that character
+    /// is connected already, and all that the token carried (`user_data`). A
+    /// challenge answers for good and for anybody: with one recorded from
+    /// another character of theirs, somebody could answer from sixty-three
+    /// addresses with sixty-three tokens for this one, and hold every place for
+    /// as long as one session was kept alive; and with a few of other accounts'
+    /// no account's places were ever counted (found 2026-12-31). The two agree
+    /// in every honest login.
     ///
     /// The account's own places are asked here, in the datagram that takes one,
     /// and not when the world next looks at who has come: a login is read
@@ -434,15 +459,24 @@ impl WorldTransport {
     /// with forty characters held forty places in every tick it cared to.
     fn own_places(&mut self, client_id: ClientId, server: &mut RenetServer) {
         let ids = self.netcode.clients_id();
-        let twice = ids.iter().filter(|id| **id == client_id).count() > 1;
+        let answered_for = self
+            .user_data(client_id)
+            .map(|data| super::character_in(&data));
+        let anothers = answered_for != Some(client_id);
         let account = self.account(client_id);
         let of_the_account = |id: &&ClientId| self.account(**id) == account;
         let crowd = ids.iter().filter(of_the_account).count() > PLACES_AN_ACCOUNT;
-        if !twice && !crowd {
+        if !anothers && !crowd {
             return;
         }
         if let Some(times) = self.journal.crowds.again() {
-            tracing::warn!(%client_id, ?account, times, "a character came to hold two places, or an account too many: closed");
+            tracing::warn!(
+                client_id,
+                ?answered_for,
+                ?account,
+                times,
+                "a login answered with another character's challenge, or its account holds too many places: closed"
+            );
         }
         while self.netcode.is_client_connected(client_id) {
             let result = self.netcode.disconnect(client_id);
@@ -540,14 +574,24 @@ fn take_packet(
     }
     if !honest_packet(packet) {
         if let Some(times) = cheats.again() {
-            tracing::warn!(%client_id, kind = packet.first(), bytes = packet.len(), times, "a packet no client makes: its sender is disconnected");
+            tracing::warn!(
+                client_id,
+                kind = packet.first(),
+                bytes = packet.len(),
+                times,
+                "a packet no client makes: its sender is disconnected"
+            );
         }
         server.disconnect(client_id);
         return true;
     }
     let read = contained(|| server.process_packet_from(packet, client_id)).is_some();
     if !read {
-        tracing::error!(%client_id, bytes = packet.len(), "a packet panicked the network library: its sender is disconnected");
+        tracing::error!(
+            client_id,
+            bytes = packet.len(),
+            "a packet panicked the network library: its sender is disconnected"
+        );
         server.disconnect(client_id);
     }
     read

@@ -146,12 +146,18 @@ fn attack_reach(ranged: bool, melee_reach: f32) -> f32 {
 
 /// Whether a blow at something `away` metres off lands only if it is seen from
 /// where the attacker stands: a shot, and a swing from further off than the
-/// target's own melee envelope. Nothing stands between two bodies closer than
-/// that; a floor can stand between two a little further apart, since the
-/// town's storeys are 2.8 m from one another.
-fn has_to_see(ranged: bool, melee_reach: f32, away: f32) -> bool {
-    ranged || away > melee_reach * ATTACK_RANGE_TOLERANCE
+/// target's `envelope` (how far its own blows reach) with the tolerance. The
+/// town's storeys are 2.8 m from one another, so past that a floor can stand
+/// between the two as well as a wall. Nearer than that it is not asked, as it
+/// never was, and somebody behind a thin wall is struck through it.
+fn has_to_see(ranged: bool, envelope: f32, away: f32) -> bool {
+    ranged || away > envelope * ATTACK_RANGE_TOLERANCE
 }
+
+/// The envelope of a player: that of a creature whose table names none
+/// (`Entity::melee_range`). Not `PLAYER_MELEE_REACH`, with which a player on the
+/// floor above was struck through it (until 2026-12-31).
+const PLAYER_ENVELOPE: f32 = 1.8;
 
 pub(super) fn apply_active_skills(
     world: &mut WorldState,
@@ -249,10 +255,10 @@ pub(super) fn apply_active_skills(
                                     && t.hp > 0.0
                                     && t.pos.distance_to(user_pos) <= allowed =>
                             {
-                                // A ranged skill needs sight of its target
-                                // (the height model, 3.8); a melee one
-                                // cannot have a crest inside its reach.
-                                if ranged && !terrain.can_see(user_pos, t.pos) {
+                                let away = t.pos.distance_to(user_pos);
+                                if has_to_see(ranged, PLAYER_ENVELOPE, away)
+                                    && !terrain.can_see(user_pos, t.pos)
+                                {
                                     Err(cast_rules::CANNOT_SEE_TARGET)
                                 } else if combat::can_attack(
                                     user,
@@ -657,15 +663,17 @@ pub(super) fn apply_attacks(
                         _ => false,
                     };
                 let ranged = is_ranged_weapon(&server_weapon_path);
-                // Living and in reach, and then whether a bow sees it (the
-                // height model, 3.8).
+                // Living and in reach, and then whether a blow that has to
+                // see it does (the height model, 3.8).
                 let in_reach = connections
                     .get(&target_cid)
                     .filter(|t| t.in_world && t.hp > 0.0)
-                    .filter(|t| {
-                        t.pos.distance_to(attacker_pos) <= attack_reach(ranged, PLAYER_MELEE_REACH)
-                    })
-                    .map(|t| !ranged || terrain.can_see(attacker_pos, t.pos));
+                    .map(|t| (t.pos, t.pos.distance_to(attacker_pos)))
+                    .filter(|(_, away)| *away <= attack_reach(ranged, PLAYER_MELEE_REACH))
+                    .map(|(at, away)| {
+                        !has_to_see(ranged, PLAYER_ENVELOPE, away)
+                            || terrain.can_see(attacker_pos, at)
+                    });
                 // Reach before anything is said of who it is: somebody far
                 // off, on the character screen or dead and an id that is
                 // nobody all get a swing at nothing. With the flags asked
@@ -720,7 +728,8 @@ pub(super) fn apply_attacks(
                 ) {
                     continue;
                 }
-                // Behind a crest a shot misses, as one out of reach does.
+                pvp::note_blow(connections, intent.attacker, now);
+                // Behind a crest or a wall it misses, as one out of reach does.
                 if !in_sight {
                     handlers::fan_out_miss(
                         &mut *server,
@@ -1152,6 +1161,10 @@ pub(super) fn apply_attacks(
             ) {
                 continue;
             }
+            // At somebody's pet it is a blow at them.
+            if entity.owner.is_some() {
+                pvp::note_blow(connections, intent.attacker, now);
+            }
             // A bow needs sight of its target (the height model, 3.8): an
             // arrow over a crest is the nuke's exploit with a string. So does
             // a swing at the end of its reach (`has_to_see`). It misses as one
@@ -1445,7 +1458,8 @@ pub(super) fn apply_attacks(
                         entity.mob.name.clone(),
                         owner_cid_opt,
                         now,
-                    );
+                    )
+                    .shared_with_the_group(group_manager);
                     let bag_id = bag.id;
                     // Track 7: add bag to AOI; fan LootBagSpawn only
                     // to players who can see the bag's cell.
@@ -1462,6 +1476,7 @@ pub(super) fn apply_attacks(
                     }
                     loot_bags.insert(bag.id, bag);
                     tracing::info!(
+                        owner = owner_cid_opt,
                         mob = %entity.mob.name,
                         bag_id,
                         stacks = stacks_for_log,

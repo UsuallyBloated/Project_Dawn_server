@@ -1494,6 +1494,42 @@ async fn a_long_swing_goes_through_no_wall() {
         "the wall is between them: {stands:?}, {at:?}"
     );
     assert!(!one_of_four_lands(&mut c, dummy).await, "through a wall");
+
+    // Nor at a player: until 2026-12-31 that was asked for a bow alone, and somebody on the
+    // floor above was struck through it. One on this side, as far off, is struck.
+    let mut others = Vec::new();
+    for (user, name, x, z) in [
+        ("behindit", "Behindit", 0.0, 77.1),
+        ("thisside", "Thisside", 2.9, 80.0),
+    ] {
+        let (session, id, token) =
+            provision_client(&h.auth_url, user, name, "Human", "Warrior").await;
+        set_char_level(&h.db_url, id, 30).await;
+        set_char_appetite(&h.db_url, id, 14_400.0, 14_400.0, Some(99_999.0)).await;
+        set_char_pos(&h.db_url, id, x, z).await;
+        let mut other = WorldClient::start(token, &session, id).await;
+        other.send_pvp_toggle(true);
+        other.pump_for(Duration::from_millis(100)).await;
+        others.push((other, id as u64));
+    }
+    c.send_pvp_toggle(true);
+    let [(behind, behind_id), (near, near_id)] = &mut others[..] else {
+        unreachable!("two of them");
+    };
+    for (what, at, lands) in [
+        ("somebody behind the wall", *behind_id, false),
+        ("somebody on this side of it", *near_id, true),
+    ] {
+        pump_all_for(
+            &mut [&mut c, &mut *behind, &mut *near],
+            Duration::from_millis(1_800),
+        )
+        .await;
+        assert_eq!(one_of_four_lands(&mut c, at).await, lands, "{what}");
+        // A skill's blow is a blow.
+        let answer = skill_answer(&mut c, char_id, "Shield Bash", at).await;
+        assert_eq!(answer.is_ok(), lands, "a skill, at {what}: {answer:?}");
+    }
 }
 
 /// A swing that falls just short is still seen by everybody, as any miss is: the others draw
@@ -1646,4 +1682,204 @@ async fn who_strikes_and_turns_pvp_off_can_be_struck_back() {
             .is_some_and(|m| is_line(m, "Unable to attack Slyly.")),
         "and then it is over: {refused:?}"
     );
+}
+
+/// The ten seconds run from the last blow and not from the asking alone, and every kind of
+/// blow counts: at the other and at their pet, by hand, by a spell that does no harm, and by
+/// each tick of one that was cast before. Counted from the asking, what landed in the last of
+/// the ten was struck back by nobody (a review, 2026-12-31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_blow_at_a_player_or_their_pet_starts_the_ten_seconds_anew() {
+    let h = start_both().await;
+    let (d_session, druid_id, d_token) =
+        provision_client(&h.auth_url, "thorna", "Thorna", "Human", "Druid").await;
+    let (k_session, keeper_id, k_token) =
+        provision_client(&h.auth_url, "keepera", "Keepera", "Human", "Beast Master").await;
+    for id in [druid_id, keeper_id] {
+        set_char_level(&h.db_url, id, 20).await;
+        set_char_appetite(&h.db_url, id, 14_400.0, 14_400.0, Some(99_999.0)).await;
+    }
+    set_char_pos(&h.db_url, druid_id, 0.0, 80.0).await;
+    set_char_pos(&h.db_url, keeper_id, 1.5, 80.0).await;
+    let mut druid = WorldClient::start(d_token, &d_session, druid_id).await;
+    let mut keeper = WorldClient::start(k_token, &k_session, keeper_id).await;
+    let warder = druid
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(5),
+            |m| matches!(m, ServerWorldMsg::PetSpawn { owner, .. } if *owner == keeper_id as u64),
+        )
+        .await;
+    let Some(ServerWorldMsg::PetSpawn { id: warder, .. }) = warder else {
+        panic!("the keeper has a warder: {warder:?}");
+    };
+    keeper.send_pvp_toggle(true);
+    druid.send_pvp_toggle(true);
+    pump_both_for(&mut druid, &mut keeper, Duration::from_millis(300)).await;
+
+    /// How many seconds the server says are left of it.
+    async fn seconds_left(asks: &mut WorldClient, other: &mut WorldClient) -> i32 {
+        const OFF_IN: &str = "PvP override: off in ";
+        asks.send_pvp_toggle(false);
+        let line = wait_on_a_pumping_b(
+            asks,
+            other,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::ChatMessage { text, .. } if text.starts_with(OFF_IN)),
+        )
+        .await;
+        let Some(ServerWorldMsg::ChatMessage { text, .. }) = &line else {
+            panic!("it is still on: {line:?}");
+        };
+        let left = text.trim_start_matches(OFF_IN);
+        let left = left.split(' ').next().expect("a number");
+        left.parse().expect("of seconds")
+    }
+    assert_eq!(seconds_left(&mut druid, &mut keeper).await, 10);
+
+    let (them, swing) = (keeper_id as u64, None);
+    for (what, spell, at) in [
+        ("a swing at them", swing, them),
+        ("a spell at them that does no harm", Some("Snare"), them),
+        ("a swing at their pet", swing, warder),
+        ("a spell at their pet", Some("Wrath"), warder),
+    ] {
+        pump_both_for(&mut druid, &mut keeper, Duration::from_millis(3_200)).await;
+        let before = seconds_left(&mut druid, &mut keeper).await;
+        assert!((5..=7).contains(&before), "{what}: {before} left before it");
+        match spell {
+            None => druid.send_attack(at, "", false, DamageType::Physical),
+            Some(spell) => druid.send_cast_spell(spell, Some(at)),
+        }
+        pump_both_for(&mut druid, &mut keeper, Duration::from_millis(400)).await;
+        let after = seconds_left(&mut druid, &mut keeper).await;
+        assert!(after >= 9, "{what}: {after} left after it");
+    }
+
+    // Six seconds and a half after the cast there has been a tick at three and one at six.
+    for (what, at, then_wait) in [
+        ("a DoT on their pet", warder, 13),
+        ("a DoT on them", them, 0),
+    ] {
+        pump_both_for(&mut druid, &mut keeper, Duration::from_millis(2_200)).await;
+        druid.send_cast_spell("Entangle", Some(at));
+        let lands =
+            |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::Hit { target, .. } if *target == at);
+        let landed =
+            wait_on_a_pumping_b(&mut druid, &mut keeper, Duration::from_secs(3), lands).await;
+        assert!(landed.is_some(), "{what} lands");
+        pump_both_for(&mut druid, &mut keeper, Duration::from_millis(6_500)).await;
+        let left = seconds_left(&mut druid, &mut keeper).await;
+        assert!((7..=10).contains(&left), "{what}: {left} left");
+        // The gem is ready again when this one has run out.
+        for _ in 0..then_wait {
+            pump_both_for(&mut druid, &mut keeper, Duration::from_secs(1)).await;
+        }
+    }
+}
+
+/// A quit in the middle of a fight ends the game at once, as it always has. But whoever struck
+/// another player and quit before they could be struck back does not come in again for half a
+/// minute: a login, /pvp on, a blow and a quit, all in one message, struck as often as a weapon
+/// swings, and nobody was ever there to be struck back (found by a review, 2026-12-31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_strikes_and_quits_stays_out_for_a_while() {
+    tokio::join!(
+        out_of_a_fight("by hand"),
+        out_of_a_fight("through a pet"),
+        out_of_a_fight("through a pet, at theirs"),
+        out_of_a_fight("having struck nobody"),
+    );
+}
+
+async fn out_of_a_fight(how: &str) {
+    let h = start_both().await;
+    let class = "Beast Master";
+    let (s_session, sly_id, s_token) =
+        provision_client(&h.auth_url, "slyer", "Slyer", "Human", class).await;
+    let (h_session, honest_id, h_token) =
+        provision_client(&h.auth_url, "honester", "Honester", "Human", class).await;
+    set_char_level(&h.db_url, honest_id, 30).await;
+    set_char_appetite(&h.db_url, honest_id, 14_400.0, 14_400.0, Some(99_999.0)).await;
+    set_char_pos(&h.db_url, sly_id, 0.0, 80.0).await;
+    set_char_pos(&h.db_url, honest_id, 1.5, 80.0).await;
+    let mut honest = WorldClient::start(h_token, &h_session, honest_id).await;
+    let theirs = honest
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(5), |m| {
+            matches!(m, ServerWorldMsg::PetSpawn { .. })
+        })
+        .await;
+    let Some(ServerWorldMsg::PetSpawn { id: theirs, .. }) = theirs else {
+        panic!("a warder: {theirs:?}");
+    };
+    honest.send_pvp_toggle(true);
+    honest.pump_for(Duration::from_millis(200)).await;
+    let at = if how.ends_with("at theirs") {
+        theirs
+    } else {
+        honest_id as u64
+    };
+    let struck = |m: &ServerWorldMsg| {
+        matches!(m, ServerWorldMsg::Hit { target, .. } | ServerWorldMsg::Miss { target, .. }
+            if *target == at)
+    };
+
+    let mut sly = WorldClient::start(s_token, &s_session, sly_id).await;
+    match how {
+        "by hand" => {
+            // All of it in one packet, as a modified client can.
+            sly.send_pvp_toggle(true);
+            sly.send_attack(at, "", false, DamageType::Physical);
+            sly.send_disconnect();
+        }
+        "having struck nobody" => {
+            sly.send_pvp_toggle(true);
+            sly.send_disconnect();
+        }
+        _ => {
+            sly.send_pvp_toggle(true);
+            pump_both_for(&mut sly, &mut honest, Duration::from_millis(600)).await;
+            sly.send_pet_command(protocol::world::pet_command::ATTACK, Some(at));
+            let bite =
+                wait_on_a_pumping_b(&mut honest, &mut sly, Duration::from_secs(8), struck).await;
+            assert!(bite.is_some(), "{how}: the warder bites");
+            sly.send_disconnect();
+        }
+    }
+    for _ in 0..4 {
+        tick_one(&mut sly.client, &mut sly.transport);
+        next_tick().await;
+    }
+    if how == "by hand" {
+        let blow = honest
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), struck)
+            .await;
+        assert!(
+            blow.is_some(),
+            "the blow is struck, and its striker is gone"
+        );
+    }
+    honest.pump_for(Duration::from_millis(400)).await;
+
+    let again = request_world_token(&h.auth_url, &s_session, sly_id).await;
+    if how == "having struck nobody" {
+        WorldClient::start(again, &s_session, sly_id).await;
+        return;
+    }
+    let refused = WorldClient::start_refused(again, &s_session, sly_id).await;
+    let ServerWorldMsg::Kick {
+        reason,
+        reconnect_after_secs,
+        ..
+    } = &refused
+    else {
+        panic!("{how}: kept out for a while: {refused:?}");
+    };
+    let secs = reconnect_after_secs.expect("for how long");
+    assert!((25..=30).contains(&secs), "{how}: {secs}");
+    // The end of it is what the client puts its own countdown in the place of.
+    let told = format!(
+        "You left in the middle of a fight with another player. You can try again in about {secs}s."
+    );
+    assert_eq!(*reason, told, "{how}");
 }

@@ -252,11 +252,12 @@ pub(super) async fn run_death_sweep(
         // back for it, or else the one with the least on it, goes, as an old
         // one does when its week is over. Never the one just left.
         if crate::world::corpses::too_many(corpses, account, corpse_id) {
-            let deleted = match db::deleted_characters(pool, account).await {
+            let owners = crate::world::corpses::old_owners(corpses, account, corpse_id);
+            let deleted = match db::deleted_among(pool, &owners).await {
                 Ok(ids) => ids,
                 Err(e) => {
-                    tracing::error!(account_id = account, error = %e, "deleted_characters failed; their bodies count as anybody's");
-                    std::collections::HashSet::new()
+                    tracing::error!(account_id = account, error = %e, "deleted_among failed; one body too many stays until the next death");
+                    continue;
                 }
             };
             while let Some(id) =
@@ -272,7 +273,12 @@ pub(super) async fn run_death_sweep(
                     handlers::send_system_line(
                         &mut *server,
                         client_id,
-                        "You have left too many bodies behind: the one with the least on it is gone.",
+                        &format!(
+                            "You have left too many bodies behind: one of {}'s is gone, with {} \
+                             on it. The one you have just left still lies there.",
+                            gone.owner_name,
+                            gone.in_words()
+                        ),
                     );
                 }
                 tracing::info!(

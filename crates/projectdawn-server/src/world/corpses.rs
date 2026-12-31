@@ -119,6 +119,21 @@ impl Corpse {
             self.id,
         )
     }
+
+    /// What is on it, in words, for the line that says it is gone.
+    pub fn in_words(&self) -> String {
+        let things = match self.items.len() {
+            0 => None,
+            1 => Some("one thing".to_string()),
+            n => Some(format!("{n} things")),
+        };
+        match (things, self.coins.total_copper() > 0) {
+            (None, false) => "nothing".into(),
+            (None, true) => "some coin".into(),
+            (Some(things), false) => things,
+            (Some(things), true) => format!("{things} and some coin"),
+        }
+    }
 }
 
 /// The bodies of `account`'s characters but for `newest`, the one just left.
@@ -137,11 +152,22 @@ pub fn too_many(corpses: &HashMap<EntityId, Corpse>, account: i64, newest: Entit
     old_ones(corpses, account, newest).count() > MAX_OLD_CORPSES_PER_ACCOUNT
 }
 
+/// Whose those bodies are, each character once: who to ask the database about
+/// (`db::deleted_among`) before one of them goes.
+pub fn old_owners(corpses: &HashMap<EntityId, Corpse>, account: i64, newest: EntityId) -> Vec<i64> {
+    let owners: HashSet<i64> = old_ones(corpses, account, newest)
+        .map(|c| c.owner_char)
+        .collect();
+    owners.into_iter().collect()
+}
+
 /// The body that goes when `account`'s characters have left too many: one of a
 /// `deleted` character's, which nobody can ever loot, before any other, then
-/// the one with the least on it. Never `newest`: the body just left is what its
-/// owner is raised from, however little is on it, and it can go at the next
-/// death.
+/// the one with the least on it. A character's dearest body, if anything on it
+/// is worth something, goes only when nothing else is left, or ten forgotten
+/// bodies of one character would cost another the only thing it has. Never
+/// `newest`: the body just left is what its owner is raised from, however
+/// little is on it, and it can go at the next death.
 pub fn one_too_many(
     corpses: &HashMap<EntityId, Corpse>,
     account: i64,
@@ -151,8 +177,17 @@ pub fn one_too_many(
     if !too_many(corpses, account, newest) {
         return None;
     }
+    let mut dearest = HashMap::new();
+    for c in old_ones(corpses, account, newest) {
+        let best = dearest.entry(c.owner_char).or_insert_with(|| c.worth());
+        *best = c.worth().max(*best);
+    }
+    let last_to_go = |c: &Corpse| {
+        let worth = c.worth();
+        worth.0 > 0 && dearest.get(&c.owner_char) == Some(&worth)
+    };
     old_ones(corpses, account, newest)
-        .min_by_key(|c| (!deleted.contains(&c.owner_char), c.worth()))
+        .min_by_key(|c| (!deleted.contains(&c.owner_char), last_to_go(c), c.worth()))
         .map(|c| c.id)
 }
 
@@ -266,8 +301,14 @@ mod tests {
         // Coin counts for what it is.
         let mut purse = body(1, &[]);
         purse.coins.gold = 3;
+        assert_eq!(purse.in_words(), "some coin");
         lay(&mut corpses, purse);
-        assert_eq!(goes(&corpses, 99), Some(2), "one sword of two before it");
+        assert_eq!(goes(&corpses, 99), Some(2), "two swords before it");
+        assert_eq!(body(3, &[]).in_words(), "nothing");
+        assert_eq!(body(3, &[LOAF]).in_words(), "one thing");
+        let mut full = body(3, &[SWORD, LOAF]);
+        full.coins.copper = 1;
+        assert_eq!(full.in_words(), "2 things and some coin");
 
         use crate::world::items;
         assert_eq!(items::worth(FEATHER), 0, "a free deed");
@@ -304,5 +345,37 @@ mod tests {
             Some(2),
             "the oldest of the deleted one's, sword and all"
         );
+        let mut owners = old_owners(&corpses, HIS_ACCOUNT, 12);
+        owners.sort_unstable();
+        assert_eq!(owners, [BOB, BOB + 1, BOB + 2], "who is asked about, once");
+    }
+
+    /// Ten bodies one character has forgotten do not cost another the only
+    /// body it has, though each of the ten is worth more (review,
+    /// 2026-12-30): what goes is another of the ten.
+    #[test]
+    fn a_characters_only_gear_outlasts_anothers_forgotten_bodies() {
+        const HER: i64 = BOB + 1;
+        let mut corpses = HashMap::new();
+        for id in 1..=10 {
+            lay(&mut corpses, body(id, &[LOAF]));
+        }
+        let mut hers = body(11, &[SHIRT]);
+        hers.owner_char = HER;
+        lay(&mut corpses, hers);
+        let mut naked = body(12, &[]);
+        naked.owner_char = HER;
+        lay(&mut corpses, naked);
+        assert_eq!(goes(&corpses, 12), Some(1), "one of the ten, not her shirt");
+        // An empty body is nobody's dearest: it goes before any of them.
+        lay(&mut corpses, body(13, &[]));
+        assert_eq!(goes(&corpses, 13), Some(12));
+        // With one dear body each and nothing else, the least of them goes.
+        for id in 1..=12 {
+            let mut one_each = body(id, if id == 5 { &[LOAF] } else { &[SWORD] });
+            one_each.owner_char = BOB + id as i64;
+            lay(&mut corpses, one_each);
+        }
+        assert_eq!(goes(&corpses, 13), Some(5));
     }
 }

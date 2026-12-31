@@ -1536,20 +1536,26 @@ pub async fn load_corpses(pool: &SqlitePool) -> DbResult<Vec<CorpseRow>> {
     Ok(out)
 }
 
-/// The characters of `account_id` that have been deleted. Their bodies lie on
-/// with nobody left to loot them, so they are the first to go when the account
-/// has left too many (`world::corpses::one_too_many`).
-pub async fn deleted_characters(
+/// Which of `characters` have been deleted. Their bodies lie on with nobody
+/// left to loot them, so they are the first to go when an account has left too
+/// many (`world::corpses::one_too_many`). Asked about the owners of those
+/// bodies and not about the account: characters cost nothing to make and
+/// delete, and the world waits for the answer.
+pub async fn deleted_among(
     pool: &SqlitePool,
-    account_id: i64,
+    characters: &[i64],
 ) -> DbResult<std::collections::HashSet<i64>> {
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM characters WHERE account_id = ?1 AND deleted_at IS NOT NULL",
-    )
-    .bind(account_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(ids.into_iter().collect())
+    let mut deleted = std::collections::HashSet::new();
+    for id in characters {
+        let gone: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM characters WHERE id = ?1 AND deleted_at IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        deleted.extend(gone);
+    }
+    Ok(deleted)
 }
 
 /// Delete a corpse + its items (decay, or fully-looted in Slice 2). Explicit
@@ -2876,7 +2882,8 @@ mod corpse_loot_tests {
             .await
             .expect("save");
         }
-        assert!(deleted_characters(&pool, account)
+        let owners = [kept, deleted];
+        assert!(deleted_among(&pool, &owners)
             .await
             .expect("none")
             .is_empty());
@@ -2884,8 +2891,15 @@ mod corpse_loot_tests {
             .await
             .expect("delete");
         assert_eq!(
-            deleted_characters(&pool, account).await.expect("one"),
+            deleted_among(&pool, &owners).await.expect("one"),
             std::collections::HashSet::from([deleted])
+        );
+        assert!(
+            deleted_among(&pool, &[kept])
+                .await
+                .expect("asked of one")
+                .is_empty(),
+            "only those asked about"
         );
         let mut loaded: Vec<(i64, i64)> = load_corpses(&pool)
             .await

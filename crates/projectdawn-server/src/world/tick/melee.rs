@@ -75,16 +75,27 @@ fn spend_arrow(
     }
 }
 
+/// How far past its reach a swing still counts as one that fell short. An
+/// honest client swings at a creature from 3 m, where the server reaches 2.7,
+/// and a target moves off while the swing is on its way.
+const FELL_SHORT_M: f32 = 2.0;
+
 /// A swing at an id with nothing in reach by it, whether that is somebody far
 /// off or nobody at all: a miss, and a bow's arrow flies (or its empty quiver
 /// says so). One answer for all of them, so that no swing at an id says who is
-/// online, what is alive or whose it is (rule A4). And the swinger alone hears
-/// of it: told to everybody, it would write "misses you." on the screen of
-/// anyone whose id a client cares to name, from anywhere and with /pvp off
-/// (review, 2026-12-30).
+/// online, what is alive or whose it is (rule A4).
+///
+/// The swinger alone hears of it: told to everybody, it would write "misses
+/// you." on the screen of anyone whose id a client cares to name, from anywhere
+/// and with /pvp off (review, 2026-12-30). Only when it `fell_short` of a
+/// creature, or of somebody the two flags let them fight, does everybody
+/// (`all`) see it, as they see any other miss: they draw the swing from it.
+#[allow(clippy::too_many_arguments)]
 fn swing_at_nothing(
     server: &mut RenetServer,
     connections: &mut HashMap<ClientId, PerConnection>,
+    all: &[ClientId],
+    fell_short: bool,
     attacker_cid: ClientId,
     weapon_path: &str,
     target: u64,
@@ -94,9 +105,12 @@ fn swing_at_nothing(
             attacker = attacker_cid,
             target,
             weapon = %weapon_path,
+            fell_short,
             "attack with nothing in reach"
         );
-        handlers::fan_out_miss(server, &[attacker_cid], attacker_cid, target);
+        let only_me = [attacker_cid];
+        let told = if fell_short { all } else { &only_me };
+        handlers::fan_out_miss(server, told, attacker_cid, target);
     }
 }
 
@@ -620,9 +634,18 @@ pub(super) fn apply_attacks(
                 // first the two answers told from anywhere who was online with
                 // /pvp on (review, 2026-12-30).
                 let Some(in_sight) = in_reach else {
+                    let reach = attack_reach(ranged, PLAYER_MELEE_REACH);
+                    let fell_short = allowed_pvp
+                        && connections.get(&target_cid).is_some_and(|t| {
+                            t.in_world
+                                && t.hp > 0.0
+                                && t.pos.distance_to(attacker_pos) <= reach + FELL_SHORT_M
+                        });
                     swing_at_nothing(
                         &mut *server,
                         &mut *connections,
+                        in_world_recipients_now,
+                        fell_short,
                         attacker_cid,
                         &server_weapon_path,
                         intent.target_id,
@@ -989,13 +1012,19 @@ pub(super) fn apply_attacks(
             // named it and its owner from anywhere, and an empty quiver said
             // which mobs were alive (review, 2026-12-30).
             let ranged = is_ranged_weapon(&server_weapon_path);
-            let in_reach = enemies.get(&intent.target_id).is_some_and(|e| {
-                e.pos.distance_to(attacker_pos) <= attack_reach(ranged, e.melee_range())
-            });
+            let (in_reach, fell_short) =
+                enemies.get(&intent.target_id).map_or((false, false), |e| {
+                    let reach = attack_reach(ranged, e.melee_range());
+                    let away = e.pos.distance_to(attacker_pos);
+                    let creature = e.owner.is_none() && e.is_alive();
+                    (away <= reach, creature && away <= reach + FELL_SHORT_M)
+                });
             if !in_reach {
                 swing_at_nothing(
                     &mut *server,
                     &mut *connections,
+                    in_world_recipients_now,
+                    fell_short,
                     attacker_cid,
                     &server_weapon_path,
                     intent.target_id,

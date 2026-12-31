@@ -1350,10 +1350,10 @@ async fn a_swing_at_an_id_says_nothing_of_who_it_is() {
         panic!("the far mob spawns: {far_mob:?}");
     };
     // The asker and one of the far players have /pvp on; the others have not.
-    a.send_pvp_toggle(true);
-    p.send_pvp_toggle(true);
-    p.pump_for(Duration::from_millis(200)).await;
-    a.pump_for(Duration::from_millis(200)).await;
+    for c in [&mut p, &mut a] {
+        c.send_pvp_toggle(true);
+        until_says(c, "PvP override: on").await;
+    }
 
     /// One swing, and what came back of it: whether it missed, and what was said.
     async fn swing(c: &mut WorldClient, me: i64, target: u64) -> (bool, Vec<String>) {
@@ -1425,4 +1425,73 @@ async fn a_swing_at_an_id_says_nothing_of_who_it_is() {
         );
         a.pump_alive_for(Duration::from_millis(2_800)).await;
     }
+}
+
+/// A swing that falls just short is still seen by everybody, as any miss is: an honest client
+/// swings at a creature from 3 m, where the server reaches 2.7, and the others draw the
+/// swinger's blow from the Miss alone. The same for two who may fight each other; and not a word
+/// to somebody without /pvp, however near they stand (the review of 2026-12-30 again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swing_that_falls_short_is_seen_by_everybody() {
+    use crate::vehicles::until_says;
+    let h = start_both().await;
+    let (a_session, a_char, _stale) =
+        provision_client(&h.auth_url, "shorta", "Shorta", "Human", "Warrior").await;
+    let (w_session, w_char, w_token) =
+        provision_client(&h.auth_url, "shortw", "Shortw", "Human", "Warrior").await;
+    // 6 m apart: past the 4.5 m one player's swing reaches another at, by less than two.
+    set_char_pos(&h.db_url, a_char, 0.0, 80.0).await;
+    set_char_pos(&h.db_url, w_char, 6.0, 80.0).await;
+    let a_token = gm_world_token(&h.auth_url, &h.db_url, "shorta", &a_session, a_char).await;
+    let mut w = WorldClient::start(w_token, &w_session, w_char).await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char).await;
+    a.pump_for(Duration::from_millis(300)).await;
+    let (dummy, at) = spawn_dummy(&mut a, "Short Dummy", 0, 0.0).await;
+    let away = at.x.hypot(at.z - 80.0);
+    assert!(
+        (2.7..4.7).contains(&away),
+        "the dummy stands a step out of reach: {away}"
+    );
+
+    /// One swing by `a`, and whether each of the two heard that it missed.
+    async fn swing(a: &mut WorldClient, w: &mut WorldClient, me: i64, target: u64) -> (bool, bool) {
+        a.send_attack(target, "", false, DamageType::Physical);
+        let missed = |msgs: Vec<ServerWorldMsg>| {
+            msgs.iter().any(|m| {
+                matches!(m, ServerWorldMsg::Miss { attacker, target: t }
+                    if *attacker == me as u64 && *t == target)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (mut heard_a, mut heard_w) = (false, false);
+        while !heard_a && Instant::now() < deadline {
+            heard_a |= missed(a.collect_for(Duration::from_millis(100)).await);
+            heard_w |= missed(w.collect_for(Duration::from_millis(50)).await);
+        }
+        // Whoever is told is told in the same tick; a little longer for the way.
+        heard_w |= missed(w.collect_for(Duration::from_millis(300)).await);
+        // On to the next: bare hands swing again after 1.65 s.
+        a.pump_alive_for(Duration::from_millis(1_800)).await;
+        (heard_a, heard_w)
+    }
+
+    assert_eq!(
+        swing(&mut a, &mut w, a_char, dummy).await,
+        (true, true),
+        "a creature just out of reach: both see the swing"
+    );
+    assert_eq!(
+        swing(&mut a, &mut w, a_char, w_char as u64).await,
+        (true, false),
+        "a player without /pvp hears nothing of it"
+    );
+    for c in [&mut a, &mut w] {
+        c.send_pvp_toggle(true);
+        until_says(c, "PvP override: on").await;
+    }
+    assert_eq!(
+        swing(&mut a, &mut w, a_char, w_char as u64).await,
+        (true, true),
+        "two who may fight: the one it fell short of is told"
+    );
 }

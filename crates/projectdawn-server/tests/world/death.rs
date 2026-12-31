@@ -733,7 +733,8 @@ async fn one_death(c: &mut WorldClient) -> (u64, Vec<ServerWorldMsg>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_leaves_ten_bodies_and_never_loses_the_one_with_the_gear() {
     const CAP: &str = "res://data/loot/items/cloth_cap.tres";
-    const TOO_MANY: &str = "You have left too many bodies behind";
+    const TOO_MANY: &str = "You have left too many bodies behind: one of Manydeaths's is gone, \
+                            with nothing on it. The one you have just left still lies there.";
     let h = start_both().await;
     let pool = db::open(&h.db_url).await.expect("open pool");
     // A first character dies in its cap, leaves, and is deleted.
@@ -777,9 +778,7 @@ async fn an_account_leaves_ten_bodies_and_never_loses_the_one_with_the_gear() {
                 {
                     gone.push((death, *id));
                 }
-                ServerWorldMsg::ChatMessage { text, .. } if text.starts_with(TOO_MANY) => {
-                    told.push(death);
-                }
+                ServerWorldMsg::ChatMessage { text, .. } if text == TOO_MANY => told.push(death),
                 _ => {}
             }
         }
@@ -826,7 +825,6 @@ async fn an_account_leaves_ten_bodies_and_never_loses_the_one_with_the_gear() {
 /// another way.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_walk_back_to_ones_body_shows_it_with_what_is_on_it() {
-    use crate::vehicles::steer;
     const CAP: &str = "res://data/loot/items/cloth_cap.tres";
     let h = start_both().await;
     let (session, char_id, _) =
@@ -860,27 +858,33 @@ async fn a_walk_back_to_ones_body_shows_it_with_what_is_on_it() {
             .any(|m| matches!(m, ServerWorldMsg::EntityDespawn { id } if *id == body))
     };
 
+    /// Everything heard until `done` says it is enough, five seconds at most.
+    async fn heard_until(
+        c: &mut WorldClient,
+        done: impl Fn(&[ServerWorldMsg]) -> bool,
+    ) -> Vec<ServerWorldMsg> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut heard = Vec::new();
+        while !done(&heard) && Instant::now() < deadline {
+            heard.extend(c.collect_for(Duration::from_millis(100)).await);
+        }
+        heard
+    }
+
     a.send_respawn();
-    let msgs = a.collect_for(Duration::from_millis(500)).await;
+    let msgs = heard_until(&mut a, gone).await;
     assert!(gone(&msgs), "out of sight from where they are bound");
     assert_eq!(shown(&msgs), (false, false));
+    let at = |x: f32| Vec3 { x, y: 0.0, z: 80.0 };
     let mut seq = 1;
-    let (east, west) = (
-        Vec3 {
-            x: 1.0,
-            y: 0.0,
-            z: 0.0,
-        },
-        Vec3 {
-            x: -1.0,
-            y: 0.0,
-            z: 0.0,
-        },
+    walk_until_within(&mut a, &mut seq, char_id, at(114.0), at(130.0), 2.0).await;
+    let msgs = heard_until(&mut a, |m| shown(m).1).await;
+    assert_eq!(
+        shown(&msgs),
+        (true, true),
+        "in the next cell it is in sight"
     );
-    steer(&mut a, &mut seq, east, 40).await;
-    let msgs = a.collect_for(Duration::from_millis(300)).await;
-    assert_eq!(shown(&msgs), (true, true), "ten metres on, it is in sight");
-    steer(&mut a, &mut seq, west, 40).await;
-    let msgs = a.collect_for(Duration::from_millis(300)).await;
-    assert!(gone(&msgs), "and gone again ten metres back");
+    walk_until_within(&mut a, &mut seq, char_id, at(130.0), at(110.0), 2.0).await;
+    let msgs = heard_until(&mut a, gone).await;
+    assert!(gone(&msgs), "and gone again a cell back");
 }

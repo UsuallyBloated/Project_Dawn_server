@@ -367,7 +367,11 @@ mod tests {
         naked.owner_char = HER;
         lay(&mut corpses, naked);
         assert_eq!(goes(&corpses, 12), Some(1), "one of the ten, not her shirt");
-        // An empty body is nobody's dearest: it goes before any of them.
+        // An empty body is nobody's dearest, though it be the only one its
+        // character has: it goes before any of them.
+        let mut a_thirds = body(12, &[]);
+        a_thirds.owner_char = BOB + 2;
+        lay(&mut corpses, a_thirds);
         lay(&mut corpses, body(13, &[]));
         assert_eq!(goes(&corpses, 13), Some(12));
         // With one dear body each and nothing else, the least of them goes.

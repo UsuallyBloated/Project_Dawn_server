@@ -421,6 +421,89 @@ async fn a_packmate_joins_its_packmates_fight() {
     }
 }
 
+/// Whoever a pack has merely come for is on no list of a packmate they never touched,
+/// as with a camp's helper (`whoever_a_camp_came_for_answers_for_no_kill_they_had_no_part_in`).
+/// Two passive wolves: A smites one, and its packmate comes for A as well. B, standing by,
+/// kills the packmate. B answers for that in standing; A is told of none at all. (A pack's
+/// join wrote a token of hate until 2026-12-30: A paid as B did, and while B kept the wolf
+/// busy A was hunted by it, so refused every vehicle.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoever_a_pack_came_for_answers_for_no_wolf_they_never_touched() {
+    let h = start_with_roamers(
+        plate(),
+        // Three or more of A's level 1 Smites to a wolf, so A's one kills neither.
+        r#"
+        [[roam]]
+        desc = "a passive pair"
+        mob = { name = "Roam Wolf", level = 1, hp = 25.0, dmg = 0, speed = 3.0, aggro = 0.0, leash = 35.0, faction = "wildlife" }
+        region = { center = [0.0, 330.0], radius = 4.0 }
+        count = 1
+        pack = 2
+        respawn = 600.0
+        "#,
+    )
+    .await;
+    let (b_session, b_id, _stale) =
+        provision_client(&h.auth_url, "packkiller", "packkillera", "Human", "Cleric").await;
+    set_char_level(&h.db_url, b_id, 20).await;
+    seed_position(&h.db_url, b_id, 6.0, 312.0).await;
+    let b_token = request_world_token(&h.auth_url, &b_session, b_id).await;
+    let mut b = WorldClient::start(b_token, &b_session, b_id).await;
+    let (mut a, a_id) = enter_at(&h, "packpuller", "Cleric", false, 0.0, 312.0).await;
+    let (mut a_at, mut b_at) = (HashMap::new(), HashMap::new());
+    let seeded = watch_until(&mut a, LONG, &mut a_at, |m| {
+        spawns_named(m, "Roam Wolf").len() == 2
+    })
+    .await;
+    let pack = spawns_named(&seeded, "Roam Wolf");
+    assert_eq!(pack.len(), 2, "a pack of two: {seeded:?}");
+    let (struck, packmate) = (pack[0].0, pack[1].0);
+
+    a.send_cast_spell("Smite", Some(struck));
+    let msgs = watch_until(&mut a, LONG, &mut a_at, |m| {
+        targeted(m, struck, a_id) && targeted(m, packmate, a_id)
+    })
+    .await;
+    assert!(
+        targeted(&msgs, packmate, a_id),
+        "its packmate comes for A too: {msgs:?}"
+    );
+
+    // B kills the packmate, a Smite at a time (3 s apart). A does nothing more.
+    let died = |msgs: &[ServerWorldMsg]| {
+        msgs.iter()
+            .any(|m| matches!(m, ServerWorldMsg::EntityDied { id } if *id == packmate))
+    };
+    let standing = |msgs: &[ServerWorldMsg]| {
+        msgs.iter()
+            .any(|m| matches!(m, ServerWorldMsg::FactionUpdate { .. }))
+    };
+    let (mut a_heard, mut b_heard) = (Vec::new(), Vec::new());
+    for _ in 0..8 {
+        b.send_cast_spell("Smite", Some(packmate));
+        let wait = Duration::from_millis(3_200);
+        let (from_a, from_b) = tokio::join!(
+            watch(&mut a, wait, &mut a_at),
+            watch(&mut b, wait, &mut b_at)
+        );
+        a_heard.extend(from_a);
+        b_heard.extend(from_b);
+        if died(&b_heard) {
+            break;
+        }
+    }
+    assert!(died(&b_heard), "B kills the packmate: {b_heard:?}");
+    assert!(
+        standing(&b_heard),
+        "B answers for it in standing: {b_heard:?}"
+    );
+    assert!(died(&a_heard), "A saw it die: {a_heard:?}");
+    assert!(
+        !standing(&a_heard),
+        "A, whom it had only come for, answers for nothing: {a_heard:?}"
+    );
+}
+
 /// A pack that sets on one body does not fight from one spot (entity/spread.rs). Four
 /// wolves come down one line at a caster; within a few seconds they stand a pace apart
 /// round them, every one of them still within reach and still biting. Before creatures
@@ -802,8 +885,8 @@ async fn a_hidden_player_is_not_found_through_a_fight() {
 /// no list of its. A gnoll notices A, who does nothing. A second gnoll, blind past a
 /// third of a metre, comes to its help against A. B, standing by, kills the helper with
 /// one spell. B answers for that in standing with the gnolls; A, who never touched it,
-/// is told of no standing at all. (With a pack's token of hate written for the helper,
-/// A paid as B did, and was hunted for as long as B kept it busy.)
+/// is told of no standing at all. (With a token of hate written for the helper, A paid
+/// as B did, and was hunted for as long as B kept it busy.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn whoever_a_camp_came_for_answers_for_no_kill_they_had_no_part_in() {
     let h = start_both().await;

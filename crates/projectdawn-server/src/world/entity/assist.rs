@@ -34,11 +34,11 @@
 //! - Helping is noticing. A helper is in exactly the state of a creature
 //!   whose own scan found that target: a target, and nothing on its hate
 //!   list. Hate is what somebody did to it, and whoever a camp merely came
-//!   for has done nothing. (A pack's join leaves a token of hate,
-//!   `roam::PACK_JOIN_THREAT`. Here that would keep a passer-by on a
+//!   for has done nothing. (A token of hate would keep a passer-by on a
 //!   creature's list after somebody else had drawn it off: hunted for as
 //!   long as that one kept it busy, so refused every vehicle, and answering
-//!   in standing for a kill they had no part in.) Nothing of what judges
+//!   in standing for a kill they had no part in. A wolf pack's join left one
+//!   until 2026-12-30; it is `help_kin` too now.) Nothing of what judges
 //!   whether it can get there is written either, so a perch, a door or the
 //!   water is no different for one that came to help.
 //! - Only a fight that is getting somewhere is taken up. A creature that is
@@ -890,9 +890,5 @@ mod tests {
         // A creature of a camp keeps its home: its fight began where it
         // stood, which is where it lives.
         assert_eq!(helped.spawn_pos.distance_to(at(0.0, 0.0)), 0.0);
-        // A pack's join is the one that leaves a token (unchanged).
-        let mut packmate = helper(3, at(0.0, 0.0));
-        packmate.join_pack_fight(PLAYER, &map, now);
-        assert_eq!(packmate.threat.get(&PLAYER), Some(&roam::PACK_JOIN_THREAT));
     }
 }

@@ -65,9 +65,6 @@ pub const PACK_SOCIAL_RANGE: f32 = 30.0;
 /// A follower that cannot walk straight to its leader roams on its own legs
 /// for this long before it tries again.
 pub const PACK_SOLO_SECS: f32 = 30.0;
-/// The hate a packmate takes for a target it joins a fight against: enough to
-/// be on its list, less than any real hit.
-pub const PACK_JOIN_THREAT: f32 = 1.0;
 
 /// Where a wanderer lives: a circle, optionally cut down to ground at least so
 /// far from any settlement and to a band of z.

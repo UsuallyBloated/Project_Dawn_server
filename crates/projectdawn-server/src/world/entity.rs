@@ -2722,26 +2722,16 @@ impl Entity {
         self.roam = Some(roam.rested());
     }
 
-    /// Pack social aggro: an idle packmate takes a member's target as its own
-    /// (on its own hate list, so its kill pays and answers as any fight's
-    /// does) and its fight begins here. The caller has checked that its own
+    /// An idle creature takes up a fight that is not its own: its packmate's
+    /// (`roam::pack_fight_to_join`) or one of its kind's
+    /// (`assist::Fights::fight_to_join`). Either has checked that its own
     /// leash reaches the target (`tick_chase` drops one past it at once) and
-    /// that the target is not hidden.
-    pub fn join_pack_fight(&mut self, target: EntityId, map: &RoamMap, now: Instant) {
-        self.threat.entry(target).or_insert(roam::PACK_JOIN_THREAT);
-        self.target = Some(target);
-        self.roam_fight_began(map);
-        self.transition(EnemyState::Chase, now);
-    }
-
-    /// An idle creature takes up the fight of one of its own kind
-    /// (`assist::Fights::fight_to_join`, which has checked that its own leash
-    /// reaches the target and that the target is one a mob may notice). It
-    /// takes that fight's target and its fight begins here: exactly what its
-    /// own scan does when it notices somebody (`tick_idle`), and nothing
-    /// more. No hate is written (a pack's join writes a token): whoever a
-    /// camp merely came for has done nothing to it, and is on its mind only
-    /// for as long as it is after them.
+    /// that the target is one a mob may notice. It takes that fight's target
+    /// and its fight begins here: exactly what its own scan does when it
+    /// notices somebody (`tick_idle`), and nothing more. No hate is written:
+    /// whoever a pack or a camp merely came for has done nothing to it, and
+    /// is on its mind only for as long as it is after them. (A pack's join
+    /// wrote a token of hate until 2026-12-30.)
     ///
     /// From here on it is a creature that noticed its target for itself: it
     /// gets there by its own feet or it is held, evades and gives up (rule
@@ -6296,18 +6286,10 @@ mod tests {
             "its home is not the town"
         );
 
-        // A packmate that joins a fight: on its hate list, chasing, home here.
-        let mut mate = wanderer(first, south(), now);
-        mate.pos = xz(10.0, 290.0);
-        mate.join_pack_fight(99, &map, now);
-        assert_eq!(mate.target, Some(99));
-        assert_eq!(mate.state, EnemyState::Chase);
-        assert_eq!(mate.threat.get(&99), Some(&roam::PACK_JOIN_THREAT));
-        assert_eq!(mate.spawn_pos.xz_distance_to(xz(10.0, 290.0)), 0.0);
-
-        // A wanderer that takes up a fight of its kind's (`assist.rs`):
-        // chasing, home here, its walk forgotten, and nobody on its hate
-        // list (it has noticed them; they have done nothing to it).
+        // A wanderer that takes up its packmate's fight, or one of its
+        // kind's (`assist.rs`): chasing, home here, its walk forgotten, and
+        // nobody on its hate list (it has noticed them; they have done
+        // nothing to it).
         let mut kin = wanderer(first, south(), now);
         kin.pos = xz(12.0, 292.0);
         kin.roam = kin.roam.map(|w| Roam {

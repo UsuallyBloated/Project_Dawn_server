@@ -359,7 +359,7 @@ pub(super) fn run_enemy_ai(
                     )
                 });
                 if let Some(target) = joined {
-                    entity.join_pack_fight(target, roam_map, now);
+                    entity.help_kin(target, roam_map, now);
                     target_changes.push((entity.id, Some(target)));
                 }
             }

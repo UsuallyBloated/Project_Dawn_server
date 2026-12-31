@@ -171,8 +171,43 @@ pub async fn start_with_obstacles_and_routes(
         Some(obstacles),
         None,
         Some(Arc::new(routes)),
+        None,
     )
     .await
+}
+
+/// A server that starts on a database with `count` bodies in it, all of one
+/// character's and all within a few metres of (`x`, `z`), as if left there
+/// before its last start. Fizzles off, as `start_both`.
+pub async fn start_with_a_heap_of_bodies(count: i64, x: f32, z: f32) -> Harness {
+    let heap = Some((count, x, z));
+    start_with_routes(false, None, None, None, None, None, None, heap).await
+}
+
+/// The heap of `start_with_a_heap_of_bodies`: forty to a row, a hand's breadth
+/// apart, with nothing on them.
+async fn lay_a_heap_of_bodies(pool: &sqlx::SqlitePool, count: i64, x: f32, z: f32) {
+    let account = db::create_account(pool, "heaper", "hunter2!", None)
+        .await
+        .expect("an account for the heap");
+    let owner = db::create_character(pool, account, "Heaper", "Human", "Warrior")
+        .await
+        .expect("a character for the heap");
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?1)
+         INSERT INTO corpses (corpse_id, char_id, owner_name, pos_x, pos_y, pos_z, created_at)
+         SELECT ?2 + i, ?3, 'Aboutfourandtwentyletter',
+                ?4 + (i % 40) * 0.1, 0, ?5 + (i / 40) * 0.1, 0
+         FROM n",
+    )
+    .bind(count)
+    .bind(protocol::world::LOOT_BAG_ID_BASE as i64 + 1)
+    .bind(owner)
+    .bind(x)
+    .bind(z)
+    .execute(pool)
+    .await
+    .expect("the heap");
 }
 
 async fn start_with(
@@ -191,12 +226,15 @@ async fn start_with(
         obstacles,
         tick_times,
         None,
+        None,
     )
     .await
 }
 
 /// `start_with`, and the route map of the ground handed in, if the test
-/// made one (`Config::routes`).
+/// made one (`Config::routes`), and a heap of bodies laid before the world
+/// starts, if it wants one (how many, and where).
+#[allow(clippy::too_many_arguments)]
 async fn start_with_routes(
     fizzles: bool,
     panic_probe: Option<String>,
@@ -205,6 +243,7 @@ async fn start_with_routes(
     obstacles: Option<Arc<projectdawn_server::world::obstacles::Obstacles>>,
     tick_times: Option<Arc<std::sync::Mutex<Vec<u32>>>>,
     routes: Option<Arc<projectdawn_server::world::routes::Routes>>,
+    heap: Option<(i64, f32, f32)>,
 ) -> Harness {
     // Opt-in server tracing for triage: RUST_LOG=info cargo test ... --nocapture
     // makes the in-process server's tracing lines visible. try_init so the
@@ -270,6 +309,9 @@ async fn start_with_routes(
 
     let pool = db::open(&url).await.expect("open pool");
     db::migrate(&pool).await.expect("migrate");
+    if let Some((count, x, z)) = heap {
+        lay_a_heap_of_bodies(&pool, count, x, z).await;
+    }
 
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let world_handle =

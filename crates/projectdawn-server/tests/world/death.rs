@@ -819,14 +819,18 @@ async fn an_account_leaves_ten_bodies_and_never_loses_the_one_with_the_gear() {
     );
 }
 
-/// The corpse run: a body out of sight is shown to its owner, with what is on it, the moment
-/// they have walked near enough to see it, and is gone from their screen when they walk away
-/// again. (No test walked up to a body before 2026-12-30: at a login or a death it is shown
-/// another way.)
+/// The corpse run, with two thousand other bodies lying in the same place, which one client could
+/// leave there in an evening. Whoever came in sight of such a heap was sent all of it at once,
+/// and past 64 KB the connection ends, so nobody who arrived there stayed (found by the review of
+/// the free deeds, 2026-12-30). A login among them, a death, a respawn out of sight of them and a
+/// walk back into it now all leave the player connected, shown as many as there is room for; and
+/// their own body is the first of them, with what is on it, both when they have walked near
+/// enough to see it and at a login beside it. It is gone from their screen when they walk away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_walk_back_to_ones_body_shows_it_with_what_is_on_it() {
+async fn a_heap_of_bodies_shuts_nobody_out_and_hides_nobodys_own() {
     const CAP: &str = "res://data/loot/items/cloth_cap.tres";
-    let h = start_both().await;
+    const HEAP: i64 = 2_000;
+    let h = start_with_a_heap_of_bodies(HEAP, 250.0, 80.0).await;
     let (session, char_id, _) =
         provision_client(&h.auth_url, "corperun", "Backagain", "Human", "Warrior").await;
     give_char_item(&h.db_url, char_id, "equip", 2, CAP, 1).await;
@@ -839,25 +843,15 @@ async fn a_walk_back_to_ones_body_shows_it_with_what_is_on_it() {
         .execute(&pool)
         .await
         .expect("bind it there");
-    let token = gm_world_token(&h.auth_url, &h.db_url, "corperun", &session, char_id).await;
-    let mut a = WorldClient::start(token, &session, char_id).await;
-    a.pump_for(Duration::from_millis(300)).await;
-    let (body, _) = one_death(&mut a).await;
-    let shown = |msgs: &[ServerWorldMsg]| {
-        let spawned = msgs.iter().any(
-            |m| matches!(m, ServerWorldMsg::CorpseSpawn { corpse_id, .. } if *corpse_id == body),
-        );
-        let with_the_cap = msgs.iter().any(|m| {
-            matches!(m, ServerWorldMsg::CorpseContents { corpse_id, items, .. }
-                if *corpse_id == body && items.iter().any(|(path, _)| path == CAP))
-        });
-        (spawned, with_the_cap)
-    };
-    let gone = |msgs: &[ServerWorldMsg]| {
-        msgs.iter()
-            .any(|m| matches!(m, ServerWorldMsg::EntityDespawn { id } if *id == body))
-    };
 
+    /// The bodies among what was heard, in the order they were shown.
+    fn bodies(msgs: &[ServerWorldMsg]) -> Vec<u64> {
+        let of_one = |m: &ServerWorldMsg| match m {
+            ServerWorldMsg::CorpseSpawn { corpse_id, .. } => Some(*corpse_id),
+            _ => None,
+        };
+        msgs.iter().filter_map(of_one).collect()
+    }
     /// Everything heard until `done` says it is enough, five seconds at most.
     async fn heard_until(
         c: &mut WorldClient,
@@ -868,22 +862,60 @@ async fn a_walk_back_to_ones_body_shows_it_with_what_is_on_it() {
         while !done(&heard) && Instant::now() < deadline {
             heard.extend(c.collect_for(Duration::from_millis(100)).await);
         }
+        heard.extend(c.collect_for(Duration::from_millis(300)).await);
+        assert!(
+            !c.client.is_disconnected(),
+            "cut off: {:?}",
+            c.client.disconnect_reason()
+        );
         heard
     }
+    let as_many_as_fit = |msgs: &[ServerWorldMsg]| {
+        let n = bodies(msgs).len() as i64;
+        assert!((300..HEAP).contains(&n), "{n} of {HEAP} bodies shown");
+    };
 
+    let token = gm_world_token(&h.auth_url, &h.db_url, "corperun", &session, char_id).await;
+    let mut a = WorldClient::start(token, &session, char_id).await;
+    let msgs = heard_until(&mut a, |m| bodies(m).len() > 300).await;
+    as_many_as_fit(&msgs);
+
+    let (body, _) = one_death(&mut a).await;
+    let with_the_cap = |msgs: &[ServerWorldMsg]| {
+        msgs.iter().any(|m| {
+            matches!(m, ServerWorldMsg::CorpseContents { corpse_id, items, .. }
+                if *corpse_id == body && items.iter().any(|(path, _)| path == CAP))
+        })
+    };
+    let gone = |msgs: &[ServerWorldMsg]| {
+        msgs.iter()
+            .any(|m| matches!(m, ServerWorldMsg::EntityDespawn { id } if *id == body))
+    };
     a.send_respawn();
     let msgs = heard_until(&mut a, gone).await;
     assert!(gone(&msgs), "out of sight from where they are bound");
-    assert_eq!(shown(&msgs), (false, false));
+    assert_eq!(bodies(&msgs), Vec::<u64>::new(), "and so are the others");
+
     let at = |x: f32| Vec3 { x, y: 0.0, z: 80.0 };
     let mut seq = 1;
     walk_until_within(&mut a, &mut seq, char_id, at(114.0), at(130.0), 2.0).await;
-    let msgs = heard_until(&mut a, |m| shown(m).1).await;
-    assert_eq!(
-        shown(&msgs),
-        (true, true),
-        "in the next cell it is in sight"
-    );
+    let msgs = heard_until(&mut a, with_the_cap).await;
+    assert!(with_the_cap(&msgs), "in the next cell it is in sight");
+    assert_eq!(bodies(&msgs).first(), Some(&body), "before all the others");
+    as_many_as_fit(&msgs);
+
+    // Away and in again, from where the heap is in sight.
+    a.send_disconnect();
+    a.pump_for(Duration::from_millis(500)).await;
+    drop(a);
+    let token = request_world_token(&h.auth_url, &session, char_id).await;
+    let mut a = WorldClient::start(token, &session, char_id).await;
+    let msgs = heard_until(&mut a, with_the_cap).await;
+    assert!(with_the_cap(&msgs), "at a login beside it too");
+    assert_eq!(bodies(&msgs).first(), Some(&body), "before all the others");
+    as_many_as_fit(&msgs);
+
+    let mut seq = 1;
     walk_until_within(&mut a, &mut seq, char_id, at(130.0), at(110.0), 2.0).await;
     let msgs = heard_until(&mut a, gone).await;
     assert!(gone(&msgs), "and gone again a cell back");

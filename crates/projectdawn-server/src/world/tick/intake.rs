@@ -9,15 +9,20 @@ pub(super) fn drain_messages(world: &mut WorldState, q: &mut Intents, now: Insta
     let WorldState {
         server,
         connections,
+        turned_away,
         terrain,
         ..
     } = world;
     // 3. Drain incoming application messages on each channel for each client.
     let client_ids: Vec<ClientId> = server.clients_id_iter().collect();
     for client_id in client_ids {
-        // Skip clients whose Connected event is in the queue but whose
-        // PerConnection row hasn't been built yet (load_character failed
-        // and we already queued the kick).
+        // A login that was refused has nothing to say. It may be the player of
+        // a body still lingering in the world, under the same id: until
+        // 2026-12-31 what it sent reached that body, so somebody whose link had
+        // been cut, or who had just been banned, could still hand things on.
+        if turned_away.contains_key(&client_id) {
+            continue;
+        }
         let Some(conn) = connections.get_mut(&client_id) else {
             continue;
         };

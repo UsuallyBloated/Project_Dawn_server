@@ -797,10 +797,10 @@ impl WorldClient {
             })
             .await
             .expect("an answer to Connect (ConnectOk or Kick)");
-        // Close the transport as the real client's kick handler does: a refused
-        // connection is never disconnected by the server, so a client that just
-        // vanished would hold its netcode slot (and client id) until the
-        // timeout, and the next login attempt's handshake would be ignored.
+        // Close the transport as the real client's kick handler does: a client
+        // that just vanished would hold its netcode slot (and client id) until
+        // the server puts it out a second later, and the next login attempt's
+        // handshake would be ignored until then.
         this.transport.disconnect();
         for _ in 0..4 {
             tick_one(&mut this.client, &mut this.transport);

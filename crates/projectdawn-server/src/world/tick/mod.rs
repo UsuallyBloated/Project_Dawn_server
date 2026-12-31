@@ -19,7 +19,9 @@ use super::{
     loot::{self, LootBag},
     persistence, pet_templates, regen, roam, skills,
     spawn_points::Spawner,
-    spells, ATTACK_RANGE_TOLERANCE, BAN_SWEEP_INTERVAL, CAMP_SECS, CHANNEL_POSITION,
+    spells,
+    transport::WorldTransport,
+    ATTACK_RANGE_TOLERANCE, BAN_SWEEP_INTERVAL, CAMP_SECS, CHANNEL_POSITION,
     CHANNEL_SYSTEM, CHECKPOINT_INTERVAL, ENEMY_DESPAWN_LINGER_SECS, ENEMY_FAN_REPORT_INTERVAL,
     GROUP_SHARE_RANGE, INSPECT_RANGE, KICK_FLUSH_GRACE, LINKDEAD_SECS, LOOT_BAG_LINGER_SECS,
     LOOT_PICKUP_RANGE, RANGED_ATTACK_RANGE, RUN_SPEED, STALE_MOVE_THRESHOLD, TICK_DT,
@@ -28,7 +30,6 @@ use crate::{db, Config};
 use protocol::world::{DamageType, EntityId, IdKind, KickCode};
 use rand::Rng;
 use renet::{ClientId, RenetServer, ServerEvent};
-use renet_netcode::NetcodeServerTransport;
 use sqlx::SqlitePool;
 use std::{
     collections::HashMap,
@@ -167,7 +168,7 @@ pub async fn run(
     cfg: Arc<Config>,
     pool: SqlitePool,
     server: RenetServer,
-    mut transport: NetcodeServerTransport,
+    mut transport: WorldTransport,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     // Track 18.1 — build the spell discipline lookup once at startup
@@ -361,6 +362,7 @@ pub async fn run(
         pool,
         server,
         connections,
+        turned_away: HashMap::new(),
         aoi,
         last_checkpoint,
         pending_saves,

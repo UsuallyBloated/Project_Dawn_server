@@ -101,6 +101,12 @@ pub(super) struct WorldState {
     pub(super) pool: SqlitePool,
     pub(super) server: RenetServer,
     pub(super) connections: HashMap<ClientId, PerConnection>,
+    /// Logins that were refused and are not gone yet, and when each was told
+    /// (`session::turn_away`). None of them is in `connections`; one may share
+    /// its id with a body that is (the same character, lingering after a
+    /// dropped link), so nothing it sends is read and nothing about its going
+    /// touches that body.
+    pub(super) turned_away: HashMap<ClientId, Instant>,
     pub(super) aoi: AoiGrid,
     pub(super) last_checkpoint: Instant,
     pub(super) pending_saves: Vec<PendingSave>,

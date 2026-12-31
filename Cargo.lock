@@ -1342,6 +1342,7 @@ dependencies = [
  "rand 0.8.6",
  "renet",
  "renet_netcode",
+ "renetcode",
  "serde",
  "serde_json",
  "sha2",

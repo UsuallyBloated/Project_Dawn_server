@@ -69,6 +69,7 @@ pub mod terrain;
 mod terrain_content;
 mod tick;
 mod trade;
+pub mod transport;
 pub mod vehicles;
 pub mod water;
 mod zones;
@@ -77,7 +78,7 @@ use crate::Config;
 use anyhow::Context;
 use protocol::world::WORLD_PROTOCOL_ID;
 use renet::{ChannelConfig, ConnectionConfig, RenetServer, SendType};
-use renet_netcode::{ConnectToken, NetcodeServerTransport, ServerAuthentication, ServerConfig};
+use renetcode::{ConnectToken, ServerAuthentication, ServerConfig};
 use sqlx::SqlitePool;
 use std::{net::UdpSocket, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
@@ -605,8 +606,8 @@ pub async fn serve_with_socket_until(
         },
     };
 
-    let transport = NetcodeServerTransport::new(server_config, socket)
-        .context("constructing NetcodeServerTransport")?;
+    let transport = transport::WorldTransport::new(server_config, socket)
+        .context("putting the world's socket in service")?;
     let server = RenetServer::new(connection_config());
 
     let handle = tokio::spawn(async move {

@@ -215,7 +215,7 @@ pub(super) async fn reap_connection(
 /// 20 s (`TimeoutStopSec`); a healthy shutdown takes well under a second.
 pub(super) async fn shut_down_world(
     server: &mut RenetServer,
-    transport: &mut NetcodeServerTransport,
+    transport: &mut WorldTransport,
     connections: &mut HashMap<ClientId, PerConnection>,
     pending_saves: &mut [PendingSave],
     pool: &SqlitePool,
@@ -327,13 +327,14 @@ pub(super) async fn handle_transport_events(
     world: &mut WorldState,
     _q: &mut Intents,
     now: Instant,
-    transport: &NetcodeServerTransport,
+    transport: &WorldTransport,
 ) {
     let WorldState {
         cfg,
         pool,
         server,
         connections,
+        turned_away,
         aoi,
         pending_saves,
         enemies,
@@ -364,13 +365,15 @@ pub(super) async fn handle_transport_events(
                                 char_id,
                                 "ConnectToken account_id mismatch — kicking"
                             );
-                            handlers::send_kick(
+                            turn_away(
                                 &mut *server,
+                                &mut *turned_away,
                                 client_id,
+                                now,
                                 KickCode::Unknown,
                                 "account/char mismatch",
+                                None,
                             );
-                            server.disconnect(client_id);
                             continue;
                         }
                         // Banker slice 2 — one character per account in-world.
@@ -416,18 +419,11 @@ pub(super) async fn handle_transport_events(
                                     "You already have a character in this world.".to_string()
                                 }
                             };
-                            // Send the reason and let the CLIENT tear down its own
-                            // transport (its kick handler calls disconnect_now). Calling
-                            // server.disconnect() here would evict this connection's
-                            // channel buffers before the reliable Kick flushes, so the
-                            // client would only ever see a generic transport drop — the
-                            // same race leave_session() avoids on the client side. The
-                            // refused connection was never inserted into `connections`, so
-                            // it holds no world state and its messages are ignored; if the
-                            // client ignores the kick, the netcode timeout reaps it.
-                            handlers::send_kick_with_reconnect(
+                            turn_away(
                                 &mut *server,
+                                &mut *turned_away,
                                 client_id,
+                                now,
                                 KickCode::DuplicateLogin,
                                 &reason,
                                 reconnect_after_secs,
@@ -438,8 +434,7 @@ pub(super) async fn handle_transport_events(
                         // (its logout save failed and waits in the retry
                         // queue). Letting it in now would load the older
                         // saved state, and the retry would then write over
-                        // whatever this session did. Same no-disconnect kick
-                        // as the duplicate-login refusal, with a short retry.
+                        // whatever this session did.
                         // No countdown: when the save lands is not known, and
                         // the client draws one as "log in again in N s".
                         if pending_saves
@@ -451,11 +446,14 @@ pub(super) async fn handle_transport_events(
                                 char_id,
                                 "relogin refused — the last session's save is still pending"
                             );
-                            handlers::send_kick(
+                            turn_away(
                                 &mut *server,
+                                &mut *turned_away,
                                 client_id,
+                                now,
                                 KickCode::DuplicateLogin,
                                 "Your last session is still being saved. Please try again in a moment.",
+                                None,
                             );
                             continue;
                         }
@@ -465,8 +463,6 @@ pub(super) async fn handle_transport_events(
                         // minted just BEFORE the ban is still valid for its
                         // short life; this is what stops it at the door.
                         // Fails closed: if the flag cannot be read, refuse.
-                        // Same no-disconnect kick as the refusal above, so
-                        // the reliable Kick reaches the client.
                         let banned = match db::account_is_banned(pool, account_id).await {
                             Ok(banned) => banned,
                             Err(e) => {
@@ -481,11 +477,14 @@ pub(super) async fn handle_transport_events(
                                 char_id,
                                 "banned account refused at world connect"
                             );
-                            handlers::send_kick(
+                            turn_away(
                                 &mut *server,
+                                &mut *turned_away,
                                 client_id,
+                                now,
                                 KickCode::BannedNow,
                                 "This account is banned.",
+                                None,
                             );
                             continue;
                         }
@@ -500,8 +499,7 @@ pub(super) async fn handle_transport_events(
                         // inventory, the skills, the whole account bank or
                         // the spell bar, and an empty unseeded bar would
                         // invite the client to seed it again without the
-                        // memorize. Same no-disconnect kick as the ban
-                        // refusal, so the reason arrives.
+                        // memorize.
                         let loaded = async {
                             let inv = db::load_inventory(pool, char_id).await?;
                             let skills = db::load_skills(pool, char_id).await?;
@@ -531,12 +529,15 @@ pub(super) async fn handle_transport_events(
                             Err(e) => {
                                 tracing::error!(account_id, char_id, error = %e,
                                         "could not load the character's stores at connect — refusing");
-                                handlers::send_kick(
-                                        &mut *server,
-                                        client_id,
-                                        KickCode::Unknown,
-                                        "The server could not load your character. Please try again in a moment.",
-                                    );
+                                turn_away(
+                                    &mut *server,
+                                    &mut *turned_away,
+                                    client_id,
+                                    now,
+                                    KickCode::Unknown,
+                                    "The server could not load your character. Please try again in a moment.",
+                                    None,
+                                );
                                 continue;
                             }
                         };
@@ -647,36 +648,37 @@ pub(super) async fn handle_transport_events(
                     }
                     Err(e) => {
                         tracing::warn!(char_id, error = %e, "failed to load character");
-                        handlers::send_kick(
+                        turn_away(
                             &mut *server,
+                            &mut *turned_away,
                             client_id,
+                            now,
                             KickCode::Unknown,
                             "character not found",
+                            None,
                         );
-                        server.disconnect(client_id);
                     }
                 }
             }
             ServerEvent::ClientDisconnected { client_id, reason } => {
                 tracing::info!(%client_id, ?reason, "client disconnected (transport)");
 
-                // Camp + linkdead: if a body is ALREADY lingering linkdead
-                // under this client_id, this event is a stray echo, not the
-                // body dropping again. Because client_id == char_id, a refused
-                // same-character relogin collides with the lingering body's key
-                // and emits its own ClientDisconnected when it tears down after
-                // the deny-login kick. Draining its messages or re-marking would
-                // reset the reap timer and let the body linger forever, so a
-                // player could dodge the reap by spamming relogin. Ignore it; the
-                // reaper still removes the body when its window elapses.
+                // A login that was refused has gone. Because client_id ==
+                // char_id, a body may be lingering linkdead under the same id
+                // (the same character's, whose player tried to come back too
+                // soon): this is no business of that body's. Marking it
+                // linkdead again would start its half minute over, and let a
+                // player keep it from the reaper by logging in again and again.
+                if turned_away.remove(&client_id).is_some() {
+                    continue;
+                }
+                // A client that was dropped for a panic is linkdead already
+                // (`drop_panicked`); this is the transport saying so as well.
                 if connections
                     .get(&client_id)
                     .is_some_and(|c| c.linkdead_since.is_some())
                 {
-                    tracing::debug!(
-                        %client_id,
-                        "ignoring disconnect for already-linkdead body (refused-relogin echo)"
-                    );
+                    tracing::debug!(%client_id, "the body is linkdead already");
                     continue;
                 }
 
@@ -705,8 +707,8 @@ pub(super) async fn handle_transport_events(
                 // with `in_world = true`, so it remains in the targeting
                 // snapshots (vulnerable) and the AOI grid (peers keep seeing it).
                 // The reaper sweep removes it once LINKDEAD_SECS elapse. A
-                // connection not in `connections` (e.g. a refused duplicate login
-                // that never spawned) counts as clean — the reap is then a no-op.
+                // connection not in `connections` counts as clean — the reap is
+                // then a no-op.
                 // A body still in mid-air is never clean, however it asked to
                 // leave: it lingers until it lands and takes its damage (the
                 // fall design's ledger, row 4), so quitting is no way out of a
@@ -757,6 +759,29 @@ pub(super) async fn handle_transport_events(
             }
         }
     }
+}
+
+/// Refuses a login: the client is told why, nothing it sends is read
+/// (`intake::drain_messages`), and `KICK_FLUSH_GRACE` later it is disconnected
+/// (`reap_timed_out`), whether or not it has gone by itself. Not at once: a
+/// disconnect throws away what is waiting to be sent, and the player would see
+/// a lost connection where the reason should be.
+///
+/// Until 2026-12-31 the server waited for the client to go. A modified one that
+/// stayed, and answered the session's keep-alives, held one of the world's
+/// `MAX_CLIENTS` places until a restart, where neither a ban nor the heartbeat
+/// could reach it.
+fn turn_away(
+    server: &mut RenetServer,
+    turned_away: &mut HashMap<ClientId, Instant>,
+    client_id: ClientId,
+    now: Instant,
+    code: KickCode,
+    reason: &str,
+    reconnect_after_secs: Option<u32>,
+) {
+    handlers::send_kick_with_reconnect(server, client_id, code, reason, reconnect_after_secs);
+    turned_away.insert(client_id, now);
 }
 
 /// Mark a connection whose transport is gone without a clean leave as
@@ -883,6 +908,7 @@ pub(super) fn reap_timed_out(world: &mut WorldState, q: &mut Intents, now: Insta
     let WorldState {
         server,
         connections,
+        turned_away,
         ..
     } = world;
     let Intents { to_disconnect, .. } = q;
@@ -917,6 +943,14 @@ pub(super) fn reap_timed_out(world: &mut WorldState, q: &mut Intents, now: Insta
 
     for client_id in to_disconnect.iter() {
         server.disconnect(*client_id);
+    }
+
+    // A login that was refused has been told why by now, and goes. (Kept apart
+    // from `to_disconnect`: a body in the world may have the same id.)
+    for (client_id, told) in turned_away.iter() {
+        if now.duration_since(*told) >= KICK_FLUSH_GRACE {
+            server.disconnect(*client_id);
+        }
     }
 }
 

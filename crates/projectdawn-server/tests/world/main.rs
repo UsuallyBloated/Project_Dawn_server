@@ -38,3 +38,4 @@ mod swimming;
 mod trade;
 mod vault;
 mod vehicles;
+mod wire;

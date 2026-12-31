@@ -39,6 +39,8 @@ mod round;
 pub use round::{mob_way_round, RoundReport};
 mod vehicles;
 pub use vehicles::{vehicle_voyage, VoyageReport};
+mod wire;
+pub use wire::{wire, WireReport};
 #[cfg(test)]
 mod zone_chases;
 
@@ -2957,6 +2959,60 @@ mod tests {
             }
             super::handle_arbitrary(&buf);
         }
+    }
+
+    /// The wire soak: random datagrams and packets through the world's real
+    /// socket and the libraries under it (fuzzing/wire.rs), from a fixed seed.
+    /// Nothing let through may panic a library, and an honest player is still
+    /// heard at the end of every run. The coverage-guided run is
+    /// `cargo +nightly fuzz run wire`.
+    #[test]
+    fn random_datagrams_never_end_the_world() {
+        // More runs on request, the first the same ones:
+        // `PD_SOAK_WIRES=50000 cargo test random_datagrams`.
+        let runs = std::env::var("PD_SOAK_WIRES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(3_000, |asked| asked.max(3_000));
+        const SHARE: usize = 50;
+        let _one_at_a_time = crate::world::every_core();
+        let next = AtomicUsize::new(0);
+        let total = Mutex::new(super::WireReport::default());
+        let cores = std::thread::available_parallelism().map_or(4, |c| c.get());
+        std::thread::scope(|scope| {
+            for _ in 0..cores {
+                scope.spawn(|| loop {
+                    let share = next.fetch_add(1, Ordering::Relaxed);
+                    if share * SHARE >= runs {
+                        break;
+                    }
+                    let seed = 0x0050_445f_5749_5245 ^ ((share as u64) << 32);
+                    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+                    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+                    for _ in 0..SHARE {
+                        buf.clear();
+                        buf.resize(256 + (rng.next_u32() as usize) % 3000, 0);
+                        rng.fill_bytes(&mut buf);
+                        let played = std::panic::catch_unwind(|| super::wire(&buf));
+                        let report = played.unwrap_or_else(|why| {
+                            let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+                            eprintln!("a wire run failed on the bytes {hex}");
+                            std::panic::resume_unwind(why)
+                        });
+                        *total.lock().expect("no run panics") += report;
+                    }
+                });
+            }
+        });
+        let total = total.into_inner().expect("no run panics");
+        println!("{total:?}");
+        // The soak means nothing if everything was turned away at the door,
+        // or nothing was.
+        let enough = total.datagrams > 8_000
+            && total.packets > 8_000
+            && total.heard > 5_000
+            && total.dropped > 2_000;
+        assert!(enough, "the runs did not go where the rules bite: {total:?}");
     }
 
     /// The bank soak: four thousand random sittings at the banker through the

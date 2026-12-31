@@ -104,6 +104,7 @@ pub fn warm_login_timing_defense() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
 
@@ -128,6 +129,24 @@ mod tests {
         ] {
             assert_eq!(validate_password(&"a".repeat(len)).is_ok(), good, "{len}");
         }
+    }
+
+    /// A turn lasts as long as the work does, and not as long as somebody waits
+    /// for it: a crowd that asked and hung up would have had them all at once.
+    #[tokio::test]
+    async fn no_more_than_two_are_at_work_at_a_time() {
+        static AT_WORK: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let work = || {
+            MOST.fetch_max(1 + AT_WORK.fetch_add(1, SeqCst), SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            AT_WORK.fetch_sub(1, SeqCst);
+        };
+        for patience in [Duration::from_millis(5), Duration::from_secs(60)] {
+            let crowd = (0..8).map(|_| timeout(patience, in_turn(work)));
+            futures_util::future::join_all(crowd).await;
+        }
+        assert!((1..=AT_ONCE).contains(&MOST.load(SeqCst)), "{MOST:?}");
     }
 
     /// Two hashes at a time at the most, off the threads that carry the world:

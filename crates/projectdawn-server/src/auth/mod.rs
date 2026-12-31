@@ -24,7 +24,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 
 // ── Auth-path rate limiting ─────────────────────────────────────────────────
 // Brute-force / enumeration defense: cap Login+Register attempts per client IP
@@ -260,7 +260,14 @@ async fn handle_connection(
     pool: SqlitePool,
     limiter: Arc<LoginRateLimiter>,
 ) -> anyhow::Result<()> {
-    let ws = tokio_tungstenite::accept_async(stream).await?;
+    // The library's own limit is 64 MiB a message, and it keeps what has come of
+    // one until the rest does.
+    let config = WebSocketConfig {
+        max_message_size: Some(limits::MOST_IN_A_MESSAGE),
+        max_frame_size: Some(limits::MOST_IN_A_MESSAGE),
+        ..Default::default()
+    };
+    let ws = tokio_tungstenite::accept_async_with_config(stream, Some(config)).await?;
     let (mut write, mut read) = ws.split();
     // Key the login rate limiter on the IP only — the ephemeral source port
     // changes every connection, so keying on the full SocketAddr would defeat it.
@@ -398,9 +405,11 @@ async fn dispatch(
             }
             // Any failure keeps the slot already consumed at try_acquire
             // (wrong password, banned, etc.) — nothing more to record.
+            // (An account over its own budget keeps it too, or its owner could
+            // have this machine at work on their right password without end.)
             let login = db::verify_login(pool, &username, &password).await?;
-            limiter.give_back_login(client_ip);
             limiter.accounts.take(login.account_id, Ask::Session, now)?;
+            limiter.give_back_login(client_ip);
             let session_token = db::begin_session(pool, &login).await?;
             Ok(ServerAuthMsg::LoginOk {
                 session_token,

@@ -104,13 +104,12 @@ async fn main() -> Result<()> {
         println!("flow yet, so this stays their password until the next reset.");
     }
     if purged > 0 {
-        println!(
-            "A live world session keeps playing until it drops; the old password cannot start"
-        );
-        println!("a new one. A reset does not kick. If that session must end now (a stolen");
-        println!("account): ban the account with admin_account, WAIT for the server log line");
-        println!("\"banned account kicked from the world\" (up to about ten seconds; the server");
-        println!("only sees a ban that is still set when it next checks), and only then unban it.");
+        println!("A live world session keeps playing until it drops, and a way into the world");
+        println!("asked for just before this is good for half a minute more. The old password can");
+        println!("start nothing new. A reset does not kick. If somebody must be out and stay out");
+        println!("(a stolen account): ban the account with admin_account, wait HALF A MINUTE and");
+        println!("for the server log line \"banned account kicked from the world\" if they were");
+        println!("in it (the server only sees a ban that is still set), and only then unban it.");
     }
     Ok(())
 }

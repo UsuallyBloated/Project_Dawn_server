@@ -309,6 +309,13 @@ impl WorldTransport {
         self.read_for = read_for;
     }
 
+    /// Whose every place is, one for each session however many of them are one
+    /// character's: `RenetServer` knows of the first alone.
+    #[cfg(test)]
+    pub(in crate::world) fn places(&self) -> Vec<ClientId> {
+        self.netcode.clients_id()
+    }
+
     /// What the auth service packed into a connected client's token.
     pub fn user_data(&self, client_id: ClientId) -> Option<[u8; NETCODE_USER_DATA_BYTES]> {
         self.netcode.user_data(client_id)
@@ -424,8 +431,13 @@ impl WorldTransport {
                 }
             }
             Some(result) => {
-                if let ServerResult::ClientConnected { client_id, .. } = &result {
-                    let_in = Some(*client_id);
+                if let ServerResult::ClientConnected {
+                    client_id,
+                    user_data,
+                    ..
+                } = &result
+                {
+                    let_in = Some((*client_id, super::character_in(user_data)));
                 }
                 carry_out(result, &self.socket, server);
             }
@@ -434,14 +446,15 @@ impl WorldTransport {
                 tracing::error!(%from, len, "a datagram panicked the netcode library: it was dropped");
             }
         }
-        if let Some(client_id) = let_in {
-            self.own_places(client_id, server);
+        if let Some((client_id, answered_for)) = let_in {
+            self.own_places(client_id, answered_for, server);
         }
     }
 
     /// Keeps a login that has just been let in to the places that are its own:
-    /// closes it where it answered with another character's challenge, or its
-    /// account holds `PLACES_AN_ACCOUNT` without it.
+    /// closes it, and every other session of its character, where it answered
+    /// with a challenge that was given to another character (`answered_for`),
+    /// or its account holds `PLACES_AN_ACCOUNT` without it.
     ///
     /// The place goes to the character the login's token names, and everything
     /// else is asked of the challenge it answers with: whether that character
@@ -451,18 +464,25 @@ impl WorldTransport {
     /// addresses with sixty-three tokens for this one, and hold every place for
     /// as long as one session was kept alive; and with a few of other accounts'
     /// no account's places were ever counted (found 2026-12-31). The two agree
-    /// in every honest login.
+    /// in every honest login, and then the library has asked the right question
+    /// and the character has this place alone.
+    ///
+    /// `answered_for` is what came with this login, and not what the library
+    /// answers for its character: that is what came with the first place the
+    /// character has, which may be an honest one.
     ///
     /// The account's own places are asked here, in the datagram that takes one,
     /// and not when the world next looks at who has come: a login is read
     /// before the ones refused in the tick before it have gone, so an account
     /// with forty characters held forty places in every tick it cared to.
-    fn own_places(&mut self, client_id: ClientId, server: &mut RenetServer) {
+    fn own_places(
+        &mut self,
+        client_id: ClientId,
+        answered_for: ClientId,
+        server: &mut RenetServer,
+    ) {
         let ids = self.netcode.clients_id();
-        let answered_for = self
-            .user_data(client_id)
-            .map(|data| super::character_in(&data));
-        let anothers = answered_for != Some(client_id);
+        let anothers = answered_for != client_id;
         let account = self.account(client_id);
         let of_the_account = |id: &&ClientId| self.account(**id) == account;
         let crowd = ids.iter().filter(of_the_account).count() > PLACES_AN_ACCOUNT;
@@ -472,7 +492,7 @@ impl WorldTransport {
         if let Some(times) = self.journal.crowds.again() {
             tracing::warn!(
                 client_id,
-                ?answered_for,
+                answered_for,
                 ?account,
                 times,
                 "a login answered with another character's challenge, or its account holds too many places: closed"

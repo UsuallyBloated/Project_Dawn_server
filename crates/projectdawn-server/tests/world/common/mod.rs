@@ -806,6 +806,7 @@ impl WorldClient {
             tick_one(&mut this.client, &mut this.transport);
             next_tick().await;
         }
+        read_why().await;
         answer
     }
 
@@ -2323,6 +2324,13 @@ pub fn hunger_cap() -> f32 {
     projectdawn_server::world::hunger::FULLNESS_CAP_SECS
 }
 
+/// Nobody reads why they were refused and is back at the door in a quarter of a
+/// second; whoever is, is closed there without a word. On this machine a test
+/// was, now and then.
+async fn read_why() {
+    tokio::time::sleep(projectdawn_server::world::LOGINS_APART).await;
+}
+
 /// How the server answered a connect attempt: ConnectOk (a live client, past
 /// EnterWorld as `WorldClient::start` leaves it), a Kick at the door, or a
 /// renet handshake that never completed. Netcode ignores a connect request
@@ -2395,7 +2403,7 @@ pub async fn try_connect(
             ..
         }) => {
             this.transport.disconnect();
-            next_tick().await;
+            read_why().await;
             ConnectOutcome::Kicked {
                 code,
                 reconnect_after_secs,

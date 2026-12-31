@@ -130,22 +130,23 @@ pub(super) async fn reap_connection(
         despawn_owned_pets(server, connections, aoi, enemies, entity_id, client_id, now);
         // Their DoTs end with them (spell batch step 5): a logout pays
         // nothing for what was left ticking. A linkdead body keeps its DoTs
-        // for the linger, since it is still in the world to be killed.
-        for entity in enemies.values_mut() {
-            entity.clear_dots_from(entity_id);
+        // for the linger, since it is still in the world to be killed. And
+        // with what they did to a creature ends their claim to it, as a death
+        // or a port ends it: until 2026-12-31 whoever had done most to it and
+        // had gone had the kill, and those who finished it neither what it
+        // left nor any experience.
+        let others: Vec<ClientId> = connections
+            .iter()
+            .filter(|(id, c)| **id != client_id && c.in_world)
+            .map(|(id, _)| *id)
+            .collect();
+        for mob in wipe_hate(enemies, &[entity_id]) {
+            handlers::fan_out_entity_target(server, &others, mob, None);
         }
         // And any PvP DoT they left on a player.
-        let bearers = clear_player_dots_from(connections, &[entity_id]);
-        if !bearers.is_empty() {
-            let recipients: Vec<ClientId> = connections
-                .iter()
-                .filter(|(id, c)| **id != client_id && c.in_world)
-                .map(|(id, _)| *id)
-                .collect();
-            for bearer in bearers {
-                if let Some(conn) = connections.get(&bearer) {
-                    handlers::fan_out_buff_snapshot(server, &recipients, conn);
-                }
+        for bearer in clear_player_dots_from(connections, &[entity_id]) {
+            if let Some(conn) = connections.get(&bearer) {
+                handlers::fan_out_buff_snapshot(server, &others, conn);
             }
         }
     }
@@ -369,6 +370,7 @@ pub(super) async fn handle_transport_events(
                     continue;
                 };
                 let account_id = crate::world::account_in(&user_data);
+                crate::journal::belongs_to(client_id, account_id as u64);
                 if !may_knock(logins, account_id, now) {
                     tracing::debug!(client_id, account_id, "logins too close together");
                     server.disconnect(client_id);

@@ -210,8 +210,9 @@ fn is_hunted(enemies: &HashMap<EntityId, Entity>, cid: ClientId) -> bool {
 
 /// Why this player may not take a seat (or summon a vehicle) now, whatever
 /// the vehicle, if they may not: dead, flying, in a fight (a blow dealt or
-/// taken, or a hostile spell cast, inside `VEHICLE_COMBAT_LOCKOUT`, or a mob
-/// that hunts them, `hunted`; a fall and drowning are no blow), falling,
+/// taken, or a hostile spell cast, inside `VEHICLE_COMBAT_LOCKOUT`, a blow at a
+/// player through a pet, a song or a DoT among them, or a mob that hunts them,
+/// `hunted`; a fall and drowning are no blow), falling,
 /// unable to move, or inside the
 /// `VEHICLE_CHANGE_COOLDOWN` of their last seat change. (A swimmer is refused
 /// by everything but a boat: `water_refusal`, asked once the vehicle is
@@ -232,6 +233,7 @@ pub(in crate::world) fn board_refusal(
         || recent(conn.last_struck_at, VEHICLE_COMBAT_LOCKOUT)
         || recent(conn.last_attack_at, VEHICLE_COMBAT_LOCKOUT)
         || recent(conn.last_hostile_cast_at, VEHICLE_COMBAT_LOCKOUT)
+        || recent(conn.struck_a_player_at, VEHICLE_COMBAT_LOCKOUT)
     {
         Some(IN_COMBAT)
     } else if conn.vertical.airborne {
@@ -1632,6 +1634,13 @@ mod tests {
             "a hostile spell cast counts, on a player struck from range too"
         );
         conn.last_hostile_cast_at = None;
+        conn.struck_a_player_at = Some(later);
+        assert_eq!(
+            board_refusal(&conn, false, later),
+            Some(IN_COMBAT),
+            "and a bite of their pet's: nothing touches them in a seat"
+        );
+        conn.struck_a_player_at = None;
         conn.swimming = true;
         assert_eq!(
             board_refusal(&conn, false, later),

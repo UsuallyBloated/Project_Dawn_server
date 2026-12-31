@@ -16,7 +16,7 @@
 //!    struck back, and could be at it again as soon as their weapon could. So
 //!    whoever quits while they could still be struck back (`pvp::in_a_fight`)
 //!    comes in again no sooner than if their link had dropped: `LINKDEAD_SECS`
-//!    later.
+//!    later. (Who quits in mid-air has already stood there for as long.)
 //!
 //! Kept in memory only, like the other ledgers: a restart forgets it, with
 //! everyone out of the world.
@@ -47,7 +47,7 @@ pub(super) fn note_departure(ledger: &mut AccountLedger, conn: &PerConnection, n
     let left = AccountLeft {
         at: now,
         allowance: conn.allowance.clone(),
-        fled: conn.clean_disconnect && pvp::in_a_fight(conn, now),
+        fled: conn.clean_disconnect && conn.linkdead_since.is_none() && pvp::in_a_fight(conn, now),
     };
     ledger.insert(conn.account_id, left);
 }
@@ -135,21 +135,24 @@ mod tests {
 
     /// Whoever quits while they could still be struck back stays out as long as
     /// a dropped link would have kept them. Nobody else does: not one who has
-    /// struck nobody for ten seconds, nor one whose link dropped, whose body
-    /// has stood there to be struck.
+    /// struck nobody for ten seconds, nor one whose link dropped or who quit in
+    /// mid-air, whose body has stood there to be struck (and whose DoT may have
+    /// ticked on all the while).
     #[test]
     fn who_quits_out_of_a_fight_stays_out_for_a_while() {
         let start = Instant::now();
-        for (what, struck, clean, out) in [
-            ("a quit in a fight", Some(5), true, true),
-            ("a quit, and nobody struck", None, true, false),
-            ("a quit ten seconds after", Some(0), true, false),
-            ("a dropped link", Some(5), false, false),
+        for (what, struck, clean, stood_there, out) in [
+            ("a quit in a fight", Some(5), true, false, true),
+            ("a quit, and nobody struck", None, true, false, false),
+            ("a quit ten seconds after", Some(0), true, false, false),
+            ("a dropped link", Some(5), false, true, false),
+            ("a quit in mid-air", Some(5), true, true, false),
         ] {
             let mut ledger = AccountLedger::new();
             let mut leaver = somebody(ACCOUNT, 7, start);
             leaver.struck_a_player_at = struck.map(|s| start + secs(s));
             leaver.clean_disconnect = clean;
+            leaver.linkdead_since = stood_there.then_some(start);
             let left = start + secs(10);
             note_departure(&mut ledger, &leaver, left);
             let at = |s| kept_out_for(&ledger, ACCOUNT, left + secs(s));

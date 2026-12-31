@@ -395,9 +395,19 @@ async fn an_account_has_so_much_written_and_no_more() {
         assert_eq!(given["type"], "LoginOk", "login {i}: {given}");
         session = given["session_token"].clone();
     }
-    let refused = rpc(&mut ws, login.clone()).await;
-    let line = refused["msg"].as_str().expect("a refusal");
-    assert!(line.contains("wait a minute"), "{line}");
+    // Five more cost the work of comparing the password, and with those the
+    // address has had its share of that as well.
+    for i in 0..6 {
+        let refused = rpc(&mut ws, login.clone()).await;
+        let line = refused["msg"].as_str().expect("a refusal");
+        let whose = if i < 5 {
+            "You have logged in too many times."
+        } else {
+            "Too many login attempts."
+        };
+        assert!(line.contains(whose), "{i}: {line}");
+        assert!(line.contains("wait a minute"), "{i}: {line}");
+    }
 
     // (A connection is answered twenty times at once, so each has fifteen.)
     for character in 0..2 {
@@ -506,6 +516,28 @@ async fn a_connection_is_answered_at_its_own_pace() {
     let asked = Instant::now();
     assert_eq!(rpc(&mut other, ask).await["type"], "Error");
     assert!(asked.elapsed() < Duration::from_millis(500), "held up");
+}
+
+/// A message is kept until all of it has come, and then read whole, by the
+/// threads the world runs on: the library takes one of 64 MiB from anybody.
+#[tokio::test]
+async fn a_message_has_an_end() {
+    let (url, _tmp) = start_server().await;
+    for (long, answered) in [(60 * 1024, true), (70 * 1024, false)] {
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("connect");
+        let ask = serde_json::json!({
+            "type": "CharList", "session_token": "00", "more": "x".repeat(long),
+        });
+        // (The server may have ended it before the last of this has gone.)
+        let _ = ws.send(Message::Text(ask.to_string())).await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("an answer, or the end of it");
+        let text = matches!(answer, Some(Ok(Message::Text(_))));
+        assert_eq!(text, answered, "{long}: {answer:?}");
+    }
 }
 
 /// What a stranger registers with is kept as it is given, so it has an end.

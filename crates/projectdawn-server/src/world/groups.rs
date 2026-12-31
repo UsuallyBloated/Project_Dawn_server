@@ -136,16 +136,29 @@ impl GroupManager {
     /// Process an accept. Returns the GroupId the invitee joined +
     /// the full new roster (for fan-out) on success. Returns None if
     /// no pending invite matched.
+    ///
+    /// Whoever has invited somebody, and not been answered, is on the books as
+    /// a group of one, and in no group as far as they know: that is no reason
+    /// to refuse them. Until 2026-12-31 it was, and two players who had invited
+    /// one another could join nobody until they logged out.
     pub fn accept(&mut self, invitee: ClientId, from: ClientId) -> Option<GroupId> {
         let (recorded_inviter, gid) = self.pending_invites.remove(&invitee)?;
         if recorded_inviter != from {
             // Stale or wrong inviter — drop.
             return None;
         }
+        if !self.groups.contains_key(&gid) {
+            return None;
+        }
         // Invitee already in a group? Reject — they need to /leave
         // first. (Could auto-leave but that's a design choice.)
-        if self.member_to_group.contains_key(&invitee) {
-            return None;
+        if let Some(own) = self.group_of(invitee) {
+            if own.members.len() > 1 {
+                return None;
+            }
+            let own = own.id;
+            self.groups.remove(&own);
+            self.member_to_group.remove(&invitee);
         }
         let group = self.groups.get_mut(&gid)?;
         group.members.push(invitee);
@@ -164,7 +177,13 @@ impl GroupManager {
         let gid = self.member_to_group.remove(&member)?;
         self.pending_invites.remove(&member);
         let group = self.groups.get_mut(&gid)?;
+        let place = group.members.iter().position(|&m| m == member);
         group.members.retain(|&m| m != member);
+        // Whoever is next in turn moves up with the list. (Or a leader could
+        // pass them over by putting out somebody listed before them.)
+        if place.is_some_and(|place| place < group.loot_turn) {
+            group.loot_turn -= 1;
+        }
         if group.members.is_empty() || group.members.len() == 1 {
             // Dissolve. Remaining solo member (if any) gets cleared
             // from the lookup map so a future invite makes a new
@@ -198,26 +217,25 @@ impl GroupManager {
         }
     }
 
-    /// Whether the two are in one group, and it takes its loot as it comes.
-    pub fn free_for_all(&self, a: ClientId, b: ClientId) -> bool {
-        self.same_group(a, b)
-            && self
-                .group_of(a)
-                .is_some_and(|group| group.loot_mode == LootMode::FreeForAll)
+    /// Whether `member` is in the group `gid`, and it takes its loot as it
+    /// comes.
+    pub fn free_for_all(&self, gid: GroupId, member: ClientId) -> bool {
+        self.groups.get(&gid).is_some_and(|group| {
+            group.loot_mode == LootMode::FreeForAll && group.members.contains(&member)
+        })
     }
 
-    /// Pick the next Round-Robin loot recipient for a corpse owned by
-    /// `killer`'s group, advancing the turn pointer past them. `eligible`
+    /// Pick the next Round-Robin loot recipient for a corpse of the group
+    /// `gid`, advancing the turn pointer past them. `eligible`
     /// filters candidates (the caller checks online + in range). Returns
-    /// `None` when there is no item-turn restriction — the killer is solo
-    /// / ungrouped, the group is Free-for-all, or nobody is eligible — and
+    /// `None` when there is no item-turn restriction — the group is no more
+    /// or Free-for-all, or nobody is eligible — and
     /// the caller then lets anyone with loot rights take items.
     pub fn next_loot_turn(
         &mut self,
-        killer: ClientId,
+        gid: GroupId,
         eligible: impl Fn(ClientId) -> bool,
     ) -> Option<ClientId> {
-        let gid = *self.member_to_group.get(&killer)?;
         let group = self.groups.get_mut(&gid)?;
         if group.loot_mode != LootMode::RoundRobin {
             return None;
@@ -259,6 +277,9 @@ impl GroupManager {
 mod tests {
     use super::*;
 
+    /// The first group there is.
+    const GID: GroupId = 1;
+
     /// Build group {leader, members...} with the leader as member 0.
     fn grouped(gm: &mut GroupManager, leader: ClientId, members: &[ClientId]) {
         for &m in members {
@@ -272,12 +293,60 @@ mod tests {
         let mut gm = GroupManager::new();
         grouped(&mut gm, 1, &[2, 3]); // {1,2,3}, RR by default
         let seq = [
-            gm.next_loot_turn(1, |_| true),
-            gm.next_loot_turn(1, |_| true),
-            gm.next_loot_turn(1, |_| true),
-            gm.next_loot_turn(1, |_| true),
+            gm.next_loot_turn(GID, |_| true),
+            gm.next_loot_turn(GID, |_| true),
+            gm.next_loot_turn(GID, |_| true),
+            gm.next_loot_turn(GID, |_| true),
         ];
         assert_eq!(seq, [Some(1), Some(2), Some(3), Some(1)]);
+    }
+
+    /// Whoever is next stays next, whoever goes: listed before them, after
+    /// them, or next themselves.
+    #[test]
+    fn nobody_is_passed_over_when_another_leaves() {
+        for (turns, leaver, next) in [
+            (2, 1, 3),
+            (2, 2, 3),
+            (2, 4, 3),
+            (2, 3, 4),
+            (3, 4, 1),
+            (0, 4, 1),
+        ] {
+            let mut gm = GroupManager::new();
+            grouped(&mut gm, 1, &[2, 3, 4]);
+            for _ in 0..turns {
+                gm.next_loot_turn(GID, |_| true);
+            }
+            gm.leave(leaver);
+            let is_next = gm.next_loot_turn(GID, |_| true);
+            assert_eq!(is_next, Some(next), "{turns} turns, and {leaver} leaves");
+        }
+    }
+
+    /// Two who have invited one another can still be a group, and so can one
+    /// nobody answered. Whoever is in a group of two has to leave it first.
+    #[test]
+    fn an_invitation_of_ones_own_is_no_group() {
+        let mut gm = GroupManager::new();
+        gm.record_invite(1, 2);
+        let theirs = gm.record_invite(2, 1);
+        assert_eq!(gm.accept(1, 2), Some(theirs));
+        assert!(gm.same_group(1, 2));
+        assert_eq!(gm.groups.len(), 1, "and there is no other");
+        assert_eq!(gm.accept(2, 1), None, "what one invited two to is no more");
+        assert!(gm.same_group(1, 2), "and nobody has left for it");
+
+        gm.record_invite(3, 2);
+        assert_eq!(gm.accept(2, 3), None);
+        assert!(gm.same_group(1, 2) && !gm.same_group(2, 3));
+
+        // To take up an invitation that is no more costs nobody their own.
+        gm.record_invite(5, 4);
+        gm.record_invite(4, 6);
+        gm.leave(5);
+        assert_eq!(gm.accept(4, 5), None);
+        assert!(gm.accept(6, 4).is_some());
     }
 
     #[test]
@@ -286,11 +355,11 @@ mod tests {
         grouped(&mut gm, 1, &[2]);
         let gid = *gm.member_to_group.get(&1).unwrap();
         gm.groups.get_mut(&gid).unwrap().loot_mode = LootMode::FreeForAll;
-        assert_eq!(gm.next_loot_turn(1, |_| true), None);
+        assert_eq!(gm.next_loot_turn(GID, |_| true), None);
     }
 
     #[test]
-    fn solo_killer_has_no_turn() {
+    fn a_group_that_is_no_more_has_no_turn() {
         let mut gm = GroupManager::new();
         assert_eq!(gm.next_loot_turn(42, |_| true), None);
     }
@@ -301,8 +370,8 @@ mod tests {
         grouped(&mut gm, 1, &[2, 3]); // {1,2,3}
                                       // Only 3 is eligible (e.g. the only one in range); the turn lands
                                       // on 3 and the pointer advances past it.
-        assert_eq!(gm.next_loot_turn(1, |c| c == 3), Some(3));
-        assert_eq!(gm.next_loot_turn(1, |_| true), Some(1));
+        assert_eq!(gm.next_loot_turn(GID, |c| c == 3), Some(3));
+        assert_eq!(gm.next_loot_turn(GID, |_| true), Some(1));
     }
 
     #[test]

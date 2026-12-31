@@ -919,19 +919,23 @@ async fn three_kills_and_the_killer_goes(how: &str, by: [&str; 3]) {
     }
     let mut all = [&mut killer, &mut leader, &mut third];
     pump_all_for(&mut all, Duration::from_millis(400)).await;
+    for seat in all.into_iter().skip(usize::from(how == "quits")) {
+        seat.collect_for(Duration::from_millis(50)).await;
+    }
 
     /// Whether `who` has what is in `bag`, or is told that it is another's turn.
     async fn takes(who: &mut WorldClient, bag: u64) -> bool {
         who.send_loot_all(bag);
         let answer = who
-            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| match m {
-                ServerWorldMsg::EntityDespawn { id } => *id == bag,
-                ServerWorldMsg::LootRejected { .. } => true,
-                _ => false,
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+                matches!(
+                    m,
+                    ServerWorldMsg::CoinsUpdate { .. } | ServerWorldMsg::LootRejected { .. }
+                )
             })
             .await;
         match answer {
-            Some(ServerWorldMsg::EntityDespawn { .. }) => true,
+            Some(ServerWorldMsg::CoinsUpdate { .. }) => true,
             Some(ServerWorldMsg::LootRejected { reason }) => {
                 assert_eq!(reason, "Not your turn to loot.");
                 false
@@ -939,21 +943,96 @@ async fn three_kills_and_the_killer_goes(how: &str, by: [&str; 3]) {
             other => panic!("an answer: {other:?}"),
         }
     }
-    // By turns, and whoever has quit has none.
+    // By turns, in the order they fell and not in the order they are reached
+    // into; and whoever has quit has none.
     let turns = match how {
         "quits" => ["leader", "third", "leader"],
         _ => ["leader", "killer", "third"],
     };
-    for (bag, turn) in bags.into_iter().zip(turns) {
+    for nth in [1, 0, 2] {
+        let (bag, turn) = (bags[nth], turns[nth]);
         let mut seats = vec![("leader", &mut leader), ("third", &mut third)];
         if how != "quits" {
             seats.push(("killer", &mut killer));
         }
         // Everybody else tries first.
         seats.sort_by_key(|(name, _)| *name == turn);
-        for (name, seat) in seats {
-            let theirs = name == turn;
+        for (name, seat) in &mut seats {
+            let theirs = *name == turn;
             assert_eq!(takes(seat, bag).await, theirs, "{how}: {name}, at {turn}'s");
         }
+        // Its coin is split between all whose kill it was and who are there.
+        seats.pop();
+        for (name, seat) in seats {
+            let share = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::CoinsUpdate { .. });
+            let share = seat.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), share);
+            assert!(share.await.is_some(), "{how}: {name}'s share of {turn}'s");
+        }
     }
+}
+
+/// Whoever did most to a creature and has quit the game when it falls has no part in it, and the
+/// kill is theirs who are there. It was the one's who had gone: whoever finished it learned
+/// nothing by it, and stood over a body that was not theirs until it was gone (found by a review,
+/// 2026-12-31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kill_is_theirs_who_are_there() {
+    let h = start_both().await;
+    let (mut most, most_id) = gm_at(&h, "mosta", "Cleric", 20, 0.0, 80.0).await;
+    let (session, stays_id, token) =
+        provision_client(&h.auth_url, "stays", "Stays", "Human", "Warrior").await;
+    master_weapon_skill(&h.db_url, stays_id, "hand_to_hand").await;
+    seed_position(&h.db_url, stays_id, 1.5, 77.5).await;
+    let mut stays = WorldClient::start(token, &session, stays_id).await;
+    const WHOLE: i32 = 31;
+    most.send_dev_spawn("Halved Dummy", 1, WHOLE as f32, 0, 0.0, 0.0);
+    let mob = most
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::EnemySpawn { mob_name, .. } if mob_name == "Halved Dummy")
+        })
+        .await;
+    let Some(ServerWorldMsg::EnemySpawn { id: mob, .. }) = mob else {
+        panic!("something to kill: {mob:?}");
+    };
+    // More than half of it, and gone.
+    let mut dealt = 0;
+    for _ in 0..6 {
+        if dealt * 2 > WHOLE {
+            break;
+        }
+        most.send_cast_spell("Smite", Some(mob));
+        for m in most.collect_for(Duration::from_millis(3_100)).await {
+            if let ServerWorldMsg::Hit {
+                attacker, amount, ..
+            } = m
+            {
+                dealt += i32::from(attacker == most_id as u64) * amount;
+            }
+        }
+        stays.collect_for(Duration::from_millis(50)).await;
+    }
+    assert!(dealt * 2 > WHOLE && dealt < WHOLE, "{dealt} of {WHOLE}");
+    most.send_disconnect();
+    pump_all_for(&mut [&mut most, &mut stays], Duration::from_millis(400)).await;
+
+    let mut heard = Vec::new();
+    for _ in 0..12 {
+        stays.send_attack(mob, "", false, DamageType::Physical);
+        heard.extend(stays.collect_for(Duration::from_millis(1_750)).await);
+        let falls = |m: &ServerWorldMsg| match m {
+            ServerWorldMsg::LootBagSpawn { bag_id, .. } => Some(*bag_id),
+            _ => None,
+        };
+        if let Some(bag) = heard.iter().find_map(falls) {
+            stays.send_loot_all(bag);
+            break;
+        }
+    }
+    heard.extend(stays.collect_for(Duration::from_secs(1)).await);
+    let learned =
+        |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::XpGained { amount, .. } if *amount > 0);
+    let refused = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::LootRejected { .. });
+    let paid = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::CoinsUpdate { .. });
+    let any = |of: &dyn Fn(&ServerWorldMsg) -> bool| heard.iter().any(of);
+    assert!(any(&learned) && !any(&refused) && any(&paid), "{heard:?}");
 }

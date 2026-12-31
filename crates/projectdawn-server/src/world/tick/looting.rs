@@ -21,26 +21,27 @@ const OUT_OF_REACH: &str = "That is gone, or out of your reach.";
 /// into a Round Robin group's kill gives it to the next of them who could take
 /// it now, and moves the group's turn on. `None`: anyone with rights to it.
 ///
-/// It stays theirs while they are in the world, whoever leaves the group, but
-/// for one thing: a leader who sets the group to Free-for-all sets free what
-/// lies there as well. Somebody whose link has dropped cannot take it, and until
-/// 2026-12-31 nobody else could either: it lay there, coin and all, until it was
-/// gone.
+/// The group is the one that made the kill, wherever the killer has gone since.
+/// A turn stays with whoever has it while they are in the world, whoever leaves
+/// the group, but for one thing: a leader who sets the group to Free-for-all
+/// sets free what lies there as well. Somebody whose link has dropped cannot
+/// take it, and until 2026-12-31 nobody else could either: it lay there, coin
+/// and all, until it was gone.
 fn whose_turn(
     bag: &mut LootBag,
     connections: &HashMap<ClientId, PerConnection>,
     group_manager: &mut GroupManager,
 ) -> Option<ClientId> {
-    let killer = bag.owner_killer?;
+    let group = bag.group?;
     let here = |id: &ClientId| {
         connections
             .get(id)
             .is_some_and(|c| c.in_world && c.linkdead_since.is_none() && !c.clean_disconnect)
     };
     if let Some(turn) = bag.assigned_looter.filter(here) {
-        return (!group_manager.free_for_all(killer, turn)).then_some(turn);
+        return (!group_manager.free_for_all(group, turn)).then_some(turn);
     }
-    let next = group_manager.next_loot_turn(killer, |id| {
+    let next = group_manager.next_loot_turn(group, |id| {
         // Never the dead, nor someone who cannot loot (in flight, or aboard a
         // vehicle): the turn would be wasted.
         bag.can_loot(id)
@@ -68,14 +69,12 @@ pub(super) fn settle_turns(
     group_manager: &mut GroupManager,
     leaver: ClientId,
 ) {
+    let Some(group) = group_manager.group_of(leaver).map(|g| g.id) else {
+        return;
+    };
     let mut unclaimed: Vec<&mut LootBag> = loot_bags
         .values_mut()
-        .filter(|bag| {
-            bag.assigned_looter.is_none()
-                && bag
-                    .owner_killer
-                    .is_some_and(|killer| group_manager.same_group(killer, leaver))
-        })
+        .filter(|bag| bag.assigned_looter.is_none() && bag.group == Some(group))
         .collect();
     unclaimed.sort_unstable_by_key(|bag| bag.id);
     for bag in unclaimed {
@@ -570,10 +569,10 @@ pub(super) async fn apply_loot_intents(
             }
             // Coin: credited on the first loot action against the bag,
             // then zeroed. Unified rule (group_loot_and_coin.md): the
-            // looter alone gets it if the group is Free-for-all or the
-            // looter has /autosplit off; otherwise it splits evenly
-            // among online group members within GROUP_SHARE_RANGE
-            // of the corpse, remainder copper to the looter.
+            // looter alone gets it if they have /autosplit off; otherwise it
+            // splits evenly among those whose kill it was (`bag.rights`) who
+            // are within GROUP_SHARE_RANGE of the corpse, remainder copper to
+            // the looter.
             let mut taken = false;
             let mut bags_full = false;
             if bag.coins != protocol::world::Coins::ZERO {
@@ -586,31 +585,27 @@ pub(super) async fn apply_loot_intents(
                     .get(&looter_cid)
                     .map(|c| c.autosplit)
                     .unwrap_or(false);
-                let group = group_manager.group_of(looter_cid);
                 // Coin distribution follows the looter's /autosplit
                 // flag regardless of loot mode (RR vs FFA only governs
-                // item turns): autosplit on → split among the nearby
-                // group; off → the looter keeps it (master-looter case
-                // is FFA + autosplit off). Solo/ungrouped never splits.
-                let do_split = looter_autosplit;
+                // item turns): autosplit on → split among the group that made
+                // the kill, whoever has left it or joined it since (until
+                // 2026-12-31 it went by the group of the moment, and whoever
+                // left it first had all there was); off → the looter keeps it
+                // (master-looter case is FFA + autosplit off).
                 let mut recipients: Vec<ClientId> = Vec::new();
-                if do_split {
-                    if let Some(g) = group {
-                        for &m in &g.members {
-                            if let Some(c) = connections.get(&m) {
-                                // No share for someone nothing can touch
-                                // (in flight, or aboard a vehicle): coin is
-                                // earned where a mob could answer.
-                                if !c.untouchable()
-                                    && c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE
-                                {
-                                    recipients.push(m);
-                                }
-                            }
-                        }
-                    }
+                if looter_autosplit {
+                    // No share for someone nothing can touch (in flight, or
+                    // aboard a vehicle): coin is earned where a mob could
+                    // answer.
+                    let near = |c: &PerConnection| {
+                        c.in_world
+                            && !c.untouchable()
+                            && c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE
+                    };
+                    let shares = bag.rights.iter().copied();
+                    recipients.extend(shares.filter(|id| connections.get(id).is_some_and(near)));
                 }
-                // FFA, autosplit off, or nobody eligible nearby → the
+                // Autosplit off, or nobody eligible nearby → the
                 // looter takes it all (coin is never destroyed).
                 if recipients.is_empty() {
                     recipients.push(looter_cid);
@@ -643,7 +638,7 @@ pub(super) async fn apply_loot_intents(
                     bag_id = intent.bag_id,
                     pot,
                     recipients = recipients.len(),
-                    do_split,
+                    split = looter_autosplit,
                     "coin looted"
                 );
             }
@@ -1141,6 +1136,28 @@ mod tests {
         group.record_invite(5, KILLER);
         assert!(group.accept(KILLER, 5).is_some());
         assert_eq!(turn(&mut bag, &connections, &mut group), Some(2));
+        // Nor is it theirs when whoever's turn it was has gone: the turn goes
+        // on among those they left. (It was looked for in the killer's new
+        // group, where nobody else had rights to it.)
+        connections.get_mut(&3).expect("three").hp = 1.0;
+        connections.get_mut(&2).expect("two").clean_disconnect = true;
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(3));
+        connections.get_mut(&2).expect("two").clean_disconnect = false;
+
+        // But whoever has left a group keeps what was theirs, whatever those
+        // they left set it to: or a leader had only to put them out first.
+        let mut group = GroupManager::new();
+        for id in 2..=4 {
+            group.record_invite(KILLER, id);
+            assert!(group.accept(id, KILLER).is_some());
+        }
+        let mut bag = kill(&group);
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(1));
+        let mut bag = kill(&group);
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(2));
+        group.leave(2);
+        set(&mut group, KILLER, LootMode::FreeForAll);
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(2));
 
         // Nobody's kill is nobody's turn.
         let (name, coins) = ("Sack".to_string(), Default::default());
@@ -1178,6 +1195,8 @@ mod tests {
                 bags.insert(bag.id, bag);
             }
             join(&mut group, 3);
+            group.record_invite(5, 4);
+            assert!(group.accept(4, 5).is_some());
             settle_turns(&mut bags, &connections, &mut group, 4);
             assert!(
                 bags.values().all(|b| b.assigned_looter.is_none()),

@@ -16,6 +16,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// The most connections open at once, whatever the process may have open.
 const MOST_OPEN: usize = 4096;
 
+/// The longest message read, in bytes. An honest one is under a thousand; a
+/// password that is too long is told so far beyond that.
+pub(super) const MOST_IN_A_MESSAGE: usize = 64 * 1024;
+
 /// How long the port waits after a connection could not be taken. It is the
 /// process that has run out of something then, and asking again at once spun a
 /// thread and wrote a line each time round.

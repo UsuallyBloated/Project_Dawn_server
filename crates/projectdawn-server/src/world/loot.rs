@@ -13,7 +13,7 @@
 //! Skeleton" picks up the "Skeleton" table). Unknown mob names roll
 //! the generic fallback table.
 
-use super::groups::GroupManager;
+use super::groups::{GroupId, GroupManager};
 use protocol::world::{Coins, EntityId, LOOT_BAG_ID_BASE};
 use rand::Rng;
 use renet::ClientId;
@@ -69,9 +69,13 @@ pub struct LootBag {
     /// damager). `None` marks a public bag (e.g. a player-dropped item)
     /// that anyone in range may take.
     pub owner_killer: Option<ClientId>,
-    /// Who may take from it: that player and the group they were in when it
-    /// died (`shared_with_the_group`). Empty for a public bag.
-    rights: Vec<ClientId>,
+    /// Who may take from it, and who its coin is split between: that player and
+    /// the group they were in when it died (`shared_with_the_group`). Empty for
+    /// a public bag.
+    pub rights: Vec<ClientId>,
+    /// That group, if there was one: whose turns and loot mode it goes by,
+    /// wherever the killer has gone since.
+    pub group: Option<GroupId>,
     /// Round-robin claim. In a Round Robin group the first loot attempt
     /// assigns this corpse to the next eligible member (advancing the
     /// group's turn); only they may take its items. `None` = unclaimed,
@@ -97,6 +101,7 @@ impl LootBag {
             creature_name,
             owner_killer,
             rights: owner_killer.into_iter().collect(),
+            group: None,
             assigned_looter: None,
             spawned_at: now,
         }
@@ -109,6 +114,7 @@ impl LootBag {
     pub fn shared_with_the_group(mut self, groups: &GroupManager) -> Self {
         if let Some(group) = self.owner_killer.and_then(|k| groups.group_of(k)) {
             self.rights = group.members.clone();
+            self.group = Some(group.id);
         }
         self
     }

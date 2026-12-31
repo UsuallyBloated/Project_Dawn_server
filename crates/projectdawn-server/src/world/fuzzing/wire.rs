@@ -652,6 +652,32 @@ mod tests {
         assert!(honest.netcode.is_connected() && world.server.is_connected(1));
     }
 
+    /// What the library says of a character it says of the first place it has:
+    /// behind an honest login of its own, a second and a third let in with
+    /// another's challenge went unseen, by the world as well, which hears of
+    /// nobody twice. They stayed when the honest one had gone, and nothing
+    /// could put them out (found by the third review, 2026-12-31).
+    #[test]
+    fn no_place_is_had_behind_an_honest_login() {
+        let mut world = World::new();
+        let spare = Knocker::new(100, world.at);
+        let doors: Vec<Knocker> = (0..3).map(|_| Knocker::new(5, world.at)).collect();
+        for door in doors.iter().chain([&spare]) {
+            door.knock(world.at);
+        }
+        world.turn();
+        let recorded = spare.challenge();
+        doors[0].answer(&doors[0].challenge(), world.at);
+        world.turn();
+        assert_eq!(world.transport.places(), [5]);
+        for door in &doors[1..] {
+            door.answer(&recorded, world.at);
+            world.turn();
+            let places = world.transport.places();
+            assert!(places.is_empty(), "{places:?}");
+        }
+    }
+
     /// The characters of one account, each let in by a challenge given to
     /// somebody of another, would be counted as those others', and the account
     /// have as many places as it has characters.
@@ -668,7 +694,7 @@ mod tests {
             door.answer(&other.challenge(), world.at);
         }
         world.turn();
-        let let_in = world.server.clients_id();
+        let let_in = world.transport.places();
         assert!(let_in.is_empty(), "{let_in:?}");
     }
 
@@ -687,18 +713,14 @@ mod tests {
             door.answer(&door.challenge(), world.at);
             world.turn();
         }
-        let held = |world: &World| {
-            let ids = world.server.clients_id();
-            ids.into_iter().filter(|id| *id == 5).count()
-        };
-        assert_eq!(held(&world), 1, "one place is anybody's right");
+        assert_eq!(world.transport.places(), [5], "one is anybody's right");
         assert!(world.transport.user_data(5).is_some());
         // And the ones the other door goes on asking for are not.
         for _ in 0..3 {
             doors[1].knock(world.at);
             world.turn();
         }
-        assert_eq!(held(&world), 1);
+        assert_eq!(world.transport.places(), [5]);
     }
 
     /// A session has so many packets read for each tick gone by, and somebody

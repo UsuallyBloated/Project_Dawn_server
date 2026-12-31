@@ -80,6 +80,25 @@ const PRUNE_AT: usize = 1024;
 /// minute (`say_what_was_left_out`).
 static LEFT_OUT: Mutex<Option<HashMap<Who, u64>>> = Mutex::new(None);
 
+/// Whose each character is, as the world was told when it last logged in.
+static WHOSE: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// Once so many are known they are all forgotten, and each is known again from
+/// its next login.
+const MOST_KNOWN: usize = 4096;
+
+/// `character` is one of `account`'s, and what is written about it is written
+/// about them: an account that went on to its next character every three
+/// seconds had a fresh page each time.
+pub fn belongs_to(character: u64, account: u64) {
+    let mut whose = WHOSE.lock().unwrap_or_else(PoisonError::into_inner);
+    let whose = whose.get_or_insert_with(HashMap::new);
+    if whose.len() >= MOST_KNOWN {
+        whose.clear();
+    }
+    whose.insert(character, account);
+}
+
 /// What one player can have the journal say, whatever they send.
 ///
 /// Nearly every message a client can send ends in a line, a refusal as much as
@@ -89,7 +108,8 @@ static LEFT_OUT: Mutex<Option<HashMap<Who, u64>>> = Mutex::new(None);
 #[derive(Default)]
 pub struct SoManyAPlayer(Mutex<HashMap<Who, Written>>);
 
-/// Whom a line is about. A character and an account may have the same number.
+/// Whom a line is about: the account of the character it names, where that is
+/// known (`belongs_to`). A character and an account may have the same number.
 /// A line that names neither is held to as much by itself, or the next one that
 /// forgets to would be without any limit.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -97,6 +117,17 @@ enum Who {
     Character(u64),
     Account(u64),
     Nobody(Identifier),
+}
+
+impl Who {
+    fn or_whose_they_are(self) -> Self {
+        let Who::Character(id) = self else {
+            return self;
+        };
+        let whose = WHOSE.lock().unwrap_or_else(PoisonError::into_inner);
+        let account = whose.as_ref().and_then(|whose| whose.get(&id));
+        account.map_or(self, |account| Who::Account(*account))
+    }
 }
 
 /// What has been written about one of them.
@@ -147,7 +178,9 @@ impl<S: Subscriber> Layer<S> for SoManyAPlayer {
         let kind = event.metadata().callsite();
         let mut named = Named(None);
         event.record(&mut named);
-        let who = named.0.unwrap_or_else(|| Who::Nobody(kind.clone()));
+        let who = named
+            .0
+            .map_or_else(|| Who::Nobody(kind.clone()), Who::or_whose_they_are);
         let written = self.one_more(&who, kind, Instant::now());
         if !written {
             let mut left_out = LEFT_OUT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -280,6 +313,13 @@ mod tests {
             for _ in 0..1000 {
                 tracing::info!(account_id = 7_000_001i64, "an account so numbered");
             }
+            // Three characters of one account, one after the other.
+            for char_id in [7_000_011u64, 7_000_012, 7_000_013] {
+                belongs_to(char_id, 7_000_010);
+                for _ in 0..1000 {
+                    tracing::info!(char_id, "one of three");
+                }
+            }
             say_what_was_left_out();
         });
         let of = |what: &str| text.lines().filter(|l| l.contains(what)).count();
@@ -288,8 +328,14 @@ mod tests {
         assert_eq!(of("names nobody"), MOST_OF_A_KIND as usize);
         assert_eq!(of("somebody else"), 1);
         assert_eq!(of("so numbered"), MOST_OF_A_KIND as usize);
-        for whose in ["char_id=7000001 ", "account_id=7000001 ", ""] {
-            let line = format!("were left out {whose}lines=970");
+        assert_eq!(of("one of three"), MOST_OF_A_KIND as usize);
+        for (whose, lines) in [
+            ("char_id=7000001 ", 970),
+            ("account_id=7000001 ", 970),
+            ("account_id=7000010 ", 2970),
+            ("", 970),
+        ] {
+            let line = format!("were left out {whose}lines={lines}");
             assert_eq!(of(&line), 1, "{line}: {text}");
         }
     }

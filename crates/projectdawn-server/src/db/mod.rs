@@ -245,10 +245,14 @@ pub async fn touch_session(pool: &SqlitePool, token_hex: &str) -> AuthResult<i64
         return Err(AuthError::Banned(reason.unwrap_or_default()));
     }
 
-    if now - row.get::<DateTime<Utc>, _>("last_seen") >= LAST_SEEN_EVERY {
-        sqlx::query("UPDATE sessions SET last_seen = ?1 WHERE token = ?2")
+    // Written where nobody has written it since it was read: of a hundred that
+    // come at once, one is.
+    let last_seen: DateTime<Utc> = row.get("last_seen");
+    if now - last_seen >= LAST_SEEN_EVERY {
+        sqlx::query("UPDATE sessions SET last_seen = ?1 WHERE token = ?2 AND last_seen = ?3")
             .bind(now)
             .bind(&bytes[..])
+            .bind(last_seen)
             .execute(pool)
             .await?;
     }
@@ -2338,6 +2342,38 @@ mod session_tests {
             .expect("set back");
         touch_session(&pool, &session).await.expect("it is good");
         assert!(last_seen().await > a_minute_ago);
+    }
+
+    /// One of however many come at once writes it: they had all read that it
+    /// was a minute old before the first had written.
+    #[tokio::test]
+    async fn a_hundred_uses_at_once_are_one_write() {
+        let (pool, _tmp) = fresh_pool().await;
+        create_account(&pool, "often", "password123", None)
+            .await
+            .expect("account");
+        let session = log_in(&pool, "often", "password123").await;
+        for sql in [
+            "CREATE TABLE writes (at TEXT)",
+            "CREATE TRIGGER counted AFTER UPDATE OF last_seen ON sessions
+             BEGIN INSERT INTO writes VALUES (NEW.last_seen); END",
+        ] {
+            sqlx::query(sql).execute(&pool).await.expect("to count by");
+        }
+        sqlx::query("UPDATE sessions SET last_seen = ?1")
+            .bind(Utc::now() - Duration::minutes(1))
+            .execute(&pool)
+            .await
+            .expect("a minute ago");
+        let uses = (0..100).map(|_| touch_session(&pool, &session));
+        for used in futures_util::future::join_all(uses).await {
+            used.expect("it is good");
+        }
+        let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM writes")
+            .fetch_one(&pool)
+            .await
+            .expect("how many");
+        assert_eq!(writes, 1 + 1, "the minute ago, and one of a hundred");
     }
 
     /// An account's sessions that have run out go when it begins another, and

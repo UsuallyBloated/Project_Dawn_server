@@ -4,12 +4,6 @@
 
 use super::*;
 
-/// How many DropItem intents one player may have applied per tick. Each
-/// dropper's drops are saved in one commit per tick; the cap bounds what a
-/// forged burst can make that commit (and the bag fan) carry. An honest
-/// client drops one stack per click, far below it.
-pub(super) const MAX_DROPS_PER_TICK: u32 = 4;
-
 /// Tell one client the true contents of the two slots a failed `MoveItem`
 /// named, so a client whose view has drifted can correct itself.
 ///
@@ -326,11 +320,11 @@ pub(super) async fn apply_drops(
     //      lying on the ground, never copy it.
     //
     //      Three passes so the save costs one commit per dropper per tick,
-    //      not one per intent (a forged burst of drops would otherwise run
-    //      a commit each inside the tick): remove in memory, at most
-    //      MAX_DROPS_PER_TICK per dropper; save each dropper once, undoing
-    //      all of their drops if it fails; then tell the client and spawn
-    //      the bags for the drops that were saved.
+    //      not one per intent: remove in memory; save each dropper once,
+    //      undoing all of their drops if it fails; then tell the client and
+    //      spawn the bags for the drops that were saved. How many drops of
+    //      one player come into a tick is `budgets::BOOKS_PER_TICK`, and the
+    //      rest of a burst waits for the ticks after it.
     if !drop_item_intents.is_empty() {
         struct DoneDrop {
             owner_cid: ClientId,
@@ -342,7 +336,6 @@ pub(super) async fn apply_drops(
         }
         let mut before: HashMap<ClientId, (inventory::PlayerInventory, bool, usize)> =
             HashMap::new();
-        let mut drops_seen: HashMap<ClientId, u32> = HashMap::new();
         let mut done: Vec<DoneDrop> = Vec::new();
         for intent in drop_item_intents.drain(..) {
             let owner_cid = intent.owner as ClientId;
@@ -368,13 +361,6 @@ pub(super) async fn apply_drops(
             {
                 tracing::info!(char_id = intent.owner, "DropItem refused — NO DROP");
                 handlers::send_refusal(&mut *server, owner_cid, items::NO_DROP_REFUSAL);
-                continue;
-            }
-            // An honest client drops one stack per click; anything past
-            // the cap in one tick is a flood and is ignored.
-            let seen = drops_seen.entry(owner_cid).or_insert(0);
-            *seen += 1;
-            if *seen > MAX_DROPS_PER_TICK {
                 continue;
             }
             // Snapshot once per dropper, before their first removal this

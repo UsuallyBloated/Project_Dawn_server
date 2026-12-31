@@ -534,8 +534,7 @@ pub fn mint_connect_token(
     //   [0..8]  account_id (LE u64)
     //   [8]     is_gm (0 / 1)
     //   [9..]   zeros (future: premium flag, group hint, etc.)
-    // Keep the world-side `parse_*_from_user_data` helpers in tick/session.rs in step
-    // with this layout.
+    // `account_in` and `gm_in`, below, read it.
     let mut user_data = [0u8; 256];
     user_data[..8].copy_from_slice(&account_id.to_le_bytes());
     user_data[8] = is_gm as u8;
@@ -557,6 +556,18 @@ pub fn mint_connect_token(
         .write(&mut bytes)
         .context("ConnectToken::write failed")?;
     Ok((bytes, expires_at_unix))
+}
+
+/// The account a connect token was made for (`mint_connect_token`).
+fn account_in(user_data: &[u8; 256]) -> i64 {
+    let mut account = [0u8; 8];
+    account.copy_from_slice(&user_data[..8]);
+    i64::from_le_bytes(account)
+}
+
+/// Whether it was a GM's when the token was made.
+fn gm_in(user_data: &[u8; 256]) -> bool {
+    user_data[8] != 0
 }
 
 /// Production entry — binds from `cfg.world_bind` and runs the tick loop

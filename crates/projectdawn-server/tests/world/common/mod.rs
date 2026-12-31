@@ -1811,8 +1811,13 @@ pub async fn walk_until_within_for(
 }
 
 pub fn tick_one(client: &mut RenetClient, transport: &mut NetcodeClientTransport) {
-    client.update(TICK_DT);
-    if let Err(e) = transport.update(TICK_DT, client) {
+    look(client, transport, TICK_DT);
+}
+
+/// What has come in is read and what there is to say goes out, `since` after the last time.
+pub fn look(client: &mut RenetClient, transport: &mut NetcodeClientTransport, since: Duration) {
+    client.update(since);
+    if let Err(e) = transport.update(since, client) {
         eprintln!("client transport update: {e}");
     }
     if let Err(e) = transport.send_packets(client) {
@@ -1825,6 +1830,9 @@ pub fn send_msg(client: &mut RenetClient, channel: u8, msg: &ClientWorldMsg) {
     client.send_message(channel, bytes);
 }
 
+/// The server's own channels, but that a test's client holds a megabyte it has
+/// not read yet, where the game holds what the server's channel does: the game
+/// reads everything that has come in every frame, and a test when it looks.
 pub fn connection_config_matching_server() -> ConnectionConfig {
     use renet::{ChannelConfig, SendType};
     let chans = vec![
@@ -1841,9 +1849,13 @@ pub fn connection_config_matching_server() -> ConnectionConfig {
             send_type: SendType::Unreliable,
         },
     ];
+    let mut heard = chans.clone();
+    for channel in &mut heard {
+        channel.max_memory_usage_bytes = 1024 * 1024;
+    }
     ConnectionConfig {
         available_bytes_per_tick: 60_000,
-        server_channels_config: chans.clone(),
+        server_channels_config: heard,
         client_channels_config: chans,
     }
 }
@@ -1892,6 +1904,25 @@ pub async fn gm_world_token(
 /// Request a FRESH world ConnectToken for an existing session + char. Used when
 /// account state changed after the initial `provision_client` (e.g. `is_gm` was
 /// flipped), so the new token reflects it â€” the flag is packed at mint time.
+/// One more character, a Human Warrior, for the account whose session this is.
+pub async fn one_more_character(auth_url: &str, session_token_hex: &str, name: &str) -> i64 {
+    let (mut ws, _) = tokio_tungstenite::connect_async(auth_url)
+        .await
+        .expect("auth ws connect");
+    let resp = rpc(
+        &mut ws,
+        serde_json::json!({
+            "type": "CharCreate",
+            "session_token": session_token_hex,
+            "name": name,
+            "race": "Human",
+            "class": "Warrior",
+        }),
+    )
+    .await;
+    resp["char_id"].as_i64().expect("a character")
+}
+
 pub async fn request_world_token(auth_url: &str, session_token_hex: &str, char_id: i64) -> Vec<u8> {
     let (mut ws, _) = tokio_tungstenite::connect_async(auth_url)
         .await
@@ -2641,6 +2672,11 @@ pub fn last_standing(msgs: &[ServerWorldMsg], faction_id: &str) -> Option<(f32, 
         .filter(|(id, _, _)| id == faction_id)
         .map(|(_, s, l)| (s, l))
         .next_back()
+}
+
+/// Whether `m` is this line of chat, to the letter.
+pub fn is_line(m: &ServerWorldMsg, line: &str) -> bool {
+    matches!(m, ServerWorldMsg::ChatMessage { text, .. } if text == line)
 }
 
 pub fn system_lines(msgs: &[ServerWorldMsg]) -> Vec<String> {

@@ -42,7 +42,7 @@ pub use vehicles::{vehicle_voyage, VoyageReport};
 // Its sockets and sessions are its own, and never the deployed server's: one
 // that cannot be made ends the run.
 #[allow(clippy::expect_used)]
-mod wire;
+pub(in crate::world) mod wire;
 pub use wire::{wire, WireReport};
 #[cfg(test)]
 mod zone_chases;

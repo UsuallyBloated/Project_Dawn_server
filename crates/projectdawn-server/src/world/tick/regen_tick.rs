@@ -148,13 +148,7 @@ pub(super) fn run_regen(world: &mut WorldState, q: &mut Intents, now: Instant, d
     // something (the say channel's reach), never to the eater.
     for (eater_cid, text) in eat_emotes.drain(..) {
         let recipients = say_recipients(eater_cid, connections);
-        handlers::fan_out_chat_message(
-            &mut *server,
-            &recipients,
-            "",
-            protocol::world::ChatChannel::System,
-            &text,
-        );
+        handlers::fan_out_emote(&mut *server, &recipients, &text);
     }
     if !regen_fanouts.is_empty() {
         let recipients: Vec<ClientId> = connections

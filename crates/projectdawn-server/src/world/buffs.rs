@@ -691,16 +691,18 @@ pub fn undo_stat_deltas(
     }
 }
 
+/// What a buff that never runs out (Lich Form) is told as having left: the
+/// client's HUD takes anything above the typical buff cap for "permanent".
+pub const FOR_GOOD_SECS: f32 = 999_999.0;
+
 /// Snapshot the active buffs for BuffSnapshot fan-out. Returns Vec of
-/// `(name, remaining_seconds)`. Infinite-duration buffs (Lich Form)
-/// surface as a large sentinel (999999.0); the client's HUD treats
-/// anything above the typical buff cap as "permanent" visually.
+/// `(name, remaining_seconds)`.
 pub fn snapshot_pairs(buffs: &[ActiveBuff]) -> Vec<(String, f32)> {
     buffs
         .iter()
         .map(|b| {
             let dur = if b.remaining.is_infinite() {
-                999999.0
+                FOR_GOOD_SECS
             } else {
                 b.remaining
             };

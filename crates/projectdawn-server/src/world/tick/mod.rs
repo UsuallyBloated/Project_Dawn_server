@@ -62,6 +62,7 @@ mod movement;
 mod pet_commands;
 mod pose_relay;
 mod position_fan;
+mod pvp;
 mod quest_steps;
 mod regen_tick;
 mod session;
@@ -83,7 +84,7 @@ use cast_rules::{
     cast_resolution_lost, cast_target_refusal, refund_spell_cost, refuse_cast, roll_cast_interrupt,
     song_pulse, stop_song, tell_interrupt_charge, InterruptOutcome, ResolvedTarget,
 };
-use fanout::{despawn_recipients, fan_entity_cell_crossing, say_recipients, show_bag};
+use fanout::{despawn_recipients, fan_entity_cell_crossing, say_recipients, show_bag, show_bag_to};
 use kills::{
     apply_spell_damage_to_enemy, award_kill, clear_player_dots_from, kill_enemy, kill_pays,
     wipe_hate, FactionKill,
@@ -91,6 +92,7 @@ use kills::{
 use pet_life::{
     charm_mob, despawn_owned_pets, pet_owner_cid, return_charmed_mob, summon_scaled_pet,
 };
+pub(in crate::world) use pvp::PVP_OFF_AFTER;
 use session::{shut_down_world, PENDING_SAVE_GIVE_UP, PENDING_SAVE_RETRY};
 use spell_buffs::{
     apply_buff, apply_mp_regen_exclusive, apply_pet_spell_buffs, apply_player_spell_buffs,
@@ -444,7 +446,7 @@ pub async fn run(
         //    line, a kick) was never resent; invisible on a lossless tailnet,
         //    not on the internet.
         world.server.update(TICK_DT);
-        if let Err(e) = transport.update(TICK_DT, &mut world.server) {
+        if let Err(e) = transport.update(&mut world.server) {
             tracing::warn!(error = %e, "transport update error");
         }
 
@@ -452,6 +454,8 @@ pub async fn run(
 
         intake::drain_messages(&mut world, &mut q, now);
         session::drop_panicked(&mut world, &mut q, now);
+
+        pvp::turn_pvp_off(&mut world, now);
 
         session::flush_gm_audit(&mut world, &mut q, now).await;
 
@@ -551,6 +555,8 @@ pub async fn run(
         position_fan::fan_out_positions(&mut world, &mut q, now, &in_world_recipients_now);
 
         upkeep::run_upkeep(&mut world, &mut q, now, &in_world_recipients_now).await;
+
+        fanout::show_again(&mut world, now);
 
         // 8. Push outbound packets to the network.
         transport.send_packets(&mut world.server);

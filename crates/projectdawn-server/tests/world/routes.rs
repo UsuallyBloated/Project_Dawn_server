@@ -171,6 +171,9 @@ struct Seen {
     began: Instant,
     beat: Instant,
     own: Vec3,
+    /// How often the server has said where the walker is: once in each of its
+    /// ticks.
+    words: u32,
     creature_at: Vec<(Duration, Vec3)>,
     heard: Vec<(Duration, ServerWorldMsg)>,
 }
@@ -178,11 +181,31 @@ struct Seen {
 impl Seen {
     /// One tick of the client: what it sent goes out, what came in is kept.
     async fn tick(&mut self, c: &mut WorldClient) {
+        self.look(c, world::TICK_DT);
+        next_tick().await;
+    }
+
+    /// Until the server's next word on where the walker is. What is sent
+    /// straight after it is carried out in the very next of the server's ticks,
+    /// and the word after that says what came of it.
+    async fn word(&mut self, c: &mut WorldClient) {
+        let (before, since) = (self.words, Duration::from_millis(2));
+        for _ in 0..500 {
+            self.look(c, since);
+            if self.words > before {
+                return;
+            }
+            tokio::time::sleep(since).await;
+        }
+        panic!("no word from the server in a second");
+    }
+
+    fn look(&mut self, c: &mut WorldClient, since: Duration) {
         if self.beat.elapsed() >= Duration::from_secs(2) {
             c.send_heartbeat();
             self.beat = Instant::now();
         }
-        tick_one(&mut c.client, &mut c.transport);
+        look(&mut c.client, &mut c.transport, since);
         let t = self.began.elapsed();
         while let Some(bytes) = c.client.receive_message(CHANNEL_POSITION) {
             if let Ok((ServerWorldMsg::Position { id, pos, .. }, _)) =
@@ -190,6 +213,7 @@ impl Seen {
             {
                 if id == self.me {
                     self.own = pos;
+                    self.words += 1;
                 } else if id == self.creature {
                     self.creature_at.push((t, pos));
                 }
@@ -202,7 +226,6 @@ impl Seen {
                 self.heard.push((t, msg));
             }
         }
-        next_tick().await;
     }
 
     /// Whether a door stands open, by the last word on it (every door is shut
@@ -224,10 +247,12 @@ impl Seen {
     }
 }
 
-/// Walk to (x, z) on the server's own word and stop there: a Move a tick aimed
-/// from where the server last put the walker, no longer than what is left, and
-/// a halt once it is there (so no step runs on past the place, and a step the
-/// server took twice while the client slept is taken back by the next).
+/// Walk to (x, z) on the server's own word and stop there: a Move for each of
+/// its ticks, aimed from where it last put the walker and no longer than what
+/// is left, and a halt once it is there. In step with the server and not with a
+/// clock of the client's own: as the two fell, a Move was carried out for one
+/// tick, for two or for none, and the walker went to and fro and was twice as
+/// long on the way.
 async fn walk_to(c: &mut WorldClient, seq: &mut u32, seen: &mut Seen, x: f32, z: f32) {
     let step = world::RUN_SPEED * 0.05;
     let still = Vec3 {
@@ -251,12 +276,12 @@ async fn walk_to(c: &mut WorldClient, seq: &mut u32, seen: &mut Seen, x: f32, z:
             },
         );
         *seq += 1;
-        seen.tick(c).await;
+        seen.word(c).await;
         if dist <= step {
             // The last of it: halted, and looked at again.
             c.send_move(*seq, still);
             *seq += 1;
-            seen.tick(c).await;
+            seen.word(c).await;
         }
     }
     panic!(
@@ -391,6 +416,7 @@ async fn a_gnoll_follows_into_a_house_up_its_stair_and_through_a_shut_door() {
         began: Instant::now(),
         beat: Instant::now(),
         own: stood,
+        words: 0,
         creature_at: Vec::new(),
         heard: Vec::new(),
     };

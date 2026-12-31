@@ -1297,10 +1297,11 @@ async fn a_burst_of_vehicle_requests_is_one_and_a_refused_summon_waits() {
         "a place was looked for once: {:?}",
         system_lines(&msgs)
     );
-    // (Six sent together reach the server in one tick, or two.)
+    // (Six sent together are carried out two a tick, `budgets::BOOKS_PER_TICK`,
+    // and each two are one request: three ticks, or four where they came in two.)
     assert!(
-        count(&msgs, WAIT) <= 1,
-        "the rest were answered: {:?}",
+        (2..=3).contains(&count(&msgs, WAIT)),
+        "each tick's are one: {:?}",
         system_lines(&msgs)
     );
 

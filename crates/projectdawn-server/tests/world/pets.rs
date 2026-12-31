@@ -1140,66 +1140,110 @@ async fn a_pet_and_a_consider_reach_no_further_than_their_owner_sees() {
     );
 }
 
-/// A pet sent at a player stops when either of the two turns /pvp off. What it could be sent
-/// at was asked when the order was given and never again: until 2026-12-31 it went on until its
-/// target was dead, who could not strike back, and found them again when they logged in.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A pet that is after a player, or after their pet, stops when either of the two owners turns
+/// /pvp off, once it is off. What it could be sent at was asked when the order was given and
+/// never again: until 2026-12-31 it went on until its target was dead, who could not strike
+/// back, and found them again when they logged in. And one that goes unasked at what its owner
+/// struck is not sent there again in the next tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pet_leaves_a_player_alone_when_either_side_turns_pvp_off() {
-    use crate::vehicles::until_says;
+    tokio::join!(
+        a_pet_called_off("the prey", "them"),
+        a_pet_called_off("the owner", "them"),
+        a_pet_called_off("the prey", "their pet"),
+    );
+}
+
+/// A warder is sent at `after`, the prey ("them") or the prey's own warder, and then the one of
+/// the two that `turns_off` names turns /pvp off.
+async fn a_pet_called_off(turns_off: &str, after: &str) {
     let h = start_both().await;
     let (o_session, owner_id, o_token) =
         provision_client(&h.auth_url, "sender", "Sender", "Human", "Beast Master").await;
     let (p_session, prey_id, p_token) =
-        provision_client(&h.auth_url, "prey", "Preyed", "Human", "Warrior").await;
-    // Enough of it to be bitten for a while.
+        provision_client(&h.auth_url, "prey", "Preyed", "Human", "Beast Master").await;
+    // Enough of it, and of its warder, to be bitten for a while.
     set_char_level(&h.db_url, prey_id, 30).await;
+    set_char_appetite(&h.db_url, prey_id, 14_400.0, 14_400.0, Some(99_999.0)).await;
     set_char_pos(&h.db_url, owner_id, 0.0, 80.0).await;
-    set_char_pos(&h.db_url, prey_id, 4.0, 80.0).await;
+    set_char_pos(&h.db_url, prey_id, 3.0, 80.0).await;
     let mut prey = WorldClient::start(p_token, &p_session, prey_id).await;
     let mut owner = WorldClient::start(o_token, &o_session, owner_id).await;
-    let warder = owner
-        .wait_for(
-            CHANNEL_SYSTEM,
-            Duration::from_secs(5),
-            |m| matches!(m, ServerWorldMsg::PetSpawn { owner, .. } if *owner == owner_id as u64),
-        )
-        .await;
-    let Some(ServerWorldMsg::PetSpawn { id: warder, .. }) = warder else {
-        panic!("a Beast Master has a warder: {warder:?}");
+    let mut warders = std::collections::HashMap::new();
+    while warders.len() < 2 {
+        let spawn = prey
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(5), |m| {
+                matches!(m, ServerWorldMsg::PetSpawn { .. })
+            })
+            .await;
+        let Some(ServerWorldMsg::PetSpawn { id, owner, pos, .. }) = spawn else {
+            panic!("each of the two has a warder: {warders:?}");
+        };
+        warders.insert(owner as i64, (id, pos));
+    }
+    let ((warder, _), (theirs, it_stands)) = (warders[&owner_id], warders[&prey_id]);
+    let at = if after == "them" {
+        prey_id as u64
+    } else {
+        theirs
     };
     let bitten = |m: &ServerWorldMsg| {
         matches!(m, ServerWorldMsg::Hit { attacker, target, .. }
             | ServerWorldMsg::Miss { attacker, target }
-            if *attacker == warder && *target == prey_id as u64)
+            if *attacker == warder && *target == at)
     };
-    for off_first in ["the prey", "the owner"] {
-        for c in [&mut owner, &mut prey] {
-            c.send_pvp_toggle(true);
-            until_says(c, "PvP override: on").await;
-        }
-        owner.send_pet_command(protocol::world::pet_command::ATTACK, Some(prey_id as u64));
-        let bite = wait_on_a_pumping_b(&mut prey, &mut owner, Duration::from_secs(8), bitten).await;
-        assert!(bite.is_some(), "the warder goes at the prey");
-
-        let c = if off_first == "the prey" {
-            &mut prey
-        } else {
-            &mut owner
+    owner.send_pvp_toggle(true);
+    prey.send_pvp_toggle(true);
+    pump_both_for(&mut owner, &mut prey, Duration::from_millis(300)).await;
+    if after == "them" {
+        owner.send_pet_command(protocol::world::pet_command::ATTACK, Some(at));
+    } else {
+        let from = Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 80.0,
         };
-        c.send_pvp_toggle(false);
-        until_says(c, "PvP override: off").await;
-        // A warder strikes every two seconds or so: three times that, and none.
-        let still =
-            wait_on_a_pumping_b(&mut prey, &mut owner, Duration::from_secs(6), bitten).await;
-        assert!(
-            still.is_none(),
-            "{off_first} turned it off, and was bitten: {still:?}"
-        );
-        for c in [&mut owner, &mut prey] {
-            c.send_pvp_toggle(false);
-            until_says(c, "PvP override: off").await;
-        }
+        walk_until_within(&mut owner, &mut 1, owner_id, from, it_stands, 1.5).await;
+        owner.send_attack(at, "", false, DamageType::Physical);
     }
+    let bite = wait_on_a_pumping_b(&mut prey, &mut owner, Duration::from_secs(8), bitten).await;
+    assert!(bite.is_some(), "the warder goes at {after}");
+
+    let (turns, waits) = if turns_off == "the owner" {
+        (&mut owner, &mut prey)
+    } else {
+        (&mut prey, &mut owner)
+    };
+    turns.send_pvp_toggle(false);
+    // Struck once more while it is still on, or the blow would be too long ago by
+    // then for the warder to go by.
+    pump_both_for(turns, waits, Duration::from_secs(6)).await;
+    if after != "them" {
+        waits.send_attack(at, "", false, DamageType::Physical);
+    }
+    let off = |m: &ServerWorldMsg| is_line(m, "PvP override: off");
+    let told = wait_on_a_pumping_b(turns, waits, Duration::from_secs(7), off).await;
+    assert!(told.is_some(), "{turns_off} is told when it is off");
+    // What came to the prey until now, or is on its way, is of before.
+    pump_both_for(&mut owner, &mut prey, Duration::from_millis(200)).await;
+    while prey.client.receive_message(CHANNEL_SYSTEM).is_some() {}
+    // A warder strikes every two seconds or so: three times that, and none. It is
+    // called off once, and not given its target back to be called off again in every
+    // tick.
+    let called_off = std::cell::Cell::new(0);
+    let watch = |m: &ServerWorldMsg| {
+        if matches!(m, ServerWorldMsg::EntityTarget { id, target: None } if *id == warder) {
+            called_off.set(called_off.get() + 1);
+        }
+        bitten(m)
+    };
+    let still = wait_on_a_pumping_b(&mut prey, &mut owner, Duration::from_secs(6), watch).await;
+    assert!(
+        still.is_none(),
+        "{turns_off} turned it off, and it went on at {after}: {still:?}"
+    );
+    let times = called_off.get();
+    assert!(times < 5, "{turns_off}, {after}: called off {times} times");
 }
 
 /// A relog is no healing for a warder. Nothing but a spell heals a pet, and every login

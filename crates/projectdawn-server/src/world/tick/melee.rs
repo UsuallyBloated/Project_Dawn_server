@@ -120,6 +120,16 @@ fn swing_at_nothing(
     }
 }
 
+/// One more swing of this client's refused: how many of them the journal's line
+/// speaks for, where one is due.
+fn refused_again(
+    connections: &mut HashMap<ClientId, PerConnection>,
+    attacker: ClientId,
+    now: Instant,
+) -> Option<u32> {
+    connections.get_mut(&attacker)?.swings_refused.one_more(now)
+}
+
 /// How far a swing or a shot reaches: a ranged weapon's own range (it carries
 /// its headroom), else the target's melee envelope with the tolerance, and
 /// never less than the client lets a swing start from. (Until 2026-12-31 a
@@ -132,6 +142,15 @@ fn attack_reach(ranged: bool, melee_reach: f32) -> f32 {
     } else {
         (melee_reach * ATTACK_RANGE_TOLERANCE).max(PLAYER_MELEE_REACH + SWING_SLACK_M)
     }
+}
+
+/// Whether a blow at something `away` metres off lands only if it is seen from
+/// where the attacker stands: a shot, and a swing from further off than the
+/// target's own melee envelope. Nothing stands between two bodies closer than
+/// that; a floor can stand between two a little further apart, since the
+/// town's storeys are 2.8 m from one another.
+fn has_to_see(ranged: bool, melee_reach: f32, away: f32) -> bool {
+    ranged || away > melee_reach * ATTACK_RANGE_TOLERANCE
 }
 
 pub(super) fn apply_active_skills(
@@ -252,10 +271,13 @@ pub(super) fn apply_active_skills(
                 } else {
                     match enemies.get(&target_id) {
                         Some(e) if e.is_alive() => {
-                            let allowed = attack_reach(ranged, e.melee_range());
-                            if e.pos.distance_to(user_pos) > allowed {
+                            let reach = e.melee_range();
+                            let away = e.pos.distance_to(user_pos);
+                            if away > attack_reach(ranged, reach) {
                                 Err(NOT_HERE)
-                            } else if ranged && !terrain.can_see(user_pos, e.pos) {
+                            } else if has_to_see(ranged, reach, away)
+                                && !terrain.can_see(user_pos, e.pos)
+                            {
                                 Err(cast_rules::CANNOT_SEE_TARGET)
                             } else {
                                 match e.owner {
@@ -522,12 +544,16 @@ pub(super) fn apply_attacks(
                     &attacker_conn.equipped_weapon_path(false),
                     &server_weapon_path,
                 ) {
-                    tracing::info!(
-                        attacker = intent.attacker,
-                        class = %attacker_conn.class,
-                        level = attacker_conn.level,
-                        "Attack rejected — off-hand swing {why}"
-                    );
+                    let (class, level) = (attacker_conn.class.clone(), attacker_conn.level);
+                    if let Some(times) = refused_again(connections, attacker_cid, now) {
+                        tracing::info!(
+                            attacker = intent.attacker,
+                            %class,
+                            level,
+                            times,
+                            "Attack rejected — off-hand swing {why}"
+                        );
+                    }
                     continue;
                 }
             }
@@ -563,14 +589,17 @@ pub(super) fn apply_attacks(
             if intent.skill.is_none()
                 && swing_too_fast(attacker_conn.last_swing_at[hand], now, min_interval)
             {
-                tracing::info!(
-                    attacker = intent.attacker,
-                    is_offhand = intent.is_offhand,
-                    weapon_delay = base_delay,
-                    haste,
-                    min_interval,
-                    "Attack rejected — swing-rate limit (too fast)"
-                );
+                if let Some(times) = refused_again(connections, attacker_cid, now) {
+                    tracing::info!(
+                        attacker = intent.attacker,
+                        is_offhand = intent.is_offhand,
+                        weapon_delay = base_delay,
+                        haste,
+                        min_interval,
+                        times,
+                        "Attack rejected — swing-rate limit (too fast)"
+                    );
+                }
                 continue;
             }
             // Track 6 sub-task 2: server computes the damage roll.
@@ -1124,14 +1153,18 @@ pub(super) fn apply_attacks(
                 continue;
             }
             // A bow needs sight of its target (the height model, 3.8): an
-            // arrow over a crest is the nuke's exploit with a string. It
-            // misses as a shot out of reach does.
-            if ranged && !terrain.can_see(attacker_pos, entity.pos) {
+            // arrow over a crest is the nuke's exploit with a string. So does
+            // a swing at the end of its reach (`has_to_see`). It misses as one
+            // out of reach does.
+            let away = entity.pos.distance_to(attacker_pos);
+            if has_to_see(ranged, entity.melee_range(), away)
+                && !terrain.can_see(attacker_pos, entity.pos)
+            {
                 tracing::debug!(
                     attacker = intent.attacker,
                     target = intent.target_id,
                     weapon = %server_weapon_path,
-                    "ranged attack with no sight of the target, fanning Miss"
+                    "attack with no sight of the target, fanning Miss"
                 );
                 handlers::fan_out_miss(
                     &mut *server,

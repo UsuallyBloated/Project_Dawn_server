@@ -3,6 +3,7 @@
 //! the fan-outs every peer receives.
 
 use crate::common::*;
+use std::collections::HashMap;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_clients_see_each_other() {
@@ -602,6 +603,31 @@ async fn aoi_far_apart_clients_dont_see_each_other() {
         spawn_a_at_b.is_none(),
         "B at cell (2,0) must NOT receive EntitySpawn for A at cell (0,0)"
     );
+
+    // Nor is either told where the other is, as each is, in every tick, of
+    // themselves.
+    for (c, own, other) in [
+        (&mut a, a_char_id as u64, b_char_id as u64),
+        (&mut b, b_char_id as u64, a_char_id as u64),
+    ] {
+        c.drain_positions();
+        let mut told: HashMap<u64, u32> = HashMap::new();
+        for _ in 0..12 {
+            next_tick().await;
+            tick_one(&mut c.client, &mut c.transport);
+            while let Some(bytes) = c.client.receive_message(CHANNEL_POSITION) {
+                if let Ok((ServerWorldMsg::Position { id, .. }, _)) =
+                    bincode::serde::decode_from_slice::<ServerWorldMsg, _>(&bytes, bincode_cfg())
+                {
+                    *told.entry(id).or_default() += 1;
+                }
+            }
+        }
+        assert!(
+            told.get(&own).is_some_and(|times| *times >= 6) && !told.contains_key(&other),
+            "{own} was told of {told:?}"
+        );
+    }
 }
 
 /// Track 7 AOI â€” approaching client triggers mutual EntitySpawn on cell

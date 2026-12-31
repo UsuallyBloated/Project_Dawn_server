@@ -3,6 +3,7 @@
 //! after it.
 
 use super::*;
+use crate::world::budgets::{IntentClass, BOOKS_PER_TICK};
 use protocol::world::ClientWorldMsg;
 use std::collections::VecDeque;
 
@@ -67,6 +68,11 @@ const MOVES_PER_TICK: usize = 16;
 /// The library keeps 64 KiB for each client and disconnects one that sends
 /// past that, so a flood ends with the one who sends it.
 ///
+/// Of what is written in the database, `BOOKS_PER_TICK`. The next one has to be
+/// read to be known for one, so it is kept with the connection
+/// (`PerConnection::waiting`) and is the first of the next tick, and nothing
+/// behind it is read before it.
+///
 /// Moves come on a channel of their own that loses what it has no room for,
 /// so all of them are taken off it, and nothing else is: a client that puts
 /// anything but a Move there is not the game, and would have found a way
@@ -78,12 +84,29 @@ fn receive_batch(
     now: Instant,
 ) -> Vec<ClientWorldMsg> {
     let mut msgs = Vec::new();
+    let mut books = 0;
     for _ in 0..conn.allowance.due(now) {
-        let Some(bytes) = server.receive_message(client_id, CHANNEL_SYSTEM) else {
-            break;
+        let msg = match conn.waiting.take() {
+            Some(msg) => msg,
+            None => {
+                let Some(bytes) = server.receive_message(client_id, CHANNEL_SYSTEM) else {
+                    break;
+                };
+                conn.allowance.read_one();
+                let Some(msg) = handlers::decode_client(&bytes, client_id) else {
+                    continue;
+                };
+                msg
+            }
         };
-        conn.allowance.read_one();
-        msgs.extend(handlers::decode_client(&bytes, client_id));
+        if handlers::intent_class(&msg) == Some(IntentClass::Books) {
+            if books == BOOKS_PER_TICK {
+                conn.waiting = Some(msg);
+                break;
+            }
+            books += 1;
+        }
+        msgs.push(msg);
     }
     let mut moves = VecDeque::with_capacity(MOVES_PER_TICK);
     while let Some(bytes) = server.receive_message(client_id, CHANNEL_POSITION) {
@@ -661,7 +684,7 @@ fn route_outcome(
             resurrect_accept_intents.push((responder, corpse_id, accept));
         }
         Outcome::BindIntent { char_id, zone, pos } => {
-            bind_intents.push((char_id, zone, pos));
+            bind_intents.insert(char_id, (zone, pos));
         }
         Outcome::RespawnTeleport { pos } => {
             // Snap the client to the bind point. Without this the
@@ -723,7 +746,7 @@ fn route_outcome(
             gems,
             seeded,
         } => {
-            spell_gem_saves.push((char_id, gems, seeded));
+            spell_gem_saves.insert(char_id, (gems, seeded));
         }
         Outcome::CompleteQuestIntent {
             responder,
@@ -902,7 +925,6 @@ mod tests {
         for i in 0..SAID {
             client.send_message(CHANNEL_SYSTEM, encode(&say(&i.to_string())));
         }
-        client.send_message(CHANNEL_POSITION, encode(&say("by the other door")));
         for sequence in 0..MOVED {
             let step = ClientWorldMsg::Move {
                 sequence,
@@ -918,6 +940,8 @@ mod tests {
             };
             client.send_message(CHANNEL_POSITION, encode(&step));
         }
+        // Last, or the newest Moves would push it out by themselves.
+        client.send_message(CHANNEL_POSITION, encode(&say("by the other door")));
         server
             .process_local_client(CLIENT, &mut client)
             .expect("the client");
@@ -934,7 +958,54 @@ mod tests {
         }
         let in_order: Vec<String> = (0..SAID).map(|i| i.to_string()).collect();
         assert_eq!(said, in_order);
-        assert_eq!(moved, (5..MOVED).collect::<Vec<_>>());
+        assert_eq!(
+            moved,
+            (6..MOVED).collect::<Vec<_>>(),
+            "the newest, and the line in place of one"
+        );
+    }
+
+    /// What is written down goes a few at a time, whatever comes between, and
+    /// everything sent stays in the order it was sent in.
+    #[test]
+    fn what_is_written_down_is_spread_over_the_ticks_in_its_order() {
+        let now = Instant::now();
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let mut client = server.new_local_client(CLIENT);
+        let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+        conn.allowance = crate::world::budgets::Allowance::new(now);
+        let drop_one = |slot: u32| ClientWorldMsg::DropItem {
+            location: "base".into(),
+            slot,
+            count: 1,
+        };
+        let sent: Vec<ClientWorldMsg> = (0..7)
+            .flat_map(|slot| [say(&format!("after {slot}")), drop_one(slot)])
+            .chain([say("the last")])
+            .collect();
+        for msg in &sent {
+            let bytes = bincode::serde::encode_to_vec(msg, bincode::config::standard());
+            client.send_message(CHANNEL_SYSTEM, bytes.expect("encode"));
+        }
+        server
+            .process_local_client(CLIENT, &mut client)
+            .expect("the client");
+        let mut read = Vec::new();
+        for _ in 0..4 {
+            let batch = receive_batch(&mut server, &mut conn, CLIENT, now);
+            let written = |m: &&ClientWorldMsg| matches!(m, ClientWorldMsg::DropItem { .. });
+            assert!(batch.iter().filter(written).count() <= BOOKS_PER_TICK);
+            read.extend(batch);
+        }
+        assert_eq!(format!("{read:?}"), format!("{sent:?}"), "in four ticks");
+        assert!(conn.waiting.is_none());
+        // Each was counted once, waiting or not.
+        let mut left = 0;
+        while conn.allowance.due(now) > 0 && left < 1000 {
+            conn.allowance.read_one();
+            left += 1;
+        }
+        assert_eq!(left, 160 - sent.len());
     }
 
     #[test]
@@ -968,6 +1039,41 @@ mod tests {
             before,
             "every field is as it was before the batch"
         );
+    }
+
+    /// However often it changed in the tick, a spell bar or a bind is written
+    /// once, as it was left.
+    #[test]
+    fn a_bar_and_a_bind_are_written_as_the_tick_left_them() {
+        let terrain = crate::world::terrain::Terrain::flat(8, 10.0, 0.0);
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let mut nobody = HashMap::new();
+        let mut q = Intents::default();
+        for (gem, x) in [(1, 4.0), (2, 5.0)] {
+            for char_id in [CLIENT as i64, 8] {
+                for outcome in [
+                    Outcome::SpellGemsChanged {
+                        char_id,
+                        gems: vec![(gem, "Smite".to_string())],
+                        seeded: true,
+                    },
+                    Outcome::BindIntent {
+                        char_id,
+                        zone: None,
+                        pos: (x, 0.0, 0.0),
+                    },
+                ] {
+                    route_outcome(&mut server, &mut nobody, &mut q, CLIENT, outcome, &terrain);
+                }
+            }
+        }
+        assert_eq!((q.spell_gem_saves.len(), q.bind_intents.len()), (2, 2));
+        for bar in q.spell_gem_saves.values() {
+            assert_eq!(*bar, (vec![(2, "Smite".to_string())], true));
+        }
+        for bind in q.bind_intents.values() {
+            assert_eq!(*bind, (None, (5.0, 0.0, 0.0)));
+        }
     }
 
     /// A GM who flings in a house goes as high as the room does, not into the

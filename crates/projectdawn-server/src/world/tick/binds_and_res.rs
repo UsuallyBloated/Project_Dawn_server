@@ -12,7 +12,7 @@ pub(super) async fn persist_binds(world: &mut WorldState, q: &mut Intents, _now:
     //      a crash (a clean stop saves everyone, but a crash does not) would
     //      respawn the player somewhere they explicitly chose not to be —
     //      the exact failure this feature exists to prevent.
-    for (char_id, zone, pos) in bind_intents.drain(..) {
+    for (char_id, (zone, pos)) in bind_intents.drain() {
         if let Err(e) = db::set_bind_point(pool, char_id, zone.as_deref(), pos).await {
             tracing::warn!(char_id, error = %e, "set_bind_point failed; bind is live in memory but not persisted");
         }

@@ -69,7 +69,16 @@ pub(super) fn trade_locked(
     false
 }
 
-pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents, now: Instant) {
+/// Tells a player why the trade would not have it, as a sentence.
+fn refuse(server: &mut RenetServer, to: ClientId, why: &dyn std::fmt::Display) {
+    let why = why.to_string();
+    let mut letters = why.chars();
+    let first = letters.next().map(char::to_uppercase);
+    let line: String = first.into_iter().flatten().chain(letters).collect();
+    handlers::send_refusal(server, to, &(line + "."));
+}
+
+pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents, _now: Instant) {
     let WorldState {
         pool,
         server,
@@ -140,7 +149,7 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                         // Ledger 8: busy / self refusals answer the
                         // SENDER only — quiet to the target, so a spammy
                         // requester cannot use refusal echoes to harass.
-                        Err(e) => handlers::send_refusal(&mut *server, rcid, &e.to_string()),
+                        Err(e) => refuse(server, rcid, &e),
                     }
                 }
                 TradeI::OfferItem {
@@ -202,7 +211,7 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                                 (l, s)
                             }
                             Some(Err(e)) => {
-                                handlers::send_refusal(&mut *server, cid, &e.to_string());
+                                refuse(server, cid, &e);
                                 continue;
                             }
                             None => continue,
@@ -250,17 +259,16 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                             item_path: path,
                             count: offer_count,
                         },
-                        now,
                     ) {
                         Ok(()) => changed_for.push(cid),
-                        Err(e) => handlers::send_refusal(&mut *server, cid, &e.to_string()),
+                        Err(e) => refuse(server, cid, &e),
                     }
                 }
                 TradeI::RetrieveItem { owner, window_slot } => {
                     let cid = owner as ClientId;
-                    match trade_manager.retrieve_item(cid, window_slot as usize, now) {
+                    match trade_manager.retrieve_item(cid, window_slot as usize) {
                         Ok(()) => changed_for.push(cid),
-                        Err(e) => handlers::send_refusal(&mut *server, cid, &e.to_string()),
+                        Err(e) => refuse(server, cid, &e),
                     }
                 }
                 TradeI::OfferCoins {
@@ -292,9 +300,9 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                         changed_for.push(cid);
                         continue;
                     }
-                    match trade_manager.offer_coins(cid, amount, now) {
+                    match trade_manager.offer_coins(cid, amount) {
                         Ok(()) => changed_for.push(cid),
-                        Err(e) => handlers::send_refusal(&mut *server, cid, &e.to_string()),
+                        Err(e) => refuse(server, cid, &e),
                     }
                 }
                 TradeI::Cancel { owner } => {
@@ -307,9 +315,10 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                 }
                 TradeI::Accept { owner } => {
                     let cid = owner as ClientId;
-                    let both = match trade_manager.accept(cid, now) {
+                    let there_and_back = server.rtt(cid) as f32 / TICK_DT.as_secs_f32();
+                    let both = match trade_manager.accept(cid, there_and_back.ceil() as u64) {
                         Err(e) => {
-                            handlers::send_refusal(&mut *server, cid, &e.to_string());
+                            refuse(server, cid, &e);
                             continue;
                         }
                         Ok(b) => b,
@@ -414,7 +423,7 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                         for (owner, slots) in [(acid, &a_changed), (bcid, &b_changed)] {
                             for &i in slots {
                                 // An empty window slot just reports empty.
-                                let _ = trade_manager.retrieve_item(owner, i, now);
+                                let _ = trade_manager.retrieve_item(owner, i);
                             }
                         }
                         trade_manager.clear_accepts_of(acid);
@@ -726,6 +735,7 @@ pub(super) fn sweep_trades(world: &mut WorldState, _q: &mut Intents, _now: Insta
         trade_manager,
         ..
     } = world;
+    trade_manager.next_tick();
     // 4hd3. PD_W0028 — trade session sweep: range, liveness, and
     //       presence, every tick (ledger 7). A session survives only
     //       while both parties are connected, in-world, alive, and

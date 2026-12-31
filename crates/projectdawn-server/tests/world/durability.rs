@@ -742,12 +742,12 @@ async fn a_picked_up_drop_is_saved_on_the_picker_at_once() {
     );
 }
 
-/// A burst of drops in one tick is capped (MAX_DROPS_PER_TICK, 4): each
-/// dropper is saved once per tick, and the cap bounds what a forged burst can
-/// make that save and the bag fan carry. Six drops in one datagram: four
-/// leave the saved inventory, two stay.
+/// Six drops in one datagram are all made and all written down, a few a tick
+/// (`budgets::BOOKS_PER_TICK`): what one client can make a tick save is held
+/// to so much by letting the rest wait. The fifth and the sixth were thrown
+/// away until 2026-12-31, and nobody was told.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_burst_of_drops_in_one_tick_is_capped() {
+async fn a_burst_of_drops_is_made_over_the_next_ticks() {
     let h = start_both().await;
     let (session, char_id, token) =
         provision_client(&h.auth_url, "dropburst", "Flooder", "Human", "Warrior").await;
@@ -764,7 +764,12 @@ async fn a_burst_of_drops_in_one_tick_is_capped() {
     for slot in 0..6 {
         a.send_drop_item("base", slot, 0);
     }
-    a.pump_for(Duration::from_millis(800)).await;
+    let heard = a.collect_for(Duration::from_millis(800)).await;
+    let bags = heard
+        .iter()
+        .filter(|m| matches!(m, ServerWorldMsg::LootBagSpawn { .. }))
+        .count();
+    assert_eq!(bags, 6, "each lies on the ground");
 
     let left = count_item_rows(
         &h.db_url,
@@ -773,10 +778,7 @@ async fn a_burst_of_drops_in_one_tick_is_capped() {
         BREAD,
     )
     .await;
-    assert_eq!(
-        left, 2,
-        "four drops apply per tick and are saved; the rest of the burst is ignored"
-    );
+    assert_eq!(left, 0, "and is out of the saved inventory");
 }
 
 /// An immediate save writes every dirty store, never one alone. Withdraw a
@@ -889,6 +891,40 @@ async fn a_store_that_fails_to_load_refuses_the_login() {
     )
     .await;
     assert_eq!(rows, 1, "the stored row must be untouched");
+}
+
+/// A login whose character could not be read is told so, and to try again. That
+/// there is no such character it hears only of one that has gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_login_hears_why_its_character_was_not_loaded() {
+    let h = start_both().await;
+    for (user, harm, told) in [
+        (
+            "unread",
+            "UPDATE characters SET level = 'not a number' WHERE id = ?1",
+            "The server could not load your character. Please try again in a moment.",
+        ),
+        (
+            "gone",
+            "UPDATE characters SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?1",
+            "character not found",
+        ),
+    ] {
+        let (session, char_id, token) =
+            provision_client(&h.auth_url, user, user, "Human", "Warrior").await;
+        let pool = projectdawn_server::db::open(&h.db_url)
+            .await
+            .expect("open pool");
+        sqlx::query(harm)
+            .bind(char_id)
+            .execute(&pool)
+            .await
+            .expect("the harm is done");
+        match WorldClient::start_refused(token, &session, char_id).await {
+            ServerWorldMsg::Kick { reason, .. } => assert_eq!(reason, told, "{user}"),
+            other => panic!("{user}: {other:?}"),
+        }
+    }
 }
 
 /// A stop signal (systemd's SIGTERM on `restart`) saves everyone and tells

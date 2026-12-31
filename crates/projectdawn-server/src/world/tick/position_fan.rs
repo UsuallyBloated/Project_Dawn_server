@@ -40,9 +40,14 @@ pub(super) fn fan_out_positions(
         let Some(bytes) = handlers::build_position_msg(sender) else {
             continue;
         };
-        let visible = aoi.entities_visible_from(sender.aoi_cell);
+        // Each recipient's cell is asked for, and not everything there is in
+        // the nine cells round the sender: a heap of dropped bags was gone
+        // through once a tick for every player near it.
         for recipient_id in in_world_ids {
-            if visible.contains(recipient_id) {
+            let sees = connections
+                .get(recipient_id)
+                .is_some_and(|r| aoi.can_see(r.aoi_cell, sender.aoi_cell));
+            if sees {
                 server.send_message(*recipient_id, CHANNEL_POSITION, bytes.clone());
             }
         }

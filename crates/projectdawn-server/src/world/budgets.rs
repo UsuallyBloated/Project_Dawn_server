@@ -16,12 +16,15 @@
 //!    library keeps for them and is disconnected by it, alone
 //!    (`tick/intake.rs`).
 //! 2. **So many of the kinds that cost others more** (`IntentClass`). What is
-//!    over is dropped, and the player told.
+//!    over is dropped, and the player told. What is written in the database
+//!    waits its turn besides: `BOOKS_PER_TICK` of them a tick.
 //!
-//! Everything the game itself sends comes from a click or a key, but for three
+//! Everything the game itself sends comes from a click or a key, but for a few
 //! things that send a handful at once: Stack All (one move for each pair of
-//! stacks, forty at the most), a chat macro (five lines) and a GM's Test Panel
-//! (thirty-four gifts). The numbers are several times those.
+//! stacks, forty at the most), a chat macro (five lines), a GM's Test Panel
+//! (thirty-four gifts), and a coin field dragged in the trade window, which
+//! sent one offer a drawn frame until 2026-12-31. The numbers are several times
+//! those.
 
 use std::time::Instant;
 
@@ -43,6 +46,12 @@ const MESSAGES: Budget = Budget {
 
 /// The most messages of one client carried out in one tick.
 pub const MESSAGES_PER_TICK: usize = 16;
+
+/// The most of them that are written down (`IntentClass::Books`). A write is a
+/// few milliseconds in the middle of everybody's tick, so a burst of them is
+/// spread out: the next one, and all that was sent after it, waits for the next
+/// tick (`tick/intake.rs`). Nobody clicks twice in one.
+pub const BOOKS_PER_TICK: usize = 2;
 
 /// The kinds of message that have a budget of their own
 /// (`handlers::intent_class` says which is which).
@@ -125,14 +134,45 @@ impl Bucket {
     }
 }
 
+/// Counts what a client can bring about as fast as it can send, for a line
+/// about it once a second at the most.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnceASecond {
+    count: u32,
+    told: Option<Instant>,
+}
+
+impl OnceASecond {
+    fn one(&mut self) {
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// How many there have been since this last answered, if there were any
+    /// and that is a second ago.
+    fn due(&mut self, now: Instant) -> Option<u32> {
+        let due = self
+            .told
+            .is_none_or(|t| now.saturating_duration_since(t).as_secs_f32() >= 1.0);
+        if self.count == 0 || !due {
+            return None;
+        }
+        self.told = Some(now);
+        Some(std::mem::take(&mut self.count))
+    }
+
+    /// One more; how many of them the line that is due speaks for.
+    pub fn one_more(&mut self, now: Instant) -> Option<u32> {
+        self.one();
+        self.due(now)
+    }
+}
+
 /// What one connection has left of each budget.
 #[derive(Debug, Clone)]
 pub struct Allowance {
     messages: Bucket,
     classes: [Bucket; IntentClass::ALL.len()],
-    /// Intents dropped since they were last reported, and when that was.
-    dropped: u32,
-    reported: Option<Instant>,
+    dropped: [OnceASecond; IntentClass::ALL.len()],
 }
 
 impl Allowance {
@@ -140,8 +180,7 @@ impl Allowance {
         Self {
             messages: Bucket::full(MESSAGES, now),
             classes: IntentClass::ALL.map(|class| Bucket::full(class.budget(), now)),
-            dropped: 0,
-            reported: None,
+            dropped: Default::default(),
         }
     }
 
@@ -164,22 +203,15 @@ impl Allowance {
         bucket.refill(class.budget(), now);
         let within = bucket.take();
         if !within {
-            self.dropped = self.dropped.saturating_add(1);
+            self.dropped[class as usize].one();
         }
         within
     }
 
-    /// How many intents have been dropped since this last answered, once a
-    /// second at the most.
-    pub fn drop_report(&mut self, now: Instant) -> Option<u32> {
-        let due = self
-            .reported
-            .is_none_or(|t| now.saturating_duration_since(t).as_secs_f32() >= 1.0);
-        if self.dropped == 0 || !due {
-            return None;
-        }
-        self.reported = Some(now);
-        Some(std::mem::take(&mut self.dropped))
+    /// How many intents of `class` have been dropped since this last answered
+    /// for it, once a second at the most.
+    pub fn drop_report(&mut self, class: IntentClass, now: Instant) -> Option<u32> {
+        self.dropped[class as usize].due(now)
     }
 }
 
@@ -258,18 +290,25 @@ mod tests {
         assert_eq!(a.due(later), MESSAGES_PER_TICK);
     }
 
+    /// Of each kind by itself: a player whose chat ran over is told so, and
+    /// told as well when an item of theirs is not moved in the same second.
     #[test]
-    fn what_was_dropped_is_told_once_a_second() {
+    fn what_was_dropped_is_told_once_a_second_for_each_kind() {
         let t = Instant::now();
         let mut a = Allowance::new(t);
-        assert_eq!(a.drop_report(t), None, "nothing was");
-        while a.take(IntentClass::Speech, t) {}
-        assert_eq!(a.drop_report(t), Some(1));
-        for _ in 0..3 {
-            assert!(!a.take(IntentClass::Speech, t));
+        for class in IntentClass::ALL {
+            assert_eq!(a.drop_report(class, t), None, "nothing was");
+            for _ in 0..class.budget().burst as u32 {
+                assert!(a.take(class, t));
+            }
+            assert!(!a.take(class, t));
+            assert_eq!(a.drop_report(class, t), Some(1), "{class:?}");
+            for _ in 0..3 {
+                assert!(!a.take(class, t));
+            }
+            assert_eq!(a.drop_report(class, t + Duration::from_millis(999)), None);
+            assert_eq!(a.drop_report(class, t + Duration::from_secs(1)), Some(3));
+            assert_eq!(a.drop_report(class, t + Duration::from_secs(9)), None);
         }
-        assert_eq!(a.drop_report(t + Duration::from_millis(999)), None);
-        assert_eq!(a.drop_report(t + Duration::from_secs(1)), Some(3));
-        assert_eq!(a.drop_report(t + Duration::from_secs(9)), None);
     }
 }

@@ -6,8 +6,9 @@ use super::{
     budgets::IntentClass,
     connection::{DevCmdAuth, PerConnection, Vec3f},
     entity::Entity,
-    groups::{GroupId, GroupManager},
+    groups::{Group, GroupId, GroupManager},
     loot::LootBag,
+    tick::PVP_OFF_AFTER,
     CHANNEL_POSITION, CHANNEL_SYSTEM,
 };
 use bincode::config::standard as bincode_cfg;
@@ -650,8 +651,6 @@ pub fn intent_class(msg: &ClientWorldMsg) -> Option<IntentClass> {
         | M::UnequipItem { .. }
         | M::TradeOfferItem { .. }
         | M::TradeRetrieveItem { .. }
-        | M::TradeOfferCoins { .. }
-        | M::TradeCancel
         | M::MemorizeStart { .. } => Some(IntentClass::Inventory),
         // Written down each time. A save in the tick that carries it out:
         // what is dropped or looted, a quest taken or given up, a spell bar
@@ -720,6 +719,12 @@ pub fn intent_class(msg: &ClientWorldMsg) -> Option<IntentClass> {
         | M::UseDoor { .. }
         | M::Board { .. }
         | M::Disembark => Some(IntentClass::Cosmetic),
+        // Never dropped, since the last of them is the one that counts and the
+        // game does not say it again: how much coin is offered (a field dragged
+        // up and down), and that a trade is off (dropped, the trade stood open
+        // behind a closed window, with what was offered locked). They cost
+        // nobody more than the one picture of the trade a tick.
+        M::TradeOfferCoins { .. } | M::TradeCancel => None,
         // Gates of their own, behind the limit on messages of every kind: the
         // lifecycle (one each per session), movement (the last few Moves are
         // read, and the newest is the one that counts), the swing-rate limit,
@@ -805,7 +810,7 @@ pub fn handle_message(
     // told once a second, and the journal how many there were.
     if let Some(class) = intent_class(&msg) {
         if !conn.allowance.take(class, now) {
-            if let Some(dropped) = conn.allowance.drop_report(now) {
+            if let Some(dropped) = conn.allowance.drop_report(class, now) {
                 tracing::info!(
                     char_id = conn.char_id,
                     ?class,
@@ -1580,20 +1585,23 @@ pub fn handle_message(
             if !conn.ready {
                 return Outcome::Continue;
             }
-            conn.pvp_override_on = on;
             tracing::info!(char_id = conn.char_id, on, "dev PvP override toggled");
             // The toggler's line is the server's, said when the flag is set
             // (the client used to print its own the moment the command was
-            // typed, connected or not).
-            send_system_line(
-                server,
-                client_id,
-                if on {
-                    "PvP override: on"
-                } else {
-                    "PvP override: off"
-                },
-            );
+            // typed, connected or not). Off takes its time (`tick/pvp.rs`),
+            // and asking again does not begin it again.
+            if on {
+                conn.pvp_override_on = true;
+                conn.pvp_off_at = None;
+                send_system_line(server, client_id, "PvP override: on");
+            } else if conn.pvp_override_on {
+                let at = *conn.pvp_off_at.get_or_insert(now + PVP_OFF_AFTER);
+                let left = at.saturating_duration_since(now).as_secs_f32().ceil();
+                let line = format!("PvP override: off in {left} seconds");
+                send_system_line(server, client_id, &line);
+            } else {
+                send_system_line(server, client_id, "PvP override: off");
+            }
             Outcome::Continue
         }
 
@@ -1870,7 +1878,11 @@ pub fn handle_message(
             if !conn.in_world || gem as i32 >= super::spell_gems::GEM_COUNT {
                 return Outcome::Continue;
             }
-            conn.spell_gems.remove(&(gem as i32));
+            // An empty gem has nothing in it to forget, and nothing to write
+            // down in the middle of everybody's tick.
+            if conn.spell_gems.remove(&(gem as i32)).is_none() {
+                return Outcome::Continue;
+            }
             conn.spell_gems_seeded = true;
             send_spell_gems(server, client_id, conn);
             spell_gems_changed(conn)
@@ -2122,9 +2134,9 @@ pub fn handle_message(
             if !conn.ready {
                 return Outcome::Continue;
             }
-            conn.cast_spell_name.clear();
-            conn.cast_total_duration = 0.0;
-            conn.cast_set_at = None;
+            if !conn.drop_cast() {
+                return Outcome::Continue;
+            }
             // The client's reason never reaches a screen (a peer only ends
             // the bar it drew; the caster is not among the recipients), so
             // the relay carries one fixed word instead of whatever the client
@@ -2468,15 +2480,23 @@ pub fn handle_message(
                 None
             };
             if let Some(reason) = cc_reason {
-                tracing::info!(
-                    caster = conn.char_id,
-                    spell = %spell_name,
-                    reason,
-                    "cast rejected — crowd control"
-                );
+                if let Some(times) = conn.casts_refused.one_more(now) {
+                    tracing::info!(
+                        caster = conn.char_id,
+                        spell = %spell_name,
+                        reason,
+                        times,
+                        "cast rejected — crowd control"
+                    );
+                }
                 let caster = conn.char_id as u64;
                 fan_out_cast_fail(server, &[client_id], caster, reason.to_string());
                 fan_out_mana_update(server, &[client_id], caster, conn.mp, conn.max_mp);
+                // The others are told once, and only of a bar they have
+                // drawn: every refusal went to everybody in the world.
+                if !conn.drop_cast() {
+                    return Outcome::Continue;
+                }
                 return Outcome::CastFailFanOut {
                     reason: reason.to_string(),
                 };
@@ -3254,20 +3274,23 @@ pub fn send_group_notice(server: &mut RenetServer, recipient_id: ClientId, text:
 
 /// Track 6 sub-task 5 — forward a pending group invite to the
 /// invitee. Sent on the reliable system channel; client shows an
-/// accept/reject UI.
+/// accept/reject UI. Whether it was sent: somebody whose channel is full of
+/// talk already (`TALK_ROOM`) is not asked, and the inviter is told so.
 pub fn send_group_invited(
     server: &mut RenetServer,
     invitee_id: ClientId,
     from_id: u64,
     from_name: String,
-) {
+) -> bool {
     let msg = ServerWorldMsg::GroupInvited { from_id, from_name };
-    show(server, &[invitee_id], &msg, None);
+    send_with_room(server, &[invitee_id], &msg, None, TALK_ROOM)
 }
 
 /// Track 6 sub-task 5 — fan the current group roster to every online
-/// member. Empty `members` Vec signals the group dissolved (sent to
-/// the last remaining member so their client clears its display).
+/// member who has room for it (`SHOW_ROOM`; the others get it with everything
+/// else they missed, `tick/fanout.rs::show_again`). Empty `members` Vec signals
+/// the group ended (`fan_group_ended`), and is sent whatever the room: it is
+/// told once.
 pub fn fan_group_roster(
     server: &mut RenetServer,
     recipients: &[ClientId],
@@ -3276,19 +3299,14 @@ pub fn fan_group_roster(
     members: Vec<GroupMember>,
     loot_mode: u8,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
+    let kept_free = if members.is_empty() { 0 } else { SHOW_ROOM };
     let msg = ServerWorldMsg::GroupRoster {
         group_id,
         leader_id,
         members,
         loot_mode,
     };
-    let Some(bytes) = encode(&msg) else { return };
-    for &recipient in recipients {
-        server.send_message(recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    send_with_room(server, recipients, &msg, None, kept_free);
 }
 
 /// The roster rows for a group: each member still connected, with the level
@@ -3327,20 +3345,24 @@ pub fn fan_current_roster(
     let Some(g) = group_manager.groups.get(&gid) else {
         return;
     };
-    let recipients: Vec<ClientId> = g.members.clone();
-    fan_group_roster(
-        server,
-        &recipients,
-        gid,
-        g.leader,
-        group_member_rows(connections, &g.members),
-        g.loot_mode.to_u8(),
-    );
+    send_roster(server, connections, g, &g.members);
     for m in &g.members {
         if let Some(c) = connections.get(m) {
-            fan_out_resources(server, &recipients, c);
+            fan_out_resources(server, &g.members, c);
         }
     }
+}
+
+/// Sends `group`'s roster as it stands to `recipients`, who are in it.
+pub fn send_roster(
+    server: &mut RenetServer,
+    connections: &HashMap<ClientId, PerConnection>,
+    group: &Group,
+    recipients: &[ClientId],
+) {
+    let rows = group_member_rows(connections, &group.members);
+    let mode = group.loot_mode.to_u8();
+    fan_group_roster(server, recipients, group.id, group.leader, rows, mode);
 }
 
 /// Tell each of `members` that group `gid` is over for them: an empty roster,
@@ -3818,13 +3840,16 @@ pub fn move_alignment(
     send_alignment_if_due(server, recipient, conn, false);
 }
 
+/// Sends a line of chat to those of `recipients` who have room for talk
+/// (`TALK_ROOM`), and a line of the server's own (the System channel) to all of
+/// them. Whether everybody was sent it.
 pub fn fan_out_chat_message(
     server: &mut RenetServer,
     recipients: &[ClientId],
     speaker: &str,
     channel: protocol::world::ChatChannel,
     text: &str,
-) {
+) -> bool {
     let msg = ServerWorldMsg::ChatMessage {
         speaker: speaker.to_string(),
         channel,
@@ -3834,14 +3859,25 @@ pub fn fan_out_chat_message(
         // the receiver's native rendering.
         lang: String::new(),
     };
-    if channel == protocol::world::ChatChannel::System {
-        let Some(bytes) = encode(&msg) else { return };
-        for &recipient in recipients {
-            server.send_message(recipient, CHANNEL_SYSTEM, bytes.clone());
-        }
+    let kept_free = if channel == protocol::world::ChatChannel::System {
+        0
     } else {
-        show(server, recipients, &msg, None);
-    }
+        TALK_ROOM
+    };
+    send_with_room(server, recipients, &msg, None, kept_free)
+}
+
+/// What the room sees somebody do, in words (the eating emote): a System line,
+/// which the client prints without a speaker, but talk like any other to those
+/// who hear it.
+pub fn fan_out_emote(server: &mut RenetServer, recipients: &[ClientId], text: &str) {
+    let msg = ServerWorldMsg::ChatMessage {
+        speaker: String::new(),
+        channel: protocol::world::ChatChannel::System,
+        text: text.to_string(),
+        lang: String::new(),
+    };
+    send_with_room(server, recipients, &msg, None, TALK_ROOM);
 }
 
 pub fn send_inspect_result(
@@ -4492,13 +4528,22 @@ pub fn send_kick_with_reconnect(
     }
 }
 
-/// How much of a player's channel has to be free for what they are only to see
-/// or to read: half of it. What a player has not yet said has arrived counts
-/// against the channel, and past its limit the network library cuts them off,
-/// so what others do may never fill it. The other half is kept for what a
-/// player has to be told to be right about the world, and none of that is sent
-/// once for every message somebody else sends.
-const SHOW_ROOM: usize = 32 * 1024;
+/// How much of a player's channel has to be free for what they are only to
+/// see: half of it. What a player has not yet said has arrived counts against
+/// the channel, and past its limit the network library cuts them off, so what
+/// others do may never fill it. The other half is kept for what a player has
+/// to be told to be right about the world, and none of that is sent once for
+/// every message somebody else sends.
+///
+/// Somebody who had less than this may have missed something that is told
+/// once, when it changes: a health bar, a target, a bag. They are told what
+/// is in view again when there is room (`tick/fanout.rs::show_again`).
+pub const SHOW_ROOM: usize = 32 * 1024;
+
+/// How much has to be free for what others say: three quarters. Talk fills a
+/// quarter of a channel and no more, so that two people shouting never take
+/// the room that health bars and loot are shown in.
+const TALK_ROOM: usize = 48 * 1024;
 
 /// Whether what `client` has yet to acknowledge leaves `kept_free` bytes of its
 /// channel over.
@@ -4509,21 +4554,39 @@ pub fn room_for(server: &RenetServer, client: ClientId, kept_free: usize) -> boo
 /// Sends `msg` to those of `recipients` who have room to be shown it
 /// (`SHOW_ROOM`), and to `whose` whether there is room or not: what is about a
 /// player's own character is theirs to know.
-fn show(
+pub fn show(
     server: &mut RenetServer,
     recipients: &[ClientId],
     msg: &ServerWorldMsg,
     whose: Option<ClientId>,
 ) {
+    send_with_room(server, recipients, msg, whose, SHOW_ROOM);
+}
+
+/// Sends `msg` to those of `recipients` whose channel has `kept_free` bytes
+/// free, and to `whose` whatever it has. Whether that was all of them.
+fn send_with_room(
+    server: &mut RenetServer,
+    recipients: &[ClientId],
+    msg: &ServerWorldMsg,
+    whose: Option<ClientId>,
+    kept_free: usize,
+) -> bool {
     if recipients.is_empty() {
-        return;
+        return true;
     }
-    let Some(bytes) = encode(msg) else { return };
+    let Some(bytes) = encode(msg) else {
+        return false;
+    };
+    let mut all = true;
     for &recipient in recipients {
-        if whose == Some(recipient) || room_for(server, recipient, SHOW_ROOM) {
+        if whose == Some(recipient) || room_for(server, recipient, kept_free) {
             server.send_message(recipient, CHANNEL_SYSTEM, bytes.clone());
+        } else {
+            all = false;
         }
     }
+    all
 }
 
 pub(crate) fn encode(msg: &ServerWorldMsg) -> Option<Vec<u8>> {
@@ -4705,7 +4768,7 @@ mod tests {
         let to = &[PLAYER];
         type Tell<'a> = &'a dyn Fn(&mut RenetServer, u64);
         let ordinary = protocol::world::DamageType::Physical;
-        let shown: [(&str, Tell); 13] = [
+        let shown: [(&str, Tell); 14] = [
             ("a cast begun", &|s, id| {
                 fan_out_cast_start(s, to, id, "Smite".into(), 1.0)
             }),
@@ -4727,13 +4790,16 @@ mod tests {
             ("mana", &|s, id| fan_out_mana_update(s, to, id, 1.0, 2.0)),
             ("a target", &|s, id| fan_out_entity_target(s, to, id, None)),
             ("a line of chat", &|s, _| {
-                fan_out_chat_message(s, to, "Somebody", ChatChannel::Shout, &longest)
+                fan_out_chat_message(s, to, "Somebody", ChatChannel::Shout, &longest);
             }),
             ("a group's notice", &|s, _| {
                 send_group_notice(s, PLAYER, "Somebody has a new hat.".into())
             }),
             ("an invitation", &|s, id| {
-                send_group_invited(s, PLAYER, id, "Somebody".into())
+                send_group_invited(s, PLAYER, id, "Somebody".into());
+            }),
+            ("an emote", &|s, _| {
+                fan_out_emote(s, to, "Somebody takes a bite.")
             }),
         ];
         for (what, tell) in shown {
@@ -4755,6 +4821,137 @@ mod tests {
         before = free(&server);
         send_system_line(&mut server, PLAYER, "The world is being restarted.");
         assert!(free(&server) < before, "the server's word");
+    }
+
+    /// Somebody of `fuzzing::spawn` in the world, and what one message of
+    /// theirs comes to.
+    fn in_the_world(now: Instant) -> (RenetServer, PerConnection, ClientId) {
+        let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+        (conn.ready, conn.in_world) = (true, true);
+        let id = conn.char_id as ClientId;
+        let mut server = RenetServer::new(connection_config());
+        server.add_connection(id);
+        (server, conn, id)
+    }
+
+    /// Somebody who may not cast can go on asking to as fast as they can send.
+    /// They are answered each time; everybody else is told once, of the bar
+    /// they had drawn, and of nothing where they had drawn none.
+    #[test]
+    fn a_refused_cast_is_others_business_only_once() {
+        let now = Instant::now();
+        let (mut server, mut conn, id) = in_the_world(now);
+        let silence = super::super::buffs::ActiveBuff::new_silence("Hush".into(), 9.0, now);
+        conn.active_buffs.push(silence);
+        let cast = ClientWorldMsg::CastSpell {
+            spell_name: "Smite".into(),
+            target_id: None,
+        };
+        let broken_off = ClientWorldMsg::CastFailBroadcast {
+            reason: "cancelled".into(),
+        };
+        for (what, answered) in [(cast, true), (broken_off, false)] {
+            conn.cast_spell_name = "Smite".into();
+            conn.cast_set_at = Some(now);
+            for told_others in [true, false, false] {
+                let before = server.channel_available_memory(id, CHANNEL_SYSTEM);
+                let out = handle_message(&mut server, &mut conn, id, what.clone(), now);
+                assert_eq!(
+                    matches!(out, Outcome::CastFailFanOut { .. }),
+                    told_others,
+                    "{what:?}"
+                );
+                assert!(told_others || matches!(out, Outcome::Continue), "{what:?}");
+                let after = server.channel_available_memory(id, CHANNEL_SYSTEM);
+                assert_eq!(after < before, answered, "{what:?}: its caster");
+                assert_eq!(conn.cast_set_at, None, "{what:?}: the bar is over");
+            }
+        }
+    }
+
+    /// /pvp goes off in its own time, counted from when that was first asked
+    /// for; and turned on again it is on, with nothing left of the asking.
+    #[test]
+    fn pvp_goes_off_in_its_own_time() {
+        let start = Instant::now();
+        let (mut server, mut conn, id) = in_the_world(start);
+        for (after, on, is_on, off_at, what) in [
+            (0, false, false, None, "it was not on"),
+            (1, true, true, None, "on"),
+            (2, false, true, Some(12), "asked"),
+            (5, false, true, Some(12), "asked again"),
+            (6, true, true, None, "on after all"),
+            (7, false, true, Some(17), "and asked once more"),
+        ] {
+            let now = start + std::time::Duration::from_secs(after);
+            let turn = ClientWorldMsg::PvpToggle { on };
+            handle_message(&mut server, &mut conn, id, turn, now);
+            let at = conn.pvp_off_at.map(|at| (at - start).as_secs());
+            assert_eq!((conn.pvp_override_on, at), (is_on, off_at), "{what}");
+        }
+    }
+
+    /// A gem with nothing in it has nothing to forget, and nothing is written.
+    #[test]
+    fn an_empty_gem_is_not_written_down() {
+        let now = Instant::now();
+        let (mut server, mut conn, id) = in_the_world(now);
+        conn.spell_gems.insert(2, "Smite".into());
+        for written in [true, false] {
+            let forget = ClientWorldMsg::ForgetSpell { gem: 2 };
+            let out = handle_message(&mut server, &mut conn, id, forget, now);
+            assert_eq!(matches!(out, Outcome::SpellGemsChanged { .. }), written);
+            assert!(conn.spell_gems.is_empty());
+        }
+    }
+
+    /// Talk takes a quarter of a channel at the most, so shouting never hides a
+    /// health bar; and whoever told somebody something, or asked them into
+    /// their group, hears it when it did not get there.
+    #[test]
+    fn talk_leaves_room_for_what_has_to_be_seen() {
+        const PLAYER: ClientId = 7;
+        let to = &[PLAYER];
+        let longest = "\u{1F600}".repeat(MAX_CHAT_CHARS);
+        for channel in [ChatChannel::Shout, ChatChannel::Say, ChatChannel::Tell] {
+            let mut server = RenetServer::new(connection_config());
+            server.add_connection(PLAYER);
+            let free = |s: &RenetServer| s.channel_available_memory(PLAYER, CHANNEL_SYSTEM);
+            let whole = free(&server);
+            let mut heard = 0;
+            while fan_out_chat_message(&mut server, to, "Somebody", channel, &longest) {
+                heard += 1;
+                assert!(heard < 1_000, "{channel:?} without end");
+            }
+            let used = whole - free(&server);
+            assert!((15_000..18_000).contains(&used), "{channel:?}: {used}");
+            assert!(!send_group_invited(
+                &mut server,
+                PLAYER,
+                8,
+                "Somebody".into()
+            ));
+            // What has to be seen has as much room again.
+            let before = free(&server);
+            fan_out_health_update(&mut server, to, 8, 1.0, 2.0);
+            assert!(free(&server) < before, "a health bar after {channel:?}");
+        }
+        // Nobody to tell is nobody who missed it.
+        let mut server = RenetServer::new(connection_config());
+        assert!(fan_out_chat_message(
+            &mut server,
+            &[],
+            "Somebody",
+            ChatChannel::Say,
+            "?"
+        ));
+        assert!(!fan_out_chat_message(
+            &mut server,
+            to,
+            "Somebody",
+            ChatChannel::Tell,
+            "?"
+        ));
     }
 
     proptest::proptest! {

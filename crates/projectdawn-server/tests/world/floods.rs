@@ -186,6 +186,37 @@ async fn an_offer_changed_without_end_cuts_nobody_off() {
     still_answered(&h, &mut witness, "an offer changed without end").await;
 }
 
+/// However many edits come at once, one picture of what they came to.
+#[tokio::test]
+async fn ten_edits_at_once_are_shown_as_one() {
+    let h = start_both().await;
+    let (mut a, _, mut b, b_id) = flooder_and_witness(&h, &[SWORD], &[]).await;
+    a.send_trade_request(b_id as u64);
+    pump_both_for(&mut a, &mut b, Duration::from_millis(300)).await;
+    b.collect_for(Duration::from_millis(200)).await;
+    for _ in 0..5 {
+        a.send_trade_offer_item(0, "base", 0);
+        let back = ClientWorldMsg::TradeRetrieveItem { window_slot: 0 };
+        send_msg(&mut a.client, CHANNEL_SYSTEM, &back);
+    }
+    a.send_trade_offer_item(0, "base", 0);
+    pump_both_for(&mut a, &mut b, Duration::from_millis(400)).await;
+    let pictures: Vec<String> = b
+        .collect_for(Duration::from_millis(200))
+        .await
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerWorldMsg::TradeOfferUpdate {
+                mine: false, slots, ..
+            } => Some(slots[0].0.clone()),
+            _ => None,
+        })
+        .collect();
+    // Two, if a tick fell in the middle of them.
+    assert!((1..=2).contains(&pictures.len()), "{pictures:?}");
+    assert_eq!(pictures.last().map(String::as_str), Some(SWORD));
+}
+
 /// A vest that makes its wearer hardier and a shirt that does not, each put on
 /// over the other: everybody in the world is told how hardy they are now.
 #[tokio::test]
@@ -274,4 +305,40 @@ async fn a_hundred_moves_sent_at_once_are_all_made_in_their_order() {
     }
     let in_order: Vec<u32> = (1..=MOVES).map(|i| i % 8).collect();
     assert_eq!(at, in_order);
+}
+
+/// Somebody whose link stands still has a quarter of what their channel holds said to them and
+/// no more. Whoever tells them something past that hears that it was not heard, each time, and
+/// can tell them again when they are back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tell_that_was_not_heard_comes_back_to_its_sender() {
+    const TOLD: usize = 19;
+    let h = start_both().await;
+    let (mut teller, _, mut witness, _) = flooder_and_witness(&h, &[], &[]).await;
+    let tell = |teller: &mut WorldClient, text: &str| {
+        let msg = ClientWorldMsg::Chat {
+            channel: ChatChannel::Tell,
+            text: text.into(),
+            target_name: Some("Witness".into()),
+        };
+        send_msg(&mut teller.client, CHANNEL_SYSTEM, &msg);
+    };
+    let longest = "\u{1F600}".repeat(250);
+    for _ in 0..TOLD {
+        tell(&mut teller, &longest);
+    }
+    let answers = teller.collect_for(Duration::from_secs(1)).await;
+    let missed = "Witness did not hear that. Try again in a moment.";
+    let missed = answers.iter().filter(|m| is_line(m, missed)).count();
+    let got = witness.collect_for(Duration::from_secs(1)).await;
+    let heard = got.iter().filter(|m| is_line(m, &longest)).count();
+    assert!(
+        heard > 10 && missed > 0 && heard + missed == TOLD,
+        "{heard} heard, {missed} came back"
+    );
+
+    tell(&mut teller, "are you there?");
+    let there = |m: &ServerWorldMsg| is_line(m, "are you there?");
+    let heard = wait_on_a_pumping_b(&mut witness, &mut teller, Duration::from_secs(3), there).await;
+    assert!(heard.is_some(), "back again, and told");
 }

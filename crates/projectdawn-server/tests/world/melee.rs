@@ -1447,23 +1447,53 @@ async fn a_swing_lands_from_as_far_as_the_client_lets_it_start() {
         "the dummy stands {away} m off"
     );
 
-    // One in twenty misses by the dice; four in a row do not.
-    let mut landed = false;
+    assert!(
+        one_of_four_lands(&mut c, dummy).await,
+        "four swings from {away} m, and none reached it"
+    );
+}
+
+/// Whether one of four swings of a bare fist at `target` lands. One in twenty misses by the
+/// dice; four in a row do not.
+async fn one_of_four_lands(c: &mut WorldClient, target: u64) -> bool {
     for _ in 0..4 {
-        c.send_attack(dummy, "", false, DamageType::Physical);
+        c.send_attack(target, "", false, DamageType::Physical);
         let answer = c
             .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
-                matches!(m, ServerWorldMsg::Hit { target, .. } | ServerWorldMsg::Miss { target, .. }
-                    if *target == dummy)
+                matches!(m, ServerWorldMsg::Hit { target: at, .. } | ServerWorldMsg::Miss { target: at, .. }
+                    if *at == target)
             })
-            .await;
-        landed = matches!(answer, Some(ServerWorldMsg::Hit { .. }));
-        if landed {
-            break;
+            .await
+            .expect("a swing is answered");
+        if matches!(answer, ServerWorldMsg::Hit { .. }) {
+            return true;
         }
         c.pump_alive_for(Duration::from_millis(1_800)).await;
     }
-    assert!(landed, "four swings from {away} m, and none reached it");
+    false
+}
+
+/// From that far a wall may stand between the two, or the floor of a storey: a swing goes
+/// through neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_swing_goes_through_no_wall() {
+    use projectdawn_server::world::obstacles::{Obstacles, Prism};
+    let wall = Prism::rect(-4.0, 78.4, 4.0, 78.6, 0.0, 3.0);
+    let h = start_with_obstacles(Obstacles::from_prisms(&[wall]).expect("a wall")).await;
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, "waller", "Waller", "Human", "Warrior").await;
+    master_weapon_skill(&h.db_url, char_id, "hand_to_hand").await;
+    set_char_pos(&h.db_url, char_id, 0.0, 80.0).await;
+    let token = gm_world_token(&h.auth_url, &h.db_url, "waller", &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    c.pump_for(Duration::from_millis(300)).await;
+    let stands = own_position_now(&mut c, char_id).await;
+    let (dummy, at) = spawn_dummy(&mut c, "Walled Dummy", 0, 0.0).await;
+    assert!(
+        stands.z > 78.6 && at.z < 78.4 && (2.8..=3.05).contains(&(stands.z - at.z)),
+        "the wall is between them: {stands:?}, {at:?}"
+    );
+    assert!(!one_of_four_lands(&mut c, dummy).await, "through a wall");
 }
 
 /// A swing that falls just short is still seen by everybody, as any miss is: the others draw
@@ -1547,5 +1577,73 @@ async fn a_swing_that_falls_short_is_seen_by_everybody() {
         swing(&mut a, &mut w, a_char, w_char as u64).await,
         (true, true),
         "two who may fight: the one it fell short of is told"
+    );
+}
+
+/// Whoever strikes somebody can be struck back, however soon they turn /pvp off again: it goes
+/// off ten seconds after. Until 2026-12-31 it went off at once, and somebody who turned it on
+/// for the tick their blow landed in and off in the next was struck back by nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_strikes_and_turns_pvp_off_can_be_struck_back() {
+    let h = start_both().await;
+    let (s_session, sly_id, s_token) =
+        provision_client(&h.auth_url, "sly", "Slyly", "Human", "Warrior").await;
+    let (h_session, honest_id, h_token) =
+        provision_client(&h.auth_url, "honest", "Honesta", "Human", "Warrior").await;
+    // Not to die of what comes back.
+    set_char_level(&h.db_url, sly_id, 30).await;
+    set_char_appetite(&h.db_url, sly_id, 14_400.0, 14_400.0, Some(99_999.0)).await;
+    let mut sly = WorldClient::start(s_token, &s_session, sly_id).await;
+    let mut honest = WorldClient::start(h_token, &h_session, honest_id).await;
+    honest.send_pvp_toggle(true);
+    pump_both_for(&mut sly, &mut honest, Duration::from_millis(300)).await;
+
+    let blow_at = |id: i64| {
+        move |m: &ServerWorldMsg| {
+            matches!(m, ServerWorldMsg::Hit { target, .. } | ServerWorldMsg::Miss { target, .. }
+                if *target == id as u64)
+        }
+    };
+    const WITHIN: Duration = Duration::from_secs(3);
+    // On, a blow and off again, all in one tick.
+    sly.send_pvp_toggle(true);
+    sly.send_attack(honest_id as u64, "", false, DamageType::Physical);
+    sly.send_pvp_toggle(false);
+    let asked = std::time::Instant::now();
+    let struck = wait_on_a_pumping_b(&mut honest, &mut sly, WITHIN, blow_at(honest_id)).await;
+    assert!(struck.is_some(), "the blow is struck");
+
+    // Struck back for as long as it is on, and asking again does not put it off.
+    let mut struck_back = 0;
+    while asked.elapsed() < Duration::from_secs(8) {
+        honest.send_attack(sly_id as u64, "", false, DamageType::Physical);
+        let back = wait_on_a_pumping_b(&mut honest, &mut sly, WITHIN, |m| {
+            blow_at(sly_id)(m) || is_line(m, "Unable to attack Slyly.")
+        })
+        .await;
+        assert!(back.as_ref().is_some_and(blow_at(sly_id)), "{back:?}");
+        struck_back += 1;
+        sly.send_pvp_toggle(false);
+        pump_both_for(&mut sly, &mut honest, Duration::from_millis(1_900)).await;
+    }
+    assert!(struck_back >= 3, "{struck_back}");
+    let off = |m: &ServerWorldMsg| is_line(m, "PvP override: off");
+    let told = wait_on_a_pumping_b(&mut sly, &mut honest, WITHIN, off).await;
+    assert!(
+        told.is_some() && asked.elapsed() > Duration::from_secs(9),
+        "off after ten seconds: {told:?}, {:?}",
+        asked.elapsed()
+    );
+    pump_both_for(&mut sly, &mut honest, Duration::from_millis(1_900)).await;
+    honest.send_attack(sly_id as u64, "", false, DamageType::Physical);
+    let refused = wait_on_a_pumping_b(&mut honest, &mut sly, WITHIN, |m| {
+        blow_at(sly_id)(m) || is_line(m, "Unable to attack Slyly.")
+    })
+    .await;
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|m| is_line(m, "Unable to attack Slyly.")),
+        "and then it is over: {refused:?}"
     );
 }

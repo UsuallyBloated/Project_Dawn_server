@@ -380,6 +380,9 @@ pub(in crate::world) enum VehicleRequest {
     },
 }
 
+/// Where a character is bound: the zone, and the place in it.
+pub(super) type BoundAt = (Option<String>, (f32, f32, f32));
+
 /// One tick's queues, filled by the message drain (step 3) and emptied by the
 /// steps that apply them.
 #[derive(Default)]
@@ -443,8 +446,9 @@ pub(super) struct Intents {
     // Corpse / resurrection Slice 3 — (responder, corpse_id, accept) responses
     // to a res offer, applied after dispatch where the corpses map is in scope.
     pub(super) resurrect_accept_intents: Vec<(u64, protocol::world::EntityId, bool)>,
-    // (char_id, zone, pos) — bind writes, persisted immediately (see db::set_bind_point).
-    pub(super) bind_intents: Vec<(i64, Option<String>, (f32, f32, f32))>,
+    // Where each character who was bound this tick is bound now, written the
+    // same tick (see db::set_bind_point).
+    pub(super) bind_intents: HashMap<i64, BoundAt>,
     // PD_W0023 — dev-gated Test Panel spawns, applied alongside the natural
     // spawner pass where the enemies map + AOI grid are in scope.
     pub(super) dev_spawn_intents: Vec<(
@@ -460,9 +464,10 @@ pub(super) struct Intents {
     // Vehicles: a deed used, a seat asked for or left, applied after the
     // consumables where the enemies map is (`vehicles.rs`).
     pub(super) vehicle_requests: Vec<VehicleRequest>,
-    // Spell bar writes (a memorize, a forget, the one-time seed), applied
-    // after dispatch where the pool is.
-    pub(super) spell_gem_saves: Vec<(i64, Vec<(i32, String)>, bool)>,
+    // Each spell bar that changed this tick (a memorize, a forget, the
+    // one-time seed) as it was left, written after dispatch where the pool is:
+    // its gems, and whether the server holds the character's bar.
+    pub(super) spell_gem_saves: HashMap<i64, (Vec<(i32, String)>, bool)>,
     // PD_W0023 — quest turn-ins (responder, quest_id), applied after dispatch
     // where the DB pool is in scope (the completion persists before the award).
     pub(super) complete_quest_intents: Vec<(u64, String)>,

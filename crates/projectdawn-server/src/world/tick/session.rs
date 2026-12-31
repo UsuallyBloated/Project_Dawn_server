@@ -291,7 +291,7 @@ pub(super) async fn shut_down_world(
         transport.send_packets(server);
         tokio::time::sleep(TICK_DT).await;
         server.update(TICK_DT);
-        if let Err(e) = transport.update(TICK_DT, server) {
+        if let Err(e) = transport.update(server) {
             tracing::warn!(error = %e, "transport update error during shutdown");
         }
     }
@@ -330,17 +330,6 @@ fn may_knock(logins: &mut HashMap<i64, Instant>, account: i64, now: Instant) -> 
 const COULD_NOT_LOAD: &str =
     "The server could not load your character. Please try again in a moment.";
 
-pub(super) fn parse_account_id_from_user_data(user_data: [u8; 256]) -> i64 {
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&user_data[..8]);
-    i64::from_le_bytes(buf)
-}
-
-/// Per-account GM flag, packed at `user_data[8]` by `mint_connect_token`.
-pub(super) fn parse_is_gm_from_user_data(user_data: [u8; 256]) -> bool {
-    user_data[8] != 0
-}
-
 pub(super) async fn handle_transport_events(
     world: &mut WorldState,
     _q: &mut Intents,
@@ -372,7 +361,7 @@ pub(super) async fn handle_transport_events(
                     tracing::debug!(%client_id, "a login was gone again before it was seen");
                     continue;
                 };
-                let account_id = parse_account_id_from_user_data(user_data);
+                let account_id = crate::world::account_in(&user_data);
                 if !may_knock(logins, account_id, now) {
                     tracing::debug!(%client_id, account_id, "logins too close together");
                     server.disconnect(client_id);
@@ -396,7 +385,6 @@ pub(super) async fn handle_transport_events(
                                 &mut *server,
                                 &mut *turned_away,
                                 client_id,
-                                now,
                                 KickCode::Unknown,
                                 "account/char mismatch",
                                 None,
@@ -450,7 +438,6 @@ pub(super) async fn handle_transport_events(
                                 &mut *server,
                                 &mut *turned_away,
                                 client_id,
-                                now,
                                 KickCode::DuplicateLogin,
                                 &reason,
                                 reconnect_after_secs,
@@ -477,7 +464,6 @@ pub(super) async fn handle_transport_events(
                                 &mut *server,
                                 &mut *turned_away,
                                 client_id,
-                                now,
                                 KickCode::DuplicateLogin,
                                 "Your last session is still being saved. Please try again in a moment.",
                                 None,
@@ -499,7 +485,6 @@ pub(super) async fn handle_transport_events(
                                     &mut *server,
                                     &mut *turned_away,
                                     client_id,
-                                    now,
                                     KickCode::Unknown,
                                     COULD_NOT_LOAD,
                                     None,
@@ -511,7 +496,7 @@ pub(super) async fn handle_transport_events(
                         // word alone outlives the right: the handshake carries
                         // it, and an answer recorded while the account was a GM
                         // is taken for as long as the server runs.
-                        let is_gm = parse_is_gm_from_user_data(user_data) && standing.gm;
+                        let is_gm = crate::world::gm_in(&user_data) && standing.gm;
                         if standing.banned {
                             tracing::info!(
                                 account_id,
@@ -522,7 +507,6 @@ pub(super) async fn handle_transport_events(
                                 &mut *server,
                                 &mut *turned_away,
                                 client_id,
-                                now,
                                 KickCode::BannedNow,
                                 "This account is banned.",
                                 None,
@@ -574,7 +558,6 @@ pub(super) async fn handle_transport_events(
                                     &mut *server,
                                     &mut *turned_away,
                                     client_id,
-                                    now,
                                     KickCode::Unknown,
                                     COULD_NOT_LOAD,
                                     None,
@@ -688,20 +671,26 @@ pub(super) async fn handle_transport_events(
                     }
                     Err(e) => {
                         tracing::warn!(char_id, error = %e, "failed to load character");
+                        // Only one that is gone is told so. (Nobody ever read
+                        // this before 2026-12-31: the disconnect that followed
+                        // it threw it away.)
+                        let why = match e {
+                            crate::error::DbError::NotFound => "character not found",
+                            crate::error::DbError::Sqlx(_) => COULD_NOT_LOAD,
+                        };
                         turn_away(
                             &mut *server,
                             &mut *turned_away,
                             client_id,
-                            now,
                             KickCode::Unknown,
-                            "character not found",
+                            why,
                             None,
                         );
                     }
                 }
             }
             ServerEvent::ClientDisconnected { client_id, reason } => {
-                tracing::info!(%client_id, ?reason, "client disconnected (transport)");
+                tracing::debug!(%client_id, ?reason, "client disconnected (transport)");
 
                 // A login that was refused has gone. Because client_id ==
                 // char_id, a body may be lingering linkdead under the same id
@@ -712,14 +701,18 @@ pub(super) async fn handle_transport_events(
                 if turned_away.remove(&client_id).is_some() {
                     continue;
                 }
-                // A client that was dropped for a panic is linkdead already
-                // (`drop_panicked`); this is the transport saying so as well.
-                if connections
-                    .get(&client_id)
-                    .is_some_and(|c| c.linkdead_since.is_some())
-                {
+                // The body has been linkdead for a while, and this is not the
+                // end of its session: its player knocked again too soon
+                // (`may_knock`) and was sent away without a word, or it was
+                // dropped for a panic (`drop_panicked`) and this is the
+                // transport saying so as well. Its half minute runs on.
+                let body = connections.get(&client_id);
+                if body.is_some_and(|c| c.linkdead_since.is_some()) {
                     tracing::debug!(%client_id, "the body is linkdead already");
                     continue;
+                }
+                if body.is_some() {
+                    tracing::info!(%client_id, ?reason, "client disconnected (transport)");
                 }
 
                 // Camp + linkdead: a CLEAN leave (Quit Game, or a completed
@@ -797,13 +790,15 @@ fn turn_away(
     server: &mut RenetServer,
     turned_away: &mut HashMap<ClientId, Instant>,
     client_id: ClientId,
-    now: Instant,
     code: KickCode,
     reason: &str,
     reconnect_after_secs: Option<u32>,
 ) {
     handlers::send_kick_with_reconnect(server, client_id, code, reason, reconnect_after_secs);
-    turned_away.insert(client_id, now);
+    // From now and not from the top of the tick, which a database that would
+    // not answer may have held up for longer than the reason is given to get
+    // there.
+    turned_away.insert(client_id, Instant::now());
 }
 
 /// Mark a connection whose transport is gone without a clean leave as
@@ -1026,14 +1021,14 @@ mod tests {
     // silently, so pin it.
     #[test]
     fn user_data_roundtrips_account_id_and_gm_flag() {
-        use super::{parse_account_id_from_user_data, parse_is_gm_from_user_data};
+        use crate::world::{account_in, gm_in};
         let mut ud = [0u8; 256];
         ud[..8].copy_from_slice(&12345i64.to_le_bytes());
         ud[8] = 1;
-        assert_eq!(parse_account_id_from_user_data(ud), 12345);
-        assert!(parse_is_gm_from_user_data(ud));
+        assert_eq!(account_in(&ud), 12345);
+        assert!(gm_in(&ud));
         ud[8] = 0;
-        assert!(!parse_is_gm_from_user_data(ud));
+        assert!(!gm_in(&ud));
     }
 
     /// One token lets the same address in again and again until it runs out,

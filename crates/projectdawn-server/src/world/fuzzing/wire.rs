@@ -58,15 +58,22 @@ impl std::ops::AddAssign for WireReport {
 
 /// One end of a session: a socket of its own, the sealed session over it, and
 /// the library's channels over that.
-struct Peer {
+pub(in crate::world) struct Peer {
     id: ClientId,
     socket: UdpSocket,
-    netcode: NetcodeClient,
+    pub(in crate::world) netcode: NetcodeClient,
     renet: RenetClient,
 }
 
 impl Peer {
     fn new(id: ClientId, world: SocketAddr) -> Self {
+        Self::of(id, id as i64, world)
+    }
+
+    /// The character `id` of the account `account`.
+    pub(in crate::world) fn of(id: ClientId, account: i64, world: SocketAddr) -> Self {
+        let mut user_data = [0u8; 256];
+        user_data[..8].copy_from_slice(&account.to_le_bytes());
         let connect_token = ConnectToken::generate(
             START,
             WORLD_PROTOCOL_ID,
@@ -74,7 +81,7 @@ impl Peer {
             id,
             15,
             vec![world],
-            None,
+            Some(&user_data),
             &KEY,
         )
         .expect("a token for one address");
@@ -88,7 +95,7 @@ impl Peer {
     }
 
     /// Reads what has come, and sends what the session and its channels owe.
-    fn turn(&mut self) {
+    pub(in crate::world) fn turn(&mut self) {
         let mut buffer = [0u8; 1400];
         while let Ok((len, _)) = self.socket.recv_from(&mut buffer) {
             if let Some(packet) = self.netcode.process_packet(&mut buffer[..len]) {
@@ -120,26 +127,31 @@ impl Peer {
     }
 }
 
-fn loopback() -> UdpSocket {
+pub(in crate::world) fn loopback() -> UdpSocket {
     let socket = UdpSocket::bind("127.0.0.1:0").expect("a loopback socket");
     socket.set_nonblocking(true).expect("nonblocking");
     socket
 }
 
 /// The world's side: its transport, the channels over it, and what it heard.
-struct World {
-    at: SocketAddr,
-    transport: WorldTransport,
-    server: RenetServer,
+pub(in crate::world) struct World {
+    pub(in crate::world) at: SocketAddr,
+    pub(in crate::world) transport: WorldTransport,
+    pub(in crate::world) server: RenetServer,
     heard: Vec<(ClientId, Vec<u8>)>,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(in crate::world) fn new() -> Self {
+        Self::begun_at(START)
+    }
+
+    /// A world whose machine's clock stood at `start`, since 1970.
+    pub(in crate::world) fn begun_at(start: Duration) -> Self {
         let socket = loopback();
         let at = socket.local_addr().expect("its address");
         let config = ServerConfig {
-            current_time: START,
+            current_time: start,
             max_clients: PLACES,
             protocol_id: WORLD_PROTOCOL_ID,
             public_addresses: vec![at],
@@ -154,10 +166,10 @@ impl World {
     }
 
     /// A tick's worth of the network, as the world loop does it.
-    fn turn(&mut self) {
+    pub(in crate::world) fn turn(&mut self) {
         self.server.update(TICK_DT);
         self.transport
-            .update(TICK_DT, &mut self.server)
+            .advance(TICK_DT, &mut self.server)
             .expect("the loopback");
         while self.server.get_event().is_some() {}
         for id in self.server.clients_id() {

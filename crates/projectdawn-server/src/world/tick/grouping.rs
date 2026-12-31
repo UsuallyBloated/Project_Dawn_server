@@ -23,13 +23,12 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
     // 4hb. Track 6 sub-task 5 — group-intent processing.
     //      Invite: resolve target_name → char_id, record pending
     //      invite, forward GroupInvited to invitee.
-    //      Accept: GroupManager.accept; fan GroupRoster to all
-    //      members on success.
-    //      Leave: GroupManager.leave; fan roster (or empty for
-    //      dissolved) to remaining + the leaver.
-    //      Kick: leader-only action; remove target; fan rosters.
-    //      Every live roster goes out through
-    //      `handlers::fan_current_roster` (levels, classes, row seed).
+    //      Accept: GroupManager.accept.
+    //      Leave: GroupManager.leave; an empty roster to the leaver, and
+    //      to who is left when the group ends with it.
+    //      Kick: leader-only action; the same for the one removed.
+    //      Every live roster goes out once a tick, after all of these
+    //      (`refan_stale_rosters`).
 
     for intent in group_invite_intents.drain(..) {
         // Resolve target by name (case-insensitive). The
@@ -65,14 +64,23 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             .get(&(intent.inviter as ClientId))
             .map(|c| c.name.clone())
             .unwrap_or_default();
-        let _gid = group_manager.record_invite(intent.inviter as ClientId, target_cid);
-        handlers::send_group_invited(&mut *server, target_cid, intent.inviter, from_name);
-        // The inviter is told once the invitation has gone out (the client
-        // used to say so itself, whether or not the name was anyone's).
         let target_name = connections
             .get(&target_cid)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| intent.target_name.clone());
+        // Asked first, and only then written down: nobody can take up an
+        // invitation they were never shown.
+        if !handlers::send_group_invited(&mut *server, target_cid, intent.inviter, from_name) {
+            handlers::send_refusal(
+                &mut *server,
+                intent.inviter as ClientId,
+                &format!("{target_name} did not hear that. Try again in a moment."),
+            );
+            continue;
+        }
+        let _gid = group_manager.record_invite(intent.inviter as ClientId, target_cid);
+        // The inviter is told once the invitation has gone out (the client
+        // used to say so itself, whether or not the name was anyone's).
         handlers::send_system_line(
             &mut *server,
             intent.inviter as ClientId,
@@ -95,7 +103,7 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
                 gid,
                 "GroupAccept — invitee joined"
             );
-            handlers::fan_current_roster(&mut *server, connections, group_manager, gid);
+            mark_roster_stale(connections, invitee_cid);
             handlers::send_system_line(&mut *server, invitee_cid, "You have joined the group.");
         } else {
             tracing::debug!(
@@ -128,8 +136,8 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
                 // Survivors (0 or 1) also need a dissolution notice
                 // so their HUD clears.
                 handlers::fan_group_ended(&mut *server, &remaining, gid);
-            } else {
-                handlers::fan_current_roster(&mut *server, connections, group_manager, gid);
+            } else if let Some(member) = remaining.first() {
+                mark_roster_stale(connections, *member);
             }
         } else {
             handlers::send_refusal(&mut *server, cid, "You aren't in a group.");
@@ -208,8 +216,8 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             if dissolved {
                 // Survivors (0 or 1) also need a dissolution notice.
                 handlers::fan_group_ended(&mut *server, &remaining, gid);
-            } else {
-                handlers::fan_current_roster(&mut *server, connections, group_manager, gid);
+            } else if let Some(member) = remaining.first() {
+                mark_roster_stale(connections, *member);
             }
         }
     }
@@ -310,10 +318,11 @@ fn mark_roster_stale(connections: &mut HashMap<ClientId, PerConnection>, member:
 /// Re-send the roster of every group with a member whose roster went stale
 /// this tick (`PerConnection::group_roster_stale`): a level moved
 /// (`progression::award_xp`), so group-mates see a level-up, or a death's
-/// de-level, at once (PD_W0031); or the leader changed the loot mode or passed
-/// the lead on. One roster per group however often any of it happened: a
-/// leader who set the mode a few hundred times in one packet cut the whole
-/// group off (until 2026-12-31).
+/// de-level, at once (PD_W0031); somebody joined, left or was removed; or the
+/// leader changed the loot mode or passed the lead on. One roster per group
+/// however often any of it happened: a leader who set the mode a few hundred
+/// times in one packet cut the whole group off (until 2026-12-31), and so did
+/// a dozen who joined and left in every tick.
 pub(super) fn refan_stale_rosters(world: &mut WorldState) {
     let WorldState {
         server,

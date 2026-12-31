@@ -5,7 +5,7 @@ use super::*;
 
 /// Whether `owner` may strike `target`, as things stand now: a creature of the
 /// world's own, always; a player, or somebody's pet, by the rules of
-/// `combat`; and nobody who has left the world.
+/// `combat`; and nothing and nobody that has left the world.
 pub(super) fn may_strike(
     owner: &PerConnection,
     target: EntityId,
@@ -17,9 +17,10 @@ pub(super) fn may_strike(
             t.in_world && combat::can_attack(owner, t, owner.zone.as_deref(), t.zone.as_deref())
         });
     }
-    match enemies.get(&target).and_then(|e| e.owner) {
-        None => true,
-        Some(other) => {
+    match enemies.get(&target).map(|e| e.owner) {
+        None => false,
+        Some(None) => true,
+        Some(Some(other)) => {
             other != owner.char_id as EntityId
                 && connections
                     .get(&(other as ClientId))
@@ -34,7 +35,9 @@ pub(super) fn may_strike(
 /// Until 2026-12-31 this was asked once, when the order was given. Either side
 /// could turn /pvp off after that, and the pet went on until its target was
 /// dead: they could not strike back, and it found them again when they logged
-/// in once more.
+/// in once more. Nor may it go on at what is no longer there: somebody's pet
+/// that was put away, a creature that was charmed and has another id since. It
+/// stood set on nothing, for good if it was on guard.
 fn may_go_on_at(
     pet: &Entity,
     connections: &HashMap<ClientId, PerConnection>,
@@ -470,18 +473,10 @@ pub(super) fn run_enemy_ai(
             if events.healed_home {
                 healed_home.push((entity.id, entity.hp, entity.max_hp));
             }
-            // Re-fan the status snapshot when the set of names on the
-            // entity changed (a DoT or CC landing or running out).
-            // The signature carries whole seconds, so a same-name refresh
-            // (a re-cast DoT, a stronger snare) re-fans too, once a
-            // second while anything is on the mob and never otherwise.
-            let signature: Vec<String> = entity
-                .status_pairs()
-                .into_iter()
-                .map(|(n, secs)| format!("{n}:{}", secs.max(0.0) as u32))
-                .collect();
-            if signature != entity.last_status_fanned {
-                entity.last_status_fanned = signature;
+            // What is on it is told again when that is another than the
+            // clients' own countdowns make it: a DoT or CC landed, was cast
+            // again or ran out.
+            if entity.status_moved(now) {
                 status_changed.push(entity.id);
             }
             let new_enemy_cell = aoi::cell_for(entity.pos.x, entity.pos.z);
@@ -1313,9 +1308,90 @@ pub(super) async fn clean_up_enemy_corpses(
 
     // The spell bar, written as soon as it changes (a memorize is
     // deliberate and rare; the 60 s checkpoint would lose one to a crash).
-    for (char_id, gems, seeded) in spell_gem_saves.drain(..) {
+    for (char_id, (gems, seeded)) in spell_gem_saves.drain() {
         if let Err(e) = db::save_spell_gems(pool, char_id, &gems, seeded).await {
             tracing::warn!(char_id, error = %e, "save_spell_gems failed; the bar is live in memory but not persisted");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pet goes on at what is there and may be struck: a creature of the
+    /// world's, and somebody or their pet while both have /pvp on. Not at one
+    /// who has gone, nor at an id nothing answers to.
+    #[test]
+    fn a_pet_goes_on_only_at_what_is_there_and_may_be_struck() {
+        const OWNER: ClientId = 1;
+        const OTHER: ClientId = 2;
+        let now = Instant::now();
+        let mut enemies: HashMap<EntityId, Entity> = HashMap::new();
+        let mut put = |owner: Option<ClientId>| {
+            let template = pet_templates::lookup("skeleton").expect("a skeleton");
+            let mut e = Entity::from_spawn(0, Vec3f::ZERO, template, now);
+            if owner.is_some() {
+                e.id = entity::mint_pet_id();
+                e.owner = owner;
+            }
+            let id = e.id;
+            enemies.insert(id, e);
+            id
+        };
+        let (pet, theirs, wild) = (put(Some(OWNER)), put(Some(OTHER)), put(None));
+        let gone = put(None);
+        enemies.remove(&gone);
+        let people = |flags: [bool; 2], there: bool| -> HashMap<ClientId, PerConnection> {
+            [OWNER, OTHER]
+                .into_iter()
+                .zip(flags)
+                .map(|(id, pvp)| {
+                    let mut spawn = crate::world::fuzzing::spawn();
+                    spawn.char_id = id as i64;
+                    let mut conn = PerConnection::from_spawn(spawn, now);
+                    conn.in_world = id == OWNER || there;
+                    conn.pvp_override_on = pvp;
+                    (id, conn)
+                })
+                .collect()
+        };
+        let both = [true, true];
+        for (what, target, flags, there, may) in [
+            ("nothing at all", None, both, true, true),
+            ("a creature", Some(wild), [false, false], true, true),
+            ("a creature that has gone", Some(gone), both, true, false),
+            ("somebody", Some(OTHER), both, true, true),
+            (
+                "somebody, its owner flagged alone",
+                Some(OTHER),
+                [true, false],
+                true,
+                false,
+            ),
+            (
+                "somebody flagged alone",
+                Some(OTHER),
+                [false, true],
+                true,
+                false,
+            ),
+            ("somebody who is not there", Some(OTHER), both, false, false),
+            ("somebody never heard of", Some(77), both, true, false),
+            ("their pet", Some(theirs), both, true, true),
+            (
+                "their pet, its owner not flagged",
+                Some(theirs),
+                [true, false],
+                true,
+                false,
+            ),
+        ] {
+            let mut mine = enemies.remove(&pet).expect("the pet");
+            mine.target = target;
+            let goes_on = may_go_on_at(&mine, &people(flags, there), &enemies);
+            assert_eq!(goes_on, may, "{what}");
+            enemies.insert(pet, mine);
         }
     }
 }

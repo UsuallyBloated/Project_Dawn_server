@@ -222,10 +222,9 @@ pub struct Entity {
     /// dies, ports or logs out, so nothing can be tagged and left to die
     /// from safety.
     pub active_dots: Vec<ActiveDot>,
-    /// The status names (buffs, DoTs, CC) last fanned as this entity's
-    /// BuffSnapshot; the AI sweep re-fans when the set changes, so the
-    /// target frame shows what is on a mob (spell batch step 5).
-    pub last_status_fanned: Vec<String>,
+    /// What was last told of the effects on this entity (its buffs, DoTs and
+    /// CC with the seconds each had left), and when (`status_moved`).
+    pub status_told: Option<(Vec<(String, f32)>, Instant)>,
 
     /// Track 11 — player-owned pet. `None` for world-spawned enemies
     /// (the default); `Some(owner_char_id)` for pets summoned via
@@ -537,7 +536,7 @@ impl Entity {
             last_bcast_at: None,
             active_cc: Vec::new(),
             active_dots: Vec::new(),
-            last_status_fanned: Vec::new(),
+            status_told: None,
             owner: None,
             command_at: None,
             charm_expires_at: None,
@@ -617,7 +616,7 @@ impl Entity {
             last_bcast_at: None,
             active_cc: Vec::new(),
             active_dots: Vec::new(),
-            last_status_fanned: Vec::new(),
+            status_told: None,
             owner: Some(owner),
             command_at: None,
             charm_expires_at: None,
@@ -1949,8 +1948,8 @@ impl Entity {
 
     /// Everything on this entity that a target frame shows, as the
     /// BuffSnapshot pairs (name, seconds left): its buffs, its DoTs, and its
-    /// crowd control under plain labels. The AI sweep fans it whenever the
-    /// set of names changes (spell batch step 5).
+    /// crowd control under plain labels. The AI sweep fans it whenever it is
+    /// no longer what the clients count down to (`status_moved`).
     pub fn status_pairs(&self) -> Vec<(String, f32)> {
         let mut pairs = super::buffs::snapshot_pairs(&self.active_buffs);
         for d in &self.active_dots {
@@ -1967,6 +1966,34 @@ impl Entity {
             pairs.push((label.to_string(), cc.remaining.max(0.0)));
         }
         pairs
+    }
+
+    /// Whether the effects on this entity are others than were last told, with
+    /// the time since taken off each (the clients count them down themselves):
+    /// one is new, has ended, or was cast again. Notes them as told if so.
+    ///
+    /// Told once a second for each effect until 2026-12-31, whole lists of
+    /// them: ten pets with everything on them sent everybody in the square
+    /// fifteen kilobytes a second for ten minutes, and nobody had to touch a
+    /// key.
+    pub fn status_moved(&mut self, now: Instant) -> bool {
+        let on = self.status_pairs();
+        let same = match &self.status_told {
+            None => on.is_empty(),
+            Some((told, at)) => {
+                let gone = now.saturating_duration_since(*at).as_secs_f32();
+                told.len() == on.len()
+                    && told.iter().zip(&on).all(|((was, had), (is, has))| {
+                        // One that has no end reads the same for good.
+                        let for_good = had == has && *has >= super::buffs::FOR_GOOD_SECS;
+                        was == is && (for_good || (had - gone - has).abs() < 1.0)
+                    })
+            }
+        };
+        if !same {
+            self.status_told = Some((on, now));
+        }
+        !same
     }
 
     pub fn is_mezzed(&self) -> bool {
@@ -3814,6 +3841,47 @@ mod tests {
             named_id: Some(id.into()),
             ..template()
         }
+    }
+
+    /// The clients count an effect down by themselves, so it is told when it
+    /// lands, when it is cast again and when it ends, and not as it runs out.
+    #[test]
+    fn effects_are_told_when_they_change_and_not_as_they_run_out() {
+        const DECAY_SECS: f32 = 18.0;
+        let start = Instant::now();
+        let after = |secs: u64| start + Duration::from_secs(secs);
+        let decay = || ActiveDot {
+            name: "Dark Decay".into(),
+            caster: 1,
+            dps: 1.0,
+            dmg_type: protocol::world::DamageType::Physical,
+            remaining: DECAY_SECS,
+            tick_acc: 0.0,
+            ticks_left: 0,
+        };
+        let mut e = idle_entity();
+        assert!(!e.status_moved(start), "there is nothing on it");
+        let shield =
+            super::super::buffs::ActiveBuff::new_hot("Stone".into(), 1.0, f32::INFINITY, start);
+        e.active_buffs.push(shield);
+        e.apply_dot(decay());
+        assert!(e.status_moved(start), "it has landed");
+        for secs in 0..=16 {
+            e.active_dots[0].remaining = DECAY_SECS - secs as f32;
+            assert!(!e.status_moved(after(secs)), "{secs} s on");
+        }
+        e.apply_dot(decay());
+        assert!(e.status_moved(after(16)), "cast again");
+        assert!(!e.status_moved(after(16)), "and told");
+        e.active_dots.clear();
+        assert!(e.status_moved(after(17)), "it is over");
+        assert!(!e.status_moved(after(9_000)), "what never ends stands");
+        e.active_buffs.clear();
+        assert!(e.status_moved(after(9_001)));
+        assert!(
+            !e.status_moved(after(9_002)),
+            "there is nothing on it again"
+        );
     }
 
     // ── Position broadcast gate ───────────────────────────────────────────

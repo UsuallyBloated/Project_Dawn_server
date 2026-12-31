@@ -42,7 +42,7 @@ struct CastWorld<'a> {
     loot_bags: &'a mut HashMap<EntityId, LootBag>,
     group_manager: &'a mut GroupManager,
     terrain: &'a std::sync::Arc<crate::world::terrain::Terrain>,
-    bind_intents: &'a mut Vec<(i64, Option<String>, (f32, f32, f32))>,
+    bind_intents: &'a mut HashMap<i64, BoundAt>,
 }
 
 pub(super) fn apply_casts(
@@ -2029,7 +2029,7 @@ fn cast_bind(ctx: CastContext<'_>, w: CastWorld<'_>) {
     };
     let pos = bc.pos.into_tuple();
     bc.bind = Some(crate::db::BindPoint { pos });
-    bind_intents.push((bc.char_id, bc.zone.clone(), pos));
+    bind_intents.insert(bc.char_id, (bc.zone.clone(), pos));
     tracing::info!(
         char_id = intent.caster,
         bound = bound_cid,

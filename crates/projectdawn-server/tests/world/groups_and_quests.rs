@@ -754,7 +754,7 @@ async fn the_server_confirms_a_group_command_when_it_is_done() {
     a.send_pvp_toggle(true);
     lines_through(&mut a, "PvP override: on").await;
     a.send_pvp_toggle(false);
-    lines_through(&mut a, "PvP override: off").await;
+    lines_through(&mut a, "PvP override: off in 10 seconds").await;
     a.send_autosplit(false);
     lines_through(&mut a, "Auto-split loot: off").await;
     a.send_autosplit(false);

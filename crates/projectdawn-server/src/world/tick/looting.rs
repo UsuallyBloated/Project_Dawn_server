@@ -12,6 +12,49 @@ pub(super) fn corpse_emptied_by_loot(had_content: bool, empty_now: bool) -> bool
     had_content && empty_now
 }
 
+/// What somebody is told who reaches for a bag or a body that is not there, or
+/// is too far away: one answer for both, so that asking by id says from
+/// nowhere what lies where.
+const OUT_OF_REACH: &str = "That is gone, or out of your reach.";
+
+/// Whose turn it is to take from `bag`, where it is anybody's: the first reach
+/// into a Round Robin group's kill gives it to the next of them who could take
+/// it now, and moves the group's turn on. `None`: anyone with rights to it.
+///
+/// It stays theirs while they are there. Somebody whose link has dropped, or
+/// who has left the group, cannot take it, and until 2026-12-31 nobody else
+/// could either: it lay there, coin and all, until it was gone.
+fn whose_turn(
+    bag: &mut LootBag,
+    connections: &HashMap<ClientId, PerConnection>,
+    group_manager: &mut GroupManager,
+) -> Option<ClientId> {
+    let killer = bag.owner_killer?;
+    let here = |id: &ClientId| {
+        connections
+            .get(id)
+            .is_some_and(|c| c.in_world && c.linkdead_since.is_none())
+    };
+    let still =
+        |id: &ClientId| here(id) && (*id == killer || group_manager.same_group(*id, killer));
+    if let Some(turn) = bag.assigned_looter.filter(still) {
+        return Some(turn);
+    }
+    let bag_pos = bag.pos;
+    bag.assigned_looter = group_manager.next_loot_turn(killer, |id| {
+        // Never the dead, nor someone who cannot loot (in flight, or aboard a
+        // vehicle): the turn would be wasted.
+        here(&id)
+            && connections.get(&id).is_some_and(|c| {
+                !c.untouchable()
+                    && !c.death_processed
+                    && c.hp > 0.0
+                    && c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE
+            })
+    });
+    bag.assigned_looter
+}
+
 pub(super) async fn apply_loot_intents(
     world: &mut WorldState,
     q: &mut Intents,
@@ -38,9 +81,8 @@ pub(super) async fn apply_loot_intents(
     //      stack(s), send LootGranted privately to the looter, and
     //      either re-broadcast LootBagSpawn (bag still has items)
     //      or EntityDespawn (bag is empty) to every in_world peer.
-    //      Out-of-range / unknown-bag / out-of-slot intents drop
-    //      silently — the GDScript UI already gates the click on
-    //      LOOT_RANGE so a legitimate user can't trip this.
+    //      Every refusal is answered: a loot window stays open when
+    //      its player walks off or somebody else empties the bag.
     //
     //      Everyone who took an item out of a loot bag this tick (here or
     //      by the ground pickup in 4jc) is saved once after both phases.
@@ -49,7 +91,8 @@ pub(super) async fn apply_loot_intents(
     //      checkpoint, a crash would lose it, the dropper's own regrab
     //      included.
     let mut bag_looters: Vec<ClientId> = Vec::new();
-    let mut changed_bags: Vec<EntityId> = Vec::new();
+    // The bags something was taken from, and who took it.
+    let mut changed_bags: Vec<(EntityId, Vec<ClientId>)> = Vec::new();
     if !loot_intents.is_empty() {
         for intent in loot_intents.drain(..) {
             let Some(looter_conn) = connections.get(&(intent.looter as ClientId)) else {
@@ -82,6 +125,11 @@ pub(super) async fn apply_loot_intents(
                         continue;
                     };
                     if !(corpse.pos.distance_to(looter_pos) <= LOOT_PICKUP_RANGE) {
+                        handlers::send_loot_rejected(
+                            &mut *server,
+                            looter_cid,
+                            OUT_OF_REACH.to_string(),
+                        );
                         continue;
                     }
                     if corpse.owner_char != intent.looter as i64 {
@@ -424,12 +472,15 @@ pub(super) async fn apply_loot_intents(
                 continue;
             }
 
-            let Some(bag) = loot_bags.get_mut(&intent.bag_id) else {
+            let within = |b: &&mut LootBag| b.pos.distance_to(looter_pos) <= LOOT_PICKUP_RANGE;
+            let Some(bag) = loot_bags.get_mut(&intent.bag_id).filter(within) else {
+                handlers::send_loot_rejected(
+                    &mut *server,
+                    intent.looter as ClientId,
+                    OUT_OF_REACH.to_string(),
+                );
                 continue;
             };
-            if !(bag.pos.distance_to(looter_pos) <= LOOT_PICKUP_RANGE) {
-                continue;
-            }
             // Loot rights: only the kill-creditor and their group may
             // take an owned corpse. Public bags (dropped items) are
             // open to anyone in range. Strangers are rejected; a
@@ -448,43 +499,24 @@ pub(super) async fn apply_loot_intents(
                 );
                 continue;
             }
-            // Round Robin: the first loot attempt claims this corpse
-            // for the next eligible group member (online + within the
-            // coin-share range), advancing the group's turn; only they
-            // may take its items. FFA / solo / public bags are
-            // unrestricted (next_loot_turn returns None). The coin
-            // block below ignores the turn, but a rejected click
+            // Round Robin (`whose_turn`): only they may take its items. The
+            // coin block below ignores the turn, but a rejected click
             // `continue`s before it — so coin is only ever paid out to
             // the rightful looter, not whoever clicks first.
-            if let Some(owner_cid) = bag.owner_killer {
-                if bag.assigned_looter.is_none() {
-                    let bag_pos = bag.pos;
-                    bag.assigned_looter = group_manager.next_loot_turn(owner_cid, |cand| {
-                        connections
-                            .get(&cand)
-                            // Never someone who cannot loot (in flight, or
-                            // aboard a vehicle): the turn would be wasted.
-                            .map(|c| {
-                                !c.untouchable() && c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE
-                            })
-                            .unwrap_or(false)
-                    });
-                }
-                if let Some(turn) = bag.assigned_looter {
-                    if (intent.looter as ClientId) != turn {
-                        tracing::info!(
-                            char_id = intent.looter,
-                            bag_id = intent.bag_id,
-                            assigned = turn,
-                            "loot rejected: not your turn (round robin)"
-                        );
-                        handlers::send_loot_rejected(
-                            &mut *server,
-                            intent.looter as ClientId,
-                            "Not your turn to loot.".to_string(),
-                        );
-                        continue;
-                    }
+            if let Some(turn) = whose_turn(bag, connections, group_manager) {
+                if (intent.looter as ClientId) != turn {
+                    tracing::info!(
+                        char_id = intent.looter,
+                        bag_id = intent.bag_id,
+                        assigned = turn,
+                        "loot rejected: not your turn (round robin)"
+                    );
+                    handlers::send_loot_rejected(
+                        &mut *server,
+                        intent.looter as ClientId,
+                        "Not your turn to loot.".to_string(),
+                    );
+                    continue;
                 }
             }
             // Validate the slot BEFORE paying any coin. This check used to
@@ -516,6 +548,7 @@ pub(super) async fn apply_loot_intents(
             // among online group members within GROUP_SHARE_RANGE
             // of the corpse, remainder copper to the looter.
             let mut taken = false;
+            let mut bags_full = false;
             if bag.coins != protocol::world::Coins::ZERO {
                 taken = true;
                 let pot = bag.coins.total_copper();
@@ -687,6 +720,7 @@ pub(super) async fn apply_loot_intents(
                     }
                 }
                 if leftover_count > 0 {
+                    bags_full = true;
                     let left = loot::LootItemStack {
                         item_path: path,
                         count: leftover_count,
@@ -701,7 +735,10 @@ pub(super) async fn apply_loot_intents(
                     );
                 }
             }
-            if !taken {
+            // Whatever else came with it: a body's coin goes to the purse, and
+            // the window showed the coin gone and the item still there, with
+            // no word of why.
+            if bags_full {
                 handlers::send_loot_rejected(
                     &mut *server,
                     intent.looter as ClientId,
@@ -721,14 +758,18 @@ pub(super) async fn apply_loot_intents(
                         handlers::send_entity_despawn(&mut *server, recipient, bag_id);
                     }
                 }
-            } else if taken && !changed_bags.contains(&bag_id) {
-                changed_bags.push(bag_id);
+            } else if taken {
+                let looter_cid = intent.looter as ClientId;
+                match changed_bags.iter_mut().find(|(id, _)| *id == bag_id) {
+                    Some((_, takers)) => takers.push(looter_cid),
+                    None => changed_bags.push((bag_id, vec![looter_cid])),
+                }
             }
         }
         // What is left in the bags something was taken from, once each however
         // many hands were in them. (Sent for every message until 2026-12-31,
         // the whole bag to everybody in view, with something taken or not.)
-        for bag_id in changed_bags {
+        for (bag_id, takers) in changed_bags {
             let Some(bag) = loot_bags.get(&bag_id) else {
                 continue;
             };
@@ -738,7 +779,7 @@ pub(super) async fn apply_loot_intents(
                 .copied()
                 .filter(|id| visible.contains(id))
                 .collect();
-            show_bag(&mut *server, &to, bag);
+            show_bag_to(&mut *server, &to, &takers, bag);
         }
     }
 
@@ -760,12 +801,9 @@ pub(super) async fn apply_loot_intents(
             }
             let looter_pos = looter_conn.pos;
             let (stack, dropped_by_a_player) = {
-                // One answer for a bag out of reach and an id that is none, so
-                // that asking by id says from nowhere what lies where.
                 let within = |b: &&mut LootBag| b.pos.distance_to(looter_pos) <= LOOT_PICKUP_RANGE;
                 let Some(bag) = loot_bags.get_mut(&bag_id).filter(within) else {
-                    let line = "That is gone, or out of your reach.";
-                    handlers::send_refusal(&mut *server, looter_cid, line);
+                    handlers::send_refusal(&mut *server, looter_cid, OUT_OF_REACH);
                     continue;
                 };
                 if !bag.can_loot(looter_cid, group_manager) {
@@ -784,34 +822,20 @@ pub(super) async fn apply_loot_intents(
                 // Round Robin claims the turn exactly as the loot-window
                 // path does — a left-click pickup must not dodge the
                 // group's rotation.
-                if let Some(owner_cid) = bag.owner_killer {
-                    if bag.assigned_looter.is_none() {
-                        let bag_pos = bag.pos;
-                        bag.assigned_looter = group_manager.next_loot_turn(owner_cid, |cand| {
-                            connections
-                                .get(&cand)
-                                .map(|c| {
-                                    !c.untouchable()
-                                        && c.pos.distance_to(bag_pos) <= GROUP_SHARE_RANGE
-                                })
-                                .unwrap_or(false)
-                        });
-                    }
-                    if let Some(turn) = bag.assigned_looter {
-                        if looter_cid != turn {
-                            tracing::info!(
-                                looter,
-                                bag_id,
-                                assigned = turn,
-                                "pickup rejected: not your turn (round robin)"
-                            );
-                            handlers::send_loot_rejected(
-                                &mut *server,
-                                looter_cid,
-                                "Not your turn to loot.".to_string(),
-                            );
-                            continue;
-                        }
+                if let Some(turn) = whose_turn(bag, connections, group_manager) {
+                    if looter_cid != turn {
+                        tracing::info!(
+                            looter,
+                            bag_id,
+                            assigned = turn,
+                            "pickup rejected: not your turn (round robin)"
+                        );
+                        handlers::send_loot_rejected(
+                            &mut *server,
+                            looter_cid,
+                            "Not your turn to loot.".to_string(),
+                        );
+                        continue;
                     }
                 }
                 if bag.items.len() != 1 || bag.coins != protocol::world::Coins::ZERO {
@@ -1000,7 +1024,76 @@ pub(super) async fn remove_corpse(
 
 #[cfg(test)]
 mod tests {
-    use super::corpse_emptied_by_loot;
+    use super::*;
+
+    /// A turn stays with whoever has it while they are there to take it: with
+    /// their link gone, or out of the group, it goes on to the next; and it is
+    /// never given to the dead or the far away. Until 2026-12-31 it stayed with
+    /// somebody who had gone, and what lay there was nobody's until it was
+    /// gone too, the coin with it.
+    #[test]
+    fn a_turn_stays_with_nobody_who_has_gone() {
+        const KILLER: ClientId = 1;
+        let now = Instant::now();
+        let mut connections: HashMap<ClientId, PerConnection> = HashMap::new();
+        let mut group = GroupManager::new();
+        for id in 1..=4 {
+            let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+            conn.in_world = true;
+            conn.pos = Vec3f::ZERO;
+            connections.insert(id, conn);
+            if id != KILLER {
+                group.record_invite(KILLER, id);
+                assert!(group.accept(id, KILLER).is_some());
+            }
+        }
+        let new_bag = |killer| {
+            let name = "Gnoll".to_string();
+            LootBag::new(
+                Vec3f::ZERO,
+                Vec::new(),
+                Default::default(),
+                name,
+                killer,
+                now,
+            )
+        };
+        let mut bag = new_bag(Some(KILLER));
+        let turn = |bag: &mut LootBag, conns: &_, group: &mut _| whose_turn(bag, conns, group);
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(1));
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(1), "still");
+        let mut bag = new_bag(Some(KILLER));
+        assert_eq!(
+            turn(&mut bag, &connections, &mut group),
+            Some(2),
+            "the next"
+        );
+
+        // Its link drops; the one after is dead, and the last a long way off,
+        // so it is the killer's.
+        connections.get_mut(&2).expect("two").linkdead_since = Some(now);
+        connections.get_mut(&3).expect("three").hp = 0.0;
+        connections.get_mut(&4).expect("four").pos.x = GROUP_SHARE_RANGE + 1.0;
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(1));
+        // Dead or far away with the turn already theirs, they may come back.
+        connections.get_mut(&1).expect("one").hp = 0.0;
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(1));
+
+        // Four comes near, has a turn, and leaves the group.
+        connections.get_mut(&4).expect("four").pos.x = 0.0;
+        let mut bag = new_bag(Some(KILLER));
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(4));
+        group.leave(4);
+        connections.get_mut(&1).expect("one").hp = 1.0;
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(1));
+        // And one who has left the world altogether.
+        connections.remove(&1);
+        connections.get_mut(&3).expect("three").hp = 1.0;
+        assert_eq!(turn(&mut bag, &connections, &mut group), Some(3));
+
+        // Nobody's kill is nobody's turn.
+        assert_eq!(turn(&mut new_bag(None), &connections, &mut group), None);
+    }
 
     #[test]
     fn corpse_lingers_unless_a_loot_emptied_it() {

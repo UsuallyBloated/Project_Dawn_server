@@ -16,14 +16,15 @@
 //!    (found 2026-12-31, in 2.0.0 and in the libraries' source as it stood that
 //!    day; `tests/world/wire.rs` sends all three). `well_formed` is asked of
 //!    every datagram and `honest_packet` of every packet a session unseals.
-//! 2. **A tick reads so many datagrams and no more** (`DATAGRAMS_PER_TICK`),
-//!    and so many of them from one session (`PACKETS_PER_SESSION`). The
-//!    library reads until the socket is empty, which somebody sending faster
-//!    than it reads can put off for good.
-//! 3. **A character holds one place** (`one_place_each`). The library asks
-//!    whether a login's character is connected already of the wrong half of
-//!    the handshake, so one modified client with two characters could take
-//!    every place there is for one of them, and nobody else could log in.
+//! 2. **A tick reads for so long and no longer** (`READ_FOR`), and so many
+//!    packets of one session (`PACKETS_PER_SESSION`). The library reads until
+//!    the socket is empty, which somebody sending faster than it reads can put
+//!    off for good.
+//! 3. **A character holds one place, and an account a few** (`own_places`).
+//!    The library asks whether a login's character is connected already of the
+//!    wrong half of the handshake, so one modified client with two characters
+//!    could take every place there is for one of them, and nobody else could
+//!    log in.
 //! 4. **A panic in the libraries costs what caused it, not the world**
 //!    (`contained`), as one in a message's handler does
 //!    (`tick/intake.rs::handle_batch`). The first rule leaves none that we know
@@ -38,14 +39,27 @@ use std::{
     collections::HashMap,
     io,
     net::{SocketAddr, UdpSocket},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// The most datagrams read off the socket in one tick; the rest wait for the
-/// next one in the operating system's buffer. A game client sends one or two a
-/// frame, so this is a full world (`MAX_CLIENTS`) drawing six hundred frames a
-/// second, and a flood of them costs the tick a few milliseconds.
-pub const DATAGRAMS_PER_TICK: usize = 4096;
+/// How long of a tick may go to reading the socket: what has come by then is
+/// read, and the rest waits for the next tick in the operating system's buffer.
+/// A full world's own packets are read in a millisecond or two.
+///
+/// By the clock and not by a count of datagrams. What is left waiting stands in
+/// front of what honest players send next, and once the buffer is full theirs is
+/// lost, so as much is read as the tick can spare: a count that is safe for the
+/// dearest datagrams there are would stop far too soon at the cheapest, and
+/// anybody can send those, by the hundred thousand a second.
+const READ_FOR: Duration = Duration::from_millis(15);
+
+/// How many datagrams are read between two looks at the clock.
+const READ_AT_ONCE: usize = 64;
+
+/// The most places one account holds at once. A player has one character in the
+/// world, so an honest account comes to two: the session of a game that crashed,
+/// which the world has not missed yet, and the new one, which is told to wait.
+const PLACES_AN_ACCOUNT: usize = 3;
 
 /// The most packets read from one session in a tick. The rest are lost, as a
 /// network loses them, and what matters among them is sent again. A game
@@ -204,32 +218,39 @@ fn contained<R>(read: impl FnOnce() -> R) -> Option<R> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok()
 }
 
-/// Datagrams that were not read, for the journal: told once a minute with how
-/// many there were, since anybody at all can send them.
+/// Something the journal hears of once a minute, with how often it happened:
+/// anybody at all can bring it about, as fast as they can send.
 #[derive(Debug, Default)]
-struct Unread {
+struct Told {
     count: u64,
-    told: Option<Instant>,
+    last: Option<Instant>,
 }
 
-impl Unread {
-    const TOLD_EVERY: Duration = Duration::from_secs(60);
+impl Told {
+    const EVERY: Duration = Duration::from_secs(60);
 
-    fn note(&mut self, from: SocketAddr, now: Instant) {
+    /// It happened. How often since the last line, where one is due.
+    fn again(&mut self) -> Option<u64> {
+        let now = Instant::now();
         self.count += 1;
         if self
-            .told
-            .is_some_and(|t| now.saturating_duration_since(t) < Self::TOLD_EVERY)
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < Self::EVERY)
         {
-            return;
+            return None;
         }
-        self.told = Some(now);
-        tracing::warn!(
-            datagrams = std::mem::take(&mut self.count),
-            last_from = %from,
-            "datagrams no client makes were not read"
-        );
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.count))
     }
+}
+
+/// What this transport has to say to the journal.
+#[derive(Debug, Default)]
+struct Journal {
+    unread: Told,
+    cheats: Told,
+    crowds: Told,
+    clock: Told,
 }
 
 /// The socket, the sessions behind it and the rules above.
@@ -238,9 +259,17 @@ pub struct WorldTransport {
     socket: UdpSocket,
     netcode: NetcodeServer,
     buffer: [u8; NETCODE_MAX_PACKET_BYTES],
+    /// When this was last updated. The sessions' clock is handed the time that
+    /// has gone by and not the length of a tick: the world drops the ticks a
+    /// stall ran past, and a clock that lost them would take every login's
+    /// token for younger than it is, and keep a half-made login's place for as
+    /// much longer.
+    clock: Instant,
+    /// How long of a tick may go to reading (`READ_FOR`, but for a test's).
+    read_for: Duration,
     /// How many packets each session has had read this tick.
     packets: HashMap<ClientId, u16>,
-    unread: Unread,
+    journal: Journal,
     /// How often one of the libraries has panicked over something from the
     /// network. Each time is logged as an error: it is a rule missing above.
     panics: u32,
@@ -253,8 +282,10 @@ impl WorldTransport {
             socket,
             netcode: NetcodeServer::new(config),
             buffer: [0; NETCODE_MAX_PACKET_BYTES],
+            clock: Instant::now(),
+            read_for: READ_FOR,
             packets: HashMap::new(),
-            unread: Unread::default(),
+            journal: Journal::default(),
             panics: 0,
         })
     }
@@ -270,26 +301,63 @@ impl WorldTransport {
         self.netcode.user_data(client_id)
     }
 
-    /// Reads what has come, up to `DATAGRAMS_PER_TICK`, then keeps the sessions
-    /// alive and closes the ones that have gone quiet or been disconnected.
-    pub fn update(&mut self, elapsed: Duration, server: &mut RenetServer) -> io::Result<()> {
+    /// A tick of the network: reads what has come (`READ_FOR`), then keeps the
+    /// sessions alive and closes the ones that have gone quiet or been
+    /// disconnected.
+    pub fn update(&mut self, server: &mut RenetServer) -> io::Result<()> {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.clock);
+        self.clock = now;
+        self.compare_clocks();
+        self.advance(elapsed, server)
+    }
+
+    /// A login's token is good until a moment read off this machine's clock,
+    /// and the sessions count on from where that clock stood at the start. One
+    /// that was fast then and has been put right since leaves every token out
+    /// of date, and nobody can log in: said, because nothing else would say it.
+    fn compare_clocks(&mut self) {
+        let Ok(clock) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+            return;
+        };
+        let ahead = self.netcode.current_time().saturating_sub(clock);
+        if ahead > CLOCK_AHEAD && self.journal.clock.again().is_some() {
+            tracing::error!(
+                seconds = ahead.as_secs(),
+                "this machine's clock was set back: logins are refused as out of date until it has caught up or the server is restarted"
+            );
+        }
+    }
+
+    /// `update`, with `elapsed` gone by.
+    pub(in crate::world) fn advance(
+        &mut self,
+        elapsed: Duration,
+        server: &mut RenetServer,
+    ) -> io::Result<()> {
         self.netcode.update(elapsed);
         self.packets.clear();
         let mut failed = None;
-        for _ in 0..DATAGRAMS_PER_TICK {
-            match self.socket.recv_from(&mut self.buffer) {
-                Ok((len, from)) => self.read(len, from, server),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
-                // Windows alone: a datagram of ours that reached nobody, and
-                // one too long for the buffer (Linux hands over its beginning,
-                // which no seal fits).
-                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
-                Err(e) if cfg!(windows) && e.raw_os_error() == Some(WSAEMSGSIZE) => {}
-                Err(e) => {
-                    failed = Some(e);
-                    break;
+        let began = Instant::now();
+        'reading: loop {
+            for _ in 0..READ_AT_ONCE {
+                match self.socket.recv_from(&mut self.buffer) {
+                    Ok((len, from)) => self.read(len, from, server),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break 'reading,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => break 'reading,
+                    // Windows alone: a datagram of ours that reached nobody, and
+                    // one too long for the buffer (Linux hands over its beginning,
+                    // which no seal fits).
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(e) if cfg!(windows) && e.raw_os_error() == Some(WSAEMSGSIZE) => {}
+                    Err(e) => {
+                        failed = Some(e);
+                        break 'reading;
+                    }
                 }
+            }
+            if began.elapsed() >= self.read_for {
+                break;
             }
         }
         for client_id in self.netcode.clients_id() {
@@ -312,7 +380,9 @@ impl WorldTransport {
             return;
         };
         if !well_formed(datagram) {
-            self.unread.note(from, Instant::now());
+            if let Some(datagrams) = self.journal.unread.again() {
+                tracing::warn!(datagrams, last_from = %from, "datagrams no client makes were not read");
+            }
             return;
         }
         let netcode = &mut self.netcode;
@@ -323,7 +393,7 @@ impl WorldTransport {
                 *read += 1;
                 if *read > PACKETS_PER_SESSION {
                     *read = PACKETS_PER_SESSION;
-                } else if !take_packet(payload, client_id, server) {
+                } else if !take_packet(payload, client_id, server, &mut self.journal.cheats) {
                     self.panics += 1;
                 }
             }
@@ -339,12 +409,14 @@ impl WorldTransport {
             }
         }
         if let Some(client_id) = let_in {
-            self.one_place_each(client_id, server);
+            self.own_places(client_id, server);
         }
     }
 
-    /// Closes every session of a character that has just come to hold more
-    /// than one.
+    /// Keeps a login that has just been let in to the places that are its own:
+    /// closes every session of a character that has come to hold more than one,
+    /// and the login itself where its account holds `PLACES_AN_ACCOUNT` without
+    /// it.
     ///
     /// The library refuses a login whose character is connected already, but
     /// it asks that of the challenge the login answers with, and the place
@@ -355,16 +427,33 @@ impl WorldTransport {
     /// alive (found 2026-12-31). No honest login comes to a second session, so
     /// there is none here to spare; the tokens are the account's own, and so
     /// is what it loses by this.
-    fn one_place_each(&mut self, client_id: ClientId, server: &mut RenetServer) {
-        let ids = self.netcode.clients_id_iter();
-        if ids.filter(|id| *id == client_id).count() < 2 {
+    ///
+    /// The account's own places are asked here, in the datagram that takes one,
+    /// and not when the world next looks at who has come: a login is read
+    /// before the ones refused in the tick before it have gone, so an account
+    /// with forty characters held forty places in every tick it cared to.
+    fn own_places(&mut self, client_id: ClientId, server: &mut RenetServer) {
+        let ids = self.netcode.clients_id();
+        let twice = ids.iter().filter(|id| **id == client_id).count() > 1;
+        let account = self.account(client_id);
+        let of_the_account = |id: &&ClientId| self.account(**id) == account;
+        let crowd = ids.iter().filter(of_the_account).count() > PLACES_AN_ACCOUNT;
+        if !twice && !crowd {
             return;
         }
-        tracing::warn!(%client_id, "one character came to hold two places at once: all its sessions are closed");
+        if let Some(times) = self.journal.crowds.again() {
+            tracing::warn!(%client_id, ?account, times, "a character came to hold two places, or an account too many: closed");
+        }
         while self.netcode.is_client_connected(client_id) {
             let result = self.netcode.disconnect(client_id);
             carry_out(result, &self.socket, server);
         }
+    }
+
+    /// The account a connected client's token was made for.
+    fn account(&self, client_id: ClientId) -> Option<i64> {
+        self.user_data(client_id)
+            .map(|data| super::account_in(&data))
     }
 
     /// Sends every connected client what the tick queued for it.
@@ -398,6 +487,10 @@ impl WorldTransport {
 
 /// Windows's word for a datagram longer than the buffer it was read into.
 const WSAEMSGSIZE: i32 = 10040;
+
+/// How far the sessions' clock may run ahead of the machine's before the
+/// journal is told (`compare_clocks`). A token is good for half a minute.
+const CLOCK_AHEAD: Duration = Duration::from_secs(5);
 
 /// Does what the netcode library made of a datagram that was no packet for the
 /// world, or of a session's clock.
@@ -435,13 +528,20 @@ fn carry_out(result: ServerResult<'_, '_>, socket: &UdpSocket, server: &mut Rene
 /// Hands renet one packet from a client's session; `false` if renet panicked
 /// over it. A client that sends a packet no honest client could make is
 /// disconnected, and its body stays in the world as after any dropped link.
-fn take_packet(packet: &[u8], client_id: ClientId, server: &mut RenetServer) -> bool {
+fn take_packet(
+    packet: &[u8],
+    client_id: ClientId,
+    server: &mut RenetServer,
+    cheats: &mut Told,
+) -> bool {
     // Disconnected already this tick: whatever else it sent is nobody's.
     if !server.is_connected(client_id) {
         return true;
     }
     if !honest_packet(packet) {
-        tracing::warn!(%client_id, kind = packet.first(), bytes = packet.len(), "a packet no client makes: its sender is disconnected");
+        if let Some(times) = cheats.again() {
+            tracing::warn!(%client_id, kind = packet.first(), bytes = packet.len(), times, "a packet no client makes: its sender is disconnected");
+        }
         server.disconnect(client_id);
         return true;
     }
@@ -485,6 +585,146 @@ mod tests {
         assert!(well_formed(&far));
         far[1..9].copy_from_slice(&(u64::MAX / 2 + 1).to_le_bytes());
         assert!(!well_formed(&far));
+    }
+
+    /// Nothing the client's own library makes is refused, whatever the game
+    /// gives it to send: messages of every length up to two slices, alone and in
+    /// company, among them the packet of no messages that renet puts in front of
+    /// one that just fits a packet by itself; Moves; and the lists of what has
+    /// arrived, with as much lost and out of order on the way as may be.
+    #[test]
+    fn whatever_a_client_sends_is_let_through() {
+        use crate::world::connection_config;
+        use rand::{seq::SliceRandom, Rng, SeedableRng};
+        const CLIENT: ClientId = 7;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(20_261_231);
+        let mut server = RenetServer::new(connection_config());
+        let mut client = server.new_local_client(CLIENT);
+        let mut kinds = [0; 5];
+        let mut empty = 0;
+        let near_a_slice = 1_180..=1_220;
+        let lengths = (1..=2_400).chain(near_a_slice).map(Some);
+        for only in lengths.chain(std::iter::repeat_n(None, 2_000)) {
+            for _ in 0..only.map_or(rng.gen_range(0..12), |_| 1) {
+                let len = only.unwrap_or_else(|| match rng.gen_range(0..4) {
+                    0 => rng.gen_range(1_190..1_210),
+                    1 => rng.gen_range(1..2_400),
+                    _ => rng.gen_range(1..60),
+                });
+                client.send_message(CHANNEL_SYSTEM, vec![7; len]);
+            }
+            for _ in 0..rng.gen_range(0..4) {
+                client.send_message(CHANNEL_POSITION, vec![7; 23]);
+            }
+            server.send_message(CLIENT, CHANNEL_SYSTEM, vec![7; rng.gen_range(1..90)]);
+            server.send_message(CLIENT, CHANNEL_POSITION, vec![7; 30]);
+            for packet in client.get_packets_to_send() {
+                assert!(
+                    honest_packet(&packet),
+                    "{only:?}: {:?}",
+                    &packet[..packet.len().min(12)]
+                );
+                kinds[usize::from(packet[0])] += 1;
+                empty += usize::from(packet[0] == WHOLE_RELIABLE && packet.ends_with(&[0, 0]));
+                server.process_packet_from(&packet, CLIENT).expect("here");
+            }
+            assert!(server.is_connected(CLIENT));
+            while server.receive_message(CLIENT, CHANNEL_SYSTEM).is_some() {}
+            let mut back = server.get_packets_to_send(CLIENT).expect("here");
+            back.shuffle(&mut rng);
+            for packet in back {
+                if rng.gen_bool(0.6) {
+                    client.process_packet(&packet);
+                }
+            }
+            while client.receive_message(CHANNEL_SYSTEM).is_some() {}
+            let step = Duration::from_millis(50);
+            client.update(step);
+            server.update(step);
+        }
+        assert!(
+            kinds[..3].iter().all(|n| *n > 1_000) && kinds[3] == 0 && kinds[4] > 1_000,
+            "{kinds:?}"
+        );
+        assert!(
+            empty > 0,
+            "a packet of no messages is a packet like any other"
+        );
+    }
+
+    /// However much is sent, a tick reads for as long as it may and goes on,
+    /// and the rest is still there for the next one.
+    #[test]
+    fn a_tick_reads_for_so_long_and_no_longer() {
+        use crate::world::fuzzing::wire::{loopback, World};
+        const SENT: usize = READ_AT_ONCE * 3;
+        let mut world = World::new();
+        world.transport.read_for = Duration::ZERO;
+        let stranger = loopback();
+        for _ in 0..SENT {
+            stranger.send_to(&[0xF5; 18], world.at).expect("sent");
+        }
+        // The first is told of by itself, and not counted again.
+        for turns in 1..=3 {
+            world.turn();
+            assert_eq!(
+                world.transport.journal.unread.count,
+                (READ_AT_ONCE * turns - 1) as u64
+            );
+        }
+        for _ in 0..SENT {
+            stranger.send_to(&[0xF5; 18], world.at).expect("sent");
+        }
+        world.transport.read_for = Duration::from_secs(5);
+        world.turn();
+        assert_eq!(world.transport.journal.unread.count, (SENT * 2 - 1) as u64);
+    }
+
+    /// An account holds a few places and no more, in the very tick it asks for
+    /// them: a login too many is closed before anybody else is refused for
+    /// want of the place it took. Another account's are its own.
+    #[test]
+    fn an_account_holds_a_few_places_and_no_more() {
+        use crate::world::fuzzing::wire::{Peer, World};
+        let mut world = World::new();
+        let mut crowd: Vec<Peer> = (1..=6).map(|id| Peer::of(id, 1, world.at)).collect();
+        let mut others: Vec<Peer> = (11..=12)
+            .map(|id| Peer::of(id, id as i64, world.at))
+            .collect();
+        for _ in 0..12 {
+            for peer in crowd.iter_mut().chain(&mut others) {
+                peer.turn();
+            }
+            world.turn();
+            let held = |account| {
+                let ids = world.transport.netcode.clients_id();
+                ids.iter()
+                    .filter(|id| world.transport.account(**id) == Some(account))
+                    .count()
+            };
+            assert!(held(1) <= PLACES_AN_ACCOUNT, "{} at once", held(1));
+        }
+        let held = world.transport.netcode.clients_id().len();
+        assert_eq!(held, PLACES_AN_ACCOUNT + others.len());
+        assert!(others.iter().all(|p| p.netcode.is_connected()));
+    }
+
+    /// The sessions' clock keeps time with the machine's however late a tick
+    /// comes, and the journal is told when it has run ahead, which refuses
+    /// every login.
+    #[test]
+    fn the_sessions_keep_time() {
+        use crate::world::fuzzing::wire::World;
+        let clock = || SystemTime::now().duration_since(UNIX_EPOCH).expect("since");
+        let hour = Duration::from_secs(3600);
+        for (start, ahead) in [(clock() - hour, false), (clock() + hour, true)] {
+            let mut world = World::begun_at(start);
+            let stall = Duration::from_millis(120);
+            std::thread::sleep(stall);
+            world.transport.update(&mut world.server).expect("a tick");
+            assert!(world.transport.netcode.current_time() >= start + stall);
+            assert_eq!(world.transport.journal.clock.last.is_some(), ahead);
+        }
     }
 
     /// Messages of `lens` bytes on `channel`, in one packet of `kind`.

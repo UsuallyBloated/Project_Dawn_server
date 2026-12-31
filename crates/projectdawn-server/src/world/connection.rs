@@ -2,7 +2,8 @@
 //! `client_id` (which equals the renet `ConnectToken.client_id` we minted,
 //! which equals the player's `char_id`).
 
-use super::budgets::Allowance;
+use super::budgets::{Allowance, OnceASecond};
+use protocol::world::ClientWorldMsg;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -558,6 +559,9 @@ pub struct PerConnection {
     /// damage. Future duel-acceptance / PvP-zone / PvP-server rules
     /// will layer atop the same flag.
     pub pvp_override_on: bool,
+    /// When it goes off, once its owner has turned it off
+    /// (`tick/pvp.rs`, `PVP_OFF_AFTER`).
+    pub pvp_off_at: Option<Instant>,
 
     /// True when the server was started with `PD_DEV_CMDS=1`. A process-wide
     /// switch: same for every connection. Good for local solo iteration, but
@@ -607,6 +611,20 @@ pub struct PerConnection {
     /// How much more of what this client sends may be carried out, and how
     /// fast (`budgets.rs`).
     pub allowance: Allowance,
+    /// A message read off the channel that waits for the next tick, and is the
+    /// first of it (`tick/intake.rs::receive_batch`).
+    pub waiting: Option<ClientWorldMsg>,
+    /// Swings and casts refused of a client that may go on asking as fast as
+    /// it can send, for one line in the journal a second.
+    pub swings_refused: OnceASecond,
+    pub casts_refused: OnceASecond,
+
+    /// When this client's channel last had less room than it takes to be shown
+    /// things (`handlers::SHOW_ROOM`): something may have been left out, and
+    /// what is in view is told again once there is room
+    /// (`tick/fanout.rs::show_again`). When it was last.
+    pub fell_behind: Option<Instant>,
+    pub shown_again_at: Option<Instant>,
 
     /// Set when the server has sent this connection a Kick (the ban sweep).
     /// The tick drops the transport `KICK_FLUSH_GRACE` later; from there the
@@ -965,6 +983,7 @@ impl PerConnection {
             memorize_pending: None,
             equipped_armor: 0,
             pvp_override_on: false,
+            pvp_off_at: None,
             is_dev: dev_cmds_enabled(),
             fizzles: true,
             panic_probe: None,
@@ -980,6 +999,11 @@ impl PerConnection {
             gm_overflow_row_at: None,
             gm_rate_notice_at: None,
             allowance: Allowance::new(now),
+            waiting: None,
+            swings_refused: OnceASecond::default(),
+            casts_refused: OnceASecond::default(),
+            fell_behind: None,
+            shown_again_at: None,
             kicked_at: None,
             aoi_cell: (0, 0), // tick/session.rs sets the real cell from aoi::cell_for after construction
             regen_hp_acc: 0.0,
@@ -1498,6 +1522,14 @@ impl PerConnection {
     pub fn linkdead_expired(&self, now: Instant, window: std::time::Duration) -> bool {
         self.linkdead_since
             .is_some_and(|t| !self.in_world || now.duration_since(t) >= window)
+    }
+
+    /// The cast this client has under way is over. Whether there was one, and
+    /// so a bar that others may have drawn.
+    pub fn drop_cast(&mut self) -> bool {
+        self.cast_total_duration = 0.0;
+        self.cast_set_at = None;
+        !std::mem::take(&mut self.cast_spell_name).is_empty()
     }
 
     /// Record that incoming damage just landed on this player. Two things ride

@@ -61,8 +61,10 @@ pub(super) fn summon_scaled_pet(
 /// Spawns a player-owned pet at `spawn_pos`, releasing whatever pet the owner
 /// already has first (`release_owned_pets`). Used by the PET_SUMMON CastSpell arm, the Beast
 /// Master auto-summon on EnterWorld, and the warder death-respawn sweep,
-/// all through `summon_scaled_pet`. `hp_fraction` is 1.0 for fresh
-/// summons and 0.3 for the warder return. Returns the new pet's id.
+/// all through `summon_scaled_pet`. `hp_fraction` is 1.0 for a pet that
+/// is cast, 0.3 for a dead warder's return, and at a login whatever the
+/// cooldown ledger says is left of the warder; never less than one hit point.
+/// Returns the new pet's id.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn summon_pet_for_owner(
     server: &mut RenetServer,

@@ -1,7 +1,7 @@
 //! Pets: summoning, following, commands, threat, the Beast Master's warder, and charm.
 
 use crate::common::*;
-use crate::vehicles::beat as beat_all;
+use crate::vehicles::{beat as beat_all, until_says};
 
 /// Track 11 â€” server-side pet summon. Necromancer A casts Summon
 /// Skeleton; the server spawns a player-owned pet entity, fans
@@ -1077,7 +1077,7 @@ async fn a_pet_and_a_consider_reach_no_further_than_their_owner_sees() {
         ("nobody", 987_654),
     ] {
         a.send_pet_command(protocol::world::pet_command::ATTACK, Some(id));
-        let msgs = a.collect_for(Duration::from_millis(400)).await;
+        let msgs = until_says(&mut a, NO_TARGET).await;
         assert_eq!(
             system_lines(&msgs),
             vec![NO_TARGET.to_string()],
@@ -1085,31 +1085,44 @@ async fn a_pet_and_a_consider_reach_no_further_than_their_owner_sees() {
         );
     }
     a.send_consider(None, Some(far_mob));
-    let msgs = a.collect_for(Duration::from_millis(400)).await;
+    let msgs = until_says(&mut a, "You cannot consider").await;
     assert_eq!(
         system_lines(&msgs),
         vec!["You cannot consider that.".to_string()],
         "a mob 600 m away"
     );
 
-    // The warder stayed where it was: it was sent at nothing.
-    let moved = a.collect_for(Duration::from_millis(800)).await;
-    let strayed = moved.iter().any(|m| {
-        matches!(m, ServerWorldMsg::Position { id, pos, .. }
-            if *id == own_warder && (pos.x.abs() > 6.0 || (pos.z - 80.0).abs() > 6.0))
-    });
-    assert!(!strayed, "the warder set off");
+    // The warder stayed where it was: it was sent at nothing. (One that stands
+    // still is told of twice a second.)
+    let end = Instant::now() + Duration::from_millis(1_500);
+    let mut told = 0;
+    while let Some(ServerWorldMsg::Position { pos, .. }) = a
+        .wait_for(
+            CHANNEL_POSITION,
+            end.saturating_duration_since(Instant::now()),
+            |m| matches!(m, ServerWorldMsg::Position { id, .. } if *id == own_warder),
+        )
+        .await
+    {
+        told += 1;
+        assert!(
+            pos.x.abs() < 6.0 && (pos.z - 80.0).abs() < 6.0,
+            "the warder set off: {pos:?}"
+        );
+    }
+    assert!(told > 0, "its owner is told where it stands");
+    beat_all(&mut [&mut g, &mut n]);
 
     // In view, as before: the player beside them by name, their own pet and the far mob's
     // neighbour considered.
     a.send_pet_command(protocol::world::pet_command::ATTACK, Some(n_char as u64));
-    let msgs = a.collect_for(Duration::from_millis(400)).await;
+    let msgs = until_says(&mut a, "Unable to attack").await;
     assert_eq!(
         system_lines(&msgs),
         vec!["Unable to attack Nearbya.".to_string()]
     );
     a.send_consider(None, Some(own_warder));
-    let msgs = a.collect_for(Duration::from_millis(400)).await;
+    let msgs = until_says(&mut a, "Wolf").await;
     assert!(
         system_lines(&msgs).iter().any(|l| l.starts_with("Wolf")),
         "{:?}",
@@ -1117,7 +1130,7 @@ async fn a_pet_and_a_consider_reach_no_further_than_their_owner_sees() {
     );
     beat_all(&mut [&mut g, &mut n]);
     g.send_consider(None, Some(far_mob));
-    let msgs = g.collect_for(Duration::from_millis(400)).await;
+    let msgs = until_says(&mut g, "Far Gnoll").await;
     assert!(
         system_lines(&msgs)
             .iter()

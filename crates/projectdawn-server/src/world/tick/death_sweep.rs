@@ -246,5 +246,26 @@ pub(super) async fn run_death_sweep(
             item_stacks = items.len(),
             "corpse created"
         );
+        // One body more than a character may leave: the one with the least on
+        // it goes, as an old one does when its week is over.
+        while let Some(id) = crate::world::corpses::one_too_many(corpses, cid) {
+            let Some(gone) =
+                looting::remove_corpse(pool, server, aoi, corpses, in_world_recipients_now, id)
+                    .await
+            else {
+                break;
+            };
+            handlers::send_system_line(
+                &mut *server,
+                client_id,
+                "You have left too many bodies behind: the one with the least on it is gone.",
+            );
+            tracing::info!(
+                char_id = cid,
+                corpse_id = id,
+                item_stacks = gone.items.len(),
+                "corpse removed — one more than its owner may leave"
+            );
+        }
     }
 }

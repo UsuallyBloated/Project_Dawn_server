@@ -4,8 +4,79 @@
 
 use super::*;
 
-/// Who is told an entity is gone for real: the in-world players who could
-/// see its cell, plus a pet's owner wherever they are (`pet_owner_cid`).
+/// How much of a player's channel the bodies and bags lying about must leave
+/// free: half of it. A message past the channel's limit ends the connection,
+/// and both lie in whatever number players leave them, so a heap in the square
+/// cut off everybody who logged in beside it or walked up to it (found by a
+/// review, 2026-12-30). What there is no room for is not shown.
+const LITTER_ROOM: usize = 32 * 1024;
+
+/// Whether `client` may still be told of one more body or bag. Its `own` body
+/// may use half of what is kept free of the rest.
+fn room_for_litter(server: &RenetServer, client: ClientId, own: bool) -> bool {
+    let kept_free = if own { LITTER_ROOM / 2 } else { LITTER_ROOM };
+    server.channel_available_memory(client, crate::world::CHANNEL_SYSTEM) >= kept_free
+}
+
+/// Shows `client` the loot bag or the body `id` it has come in sight of (they
+/// share the id partition), if there is room for it: its own body with what is
+/// on it, so that it can be looted.
+pub(super) fn show_litter(
+    server: &mut RenetServer,
+    client: ClientId,
+    id: EntityId,
+    loot_bags: &HashMap<EntityId, LootBag>,
+    corpses: &HashMap<EntityId, crate::world::corpses::Corpse>,
+) {
+    let to = std::slice::from_ref(&client);
+    if let Some(bag) = loot_bags.get(&id) {
+        if room_for_litter(server, client, false) {
+            handlers::fan_out_loot_bag_spawn(server, to, bag);
+        }
+    } else if let Some(corpse) = corpses.get(&id) {
+        let own = corpse.owner_char == client as i64;
+        if room_for_litter(server, client, own) {
+            handlers::fan_out_corpse_spawn(server, to, corpse);
+            if own {
+                handlers::send_corpse_contents(server, client, corpse);
+            }
+        }
+    }
+}
+
+/// Tells `client` that the bag or body `id` is out of its sight, if there is
+/// room: leaving a heap behind fills no channel either.
+pub(super) fn hide_litter(server: &mut RenetServer, client: ClientId, id: EntityId) {
+    if room_for_litter(server, client, false) {
+        handlers::send_entity_despawn(server, client, id);
+    }
+}
+
+/// The bags and bodies in sight of `client`, who stands at `pos`: its own
+/// bodies first, then the nearest, the order in which there is room for them.
+fn litter_in_sight(
+    client: ClientId,
+    pos: Vec3f,
+    aoi: &AoiGrid,
+    loot_bags: &HashMap<EntityId, LootBag>,
+    corpses: &HashMap<EntityId, crate::world::corpses::Corpse>,
+) -> Vec<EntityId> {
+    let cell = aoi::cell_for(pos.x, pos.z);
+    let mut seen: Vec<(f32, EntityId)> = loot_bags
+        .values()
+        .map(|b| (b.id, b.pos, false))
+        .chain(
+            corpses
+                .values()
+                .map(|c| (c.id, c.pos, c.owner_char == client as i64)),
+        )
+        .filter(|(_, at, _)| aoi.can_see(cell, aoi::cell_for(at.x, at.z)))
+        .map(|(id, at, own)| (if own { -1.0 } else { at.distance_to(pos) }, id))
+        .collect();
+    seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+    seen.into_iter().map(|(_, id)| id).collect()
+}
+
 /// The room: every in-world player within `SAY_RANGE` of `speaker`, never the
 /// speaker. What a `/say` and the eating emote reach (the jump relay reaches
 /// the jumper's AOI view instead, since 2026-10-29: a jump is seen, not
@@ -27,6 +98,8 @@ pub(super) fn say_recipients(
         .collect()
 }
 
+/// Who is told an entity is gone for real: the in-world players who could
+/// see its cell, plus a pet's owner wherever they are (`pet_owner_cid`).
 pub(super) fn despawn_recipients(
     visible: &std::collections::HashSet<EntityId>,
     in_world: &[ClientId],
@@ -363,26 +436,14 @@ pub(super) fn seed_joiners(world: &mut WorldState, q: &mut Intents, now: Instant
                 );
             }
         }
-        // Track 5 sub-task 4 — seed the new joiner with live loot bags
-        // in their AOI neighbourhood. Track 7: filter by aoi.can_see.
-        for bag in loot_bags.values() {
-            let bag_cell = aoi::cell_for(bag.pos.x, bag.pos.z);
-            if aoi.can_see(joiner_cell, bag_cell) {
-                handlers::fan_out_loot_bag_spawn(&mut *server, std::slice::from_ref(new_id), bag);
-            }
-        }
-        // Corpse / resurrection Slice 1 — seed the joiner with nearby
-        // corpses too (so a relog near your body, or a walk-back, shows it).
-        for corpse in corpses.values() {
-            let corpse_cell = aoi::cell_for(corpse.pos.x, corpse.pos.z);
-            if aoi.can_see(joiner_cell, corpse_cell) {
-                handlers::fan_out_corpse_spawn(&mut *server, std::slice::from_ref(new_id), corpse);
-                // Slice 2 — seed the owner with the contents on relog /
-                // enter-world so they can loot a corpse they spawn next to.
-                if corpse.owner_char == *new_id as i64 {
-                    handlers::send_corpse_contents(&mut *server, *new_id, corpse);
-                }
-            }
+        // Then the loot bags and the bodies in sight (so a relog near your
+        // body, or a walk back to it, shows it), as many as there is room for.
+        let joiner_pos = connections
+            .get(new_id)
+            .map(|c| c.aoi_pos())
+            .unwrap_or(Vec3f::ZERO);
+        for id in litter_in_sight(*new_id, joiner_pos, aoi, loot_bags, corpses) {
+            show_litter(&mut *server, *new_id, id, loot_bags, corpses);
         }
     }
 }
@@ -667,5 +728,129 @@ pub(super) fn fan_out_events(
             target_name,
             slots,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::corpses::Corpse;
+    use crate::world::loot::LootItemStack;
+    use protocol::world::{Coins, ServerWorldMsg};
+
+    /// A heap of bodies and bags cuts nobody off. A message past the reliable
+    /// channel's 64 KB ends the connection, and whoever logged in beside a
+    /// heap was sent all of it at once: some fourteen hundred bodies, which one
+    /// client could leave in the square in an evening, and nobody arrived there
+    /// any more (found by a review, 2026-12-30). Now the walker is shown its
+    /// own body first, with what is on it, then the nearest, and stays
+    /// connected with half its channel free.
+    #[test]
+    fn a_heap_of_bodies_and_bags_cuts_nobody_off() {
+        const WALKER: ClientId = 7;
+        let now = Instant::now();
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let mut client = server.new_local_client(WALKER);
+        let at = |metres: f32| Vec3f {
+            x: metres,
+            y: 0.0,
+            z: 0.0,
+        };
+        let loaf = || LootItemStack {
+            item_path: "res://data/loot/items/bread_loaf.tres".into(),
+            count: 1,
+            equip_slot: None,
+        };
+        let mut corpses = HashMap::new();
+        let mut loot_bags = HashMap::new();
+        let mut lay = |id: EntityId, owner: i64, pos: Vec3f| {
+            let name = "Aboutfourandtwentyletter".to_string();
+            corpses.insert(
+                id,
+                Corpse::new(
+                    id,
+                    owner,
+                    name,
+                    String::new(),
+                    pos,
+                    vec![loaf()],
+                    Coins::ZERO,
+                    0,
+                    false,
+                    now,
+                ),
+            );
+        };
+        let first = protocol::world::LOOT_BAG_ID_BASE + 1;
+        // Its own body the furthest off of all, two thousand of other
+        // people's from the square's middle outward, and two thousand bags.
+        let own = first + 5_000;
+        lay(own, WALKER as i64, at(100.0));
+        for n in 0..2_000 {
+            lay(first + n, 8, at(n as f32 * 0.02));
+        }
+        for n in 0..2_000 {
+            let bag = LootBag::new(
+                at(n as f32 * 0.02),
+                vec![loaf()],
+                Coins::ZERO,
+                String::new(),
+                None,
+                now,
+            );
+            loot_bags.insert(bag.id, bag);
+        }
+        // One out of sight altogether.
+        lay(first + 6_000, 8, at(5_000.0));
+
+        let aoi = AoiGrid::new();
+        let order = litter_in_sight(WALKER, at(0.0), &aoi, &loot_bags, &corpses);
+        assert_eq!(order.len(), 4_001, "all but the one out of sight");
+        assert_eq!(order[0], own, "one's own body first, wherever it lies");
+        for id in &order {
+            show_litter(&mut server, WALKER, *id, &loot_bags, &corpses);
+        }
+        assert!(server.is_connected(WALKER), "the heap cut the walker off");
+        assert!(
+            server.channel_available_memory(WALKER, crate::world::CHANNEL_SYSTEM)
+                >= LITTER_ROOM - 1_024,
+            "half the channel is left for everything else"
+        );
+
+        server
+            .process_local_client(WALKER, &mut client)
+            .expect("the walker's client");
+        let mut shown: Vec<EntityId> = Vec::new();
+        let mut contents = 0;
+        while let Some(bytes) = client.receive_message(crate::world::CHANNEL_SYSTEM) {
+            let (msg, _) = bincode::serde::decode_from_slice::<ServerWorldMsg, _>(
+                &bytes,
+                bincode::config::standard(),
+            )
+            .expect("a message of ours");
+            match msg {
+                ServerWorldMsg::CorpseSpawn { corpse_id, .. } => shown.push(corpse_id),
+                ServerWorldMsg::LootBagSpawn { bag_id, .. } => shown.push(bag_id),
+                ServerWorldMsg::CorpseContents { corpse_id, .. } => {
+                    assert_eq!(corpse_id, own, "nobody is told what is on another's body");
+                    contents += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(shown[0], own);
+        assert_eq!(contents, 1, "and what is on it, so that it can be looted");
+        assert!(
+            shown.len() > 300 && shown.len() < 1_500,
+            "as many as there is room for: {}",
+            shown.len()
+        );
+        assert_eq!(shown[..], order[..shown.len()], "the nearest of them");
+
+        // Walking away from a heap five times as deep.
+        for n in 0..20_000 {
+            hide_litter(&mut server, WALKER, first + n);
+        }
+        assert!(server.is_connected(WALKER), "leaving it cut the walker off");
     }
 }

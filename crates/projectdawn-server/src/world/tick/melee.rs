@@ -75,6 +75,29 @@ fn spend_arrow(
     }
 }
 
+/// A swing at an id with nothing in reach by it, whether that is somebody far
+/// off or nobody at all: a miss, and a bow's arrow flies (or its empty quiver
+/// says so). One answer for all of them, so that no swing at an id says who is
+/// online, what is alive or whose it is (rule A4).
+fn swing_at_nothing(
+    server: &mut RenetServer,
+    connections: &mut HashMap<ClientId, PerConnection>,
+    in_world_recipients_now: &[ClientId],
+    attacker_cid: ClientId,
+    weapon_path: &str,
+    target: u64,
+) {
+    if spend_arrow(server, connections, attacker_cid, weapon_path, target) {
+        tracing::debug!(
+            attacker = attacker_cid,
+            target,
+            weapon = %weapon_path,
+            "attack with nothing in reach, fanning Miss"
+        );
+        handlers::fan_out_miss(server, in_world_recipients_now, attacker_cid, target);
+    }
+}
+
 /// How far a swing or a shot reaches: a ranged weapon's own range (it carries
 /// its headroom), else the target's melee envelope with the tolerance. The one
 /// place the reach rule lives for skills, PvP swings and swings at mobs.
@@ -579,28 +602,36 @@ pub(super) fn apply_attacks(
                         ),
                         _ => false,
                     };
-                let target_in_range_alive = connections
+                let ranged = is_ranged_weapon(&server_weapon_path);
+                // Living and in reach, and then whether a bow sees it (the
+                // height model, 3.8).
+                let in_reach = connections
                     .get(&target_cid)
-                    .map(|t| {
-                        let ranged = is_ranged_weapon(&server_weapon_path);
-                        let allowed = attack_reach(ranged, PLAYER_MELEE_REACH);
-                        t.in_world
-                            && t.hp > 0.0
-                            && t.pos.distance_to(attacker_pos) <= allowed
-                            // A bow needs sight of its target (the height
-                            // model, 3.8); the swing then misses as one out
-                            // of reach does.
-                            && (!ranged || terrain.can_see(attacker_pos, t.pos))
+                    .filter(|t| t.in_world && t.hp > 0.0)
+                    .filter(|t| {
+                        t.pos.distance_to(attacker_pos) <= attack_reach(ranged, PLAYER_MELEE_REACH)
                     })
-                    .unwrap_or(false);
+                    .map(|t| !ranged || terrain.can_see(attacker_pos, t.pos));
+                // Reach before anything is said of who it is: somebody far
+                // off, on the character screen or dead and an id that is
+                // nobody all get a swing at nothing. With the flags asked
+                // first the two answers told from anywhere who was online with
+                // /pvp on (review, 2026-12-30).
+                let Some(in_sight) = in_reach else {
+                    swing_at_nothing(
+                        &mut *server,
+                        &mut *connections,
+                        in_world_recipients_now,
+                        attacker_cid,
+                        &server_weapon_path,
+                        intent.target_id,
+                    );
+                    continue;
+                };
                 if !allowed_pvp {
-                    // Named only when in reach and alive (on the
-                    // attacker's screen anyway); a far or absent id gets
-                    // the generic line, so a swing at an id is no
-                    // char-id-to-name map (review, 2026-10-19).
+                    // Named: they stand in reach, on the attacker's screen.
                     let name = connections
                         .get(&target_cid)
-                        .filter(|_| target_in_range_alive)
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| "that target".to_string());
                     handlers::fan_out_chat_message(
@@ -627,7 +658,8 @@ pub(super) fn apply_attacks(
                 ) {
                     continue;
                 }
-                if !target_in_range_alive {
+                // Behind a crest a shot misses, as one out of reach does.
+                if !in_sight {
                     handlers::fan_out_miss(
                         &mut *server,
                         in_world_recipients_now,
@@ -950,6 +982,26 @@ pub(super) fn apply_attacks(
                 continue;
             }
 
+            // Reach before anything is said of what it is, as for a player: a
+            // pet or a mob far off and an id that is nothing all get a swing at
+            // nothing. With the pet's gate asked first, a swing at a pet's id
+            // named it and its owner from anywhere, and an empty quiver said
+            // which mobs were alive (review, 2026-12-30).
+            let ranged = is_ranged_weapon(&server_weapon_path);
+            let in_reach = enemies.get(&intent.target_id).is_some_and(|e| {
+                e.pos.distance_to(attacker_pos) <= attack_reach(ranged, e.melee_range())
+            });
+            if !in_reach {
+                swing_at_nothing(
+                    &mut *server,
+                    &mut *connections,
+                    in_world_recipients_now,
+                    attacker_cid,
+                    &server_weapon_path,
+                    intent.target_id,
+                );
+                continue;
+            }
             // Pet PvP gate. Pets inherit their owner's PvP flag —
             // a player can't damage another player's pet unless
             // can_attack between the players would already allow
@@ -1011,12 +1063,6 @@ pub(super) fn apply_attacks(
                 }
             }
             let Some(entity) = enemies.get_mut(&intent.target_id) else {
-                handlers::fan_out_miss(
-                    &mut *server,
-                    in_world_recipients_now,
-                    intent.attacker,
-                    intent.target_id,
-                );
                 continue;
             };
             if !entity.is_alive() {
@@ -1028,7 +1074,8 @@ pub(super) fn apply_attacks(
                 );
                 continue;
             }
-            // A bow shot costs its arrow here, in reach or not, hit or miss.
+            // A bow shot costs its arrow here, hit or miss (one out of reach
+            // cost it above).
             if !spend_arrow(
                 &mut *server,
                 &mut *connections,
@@ -1036,31 +1083,6 @@ pub(super) fn apply_attacks(
                 &server_weapon_path,
                 intent.target_id,
             ) {
-                continue;
-            }
-            let dist = entity.pos.distance_to(attacker_pos);
-            // Track 6 sub-task 2 (fix): ranged weapons use a much
-            // larger range. Without this branch, bows at >2.7m
-            // produce silent Miss broadcasts even though the swing
-            // visually fired. Lookup is by weapon_path; an empty or
-            // unknown path uses the melee envelope.
-            let ranged = is_ranged_weapon(&server_weapon_path);
-            let allowed = attack_reach(ranged, entity.melee_range());
-            if dist > allowed {
-                tracing::debug!(
-                    attacker = intent.attacker,
-                    target = intent.target_id,
-                    dist,
-                    allowed,
-                    weapon = %server_weapon_path,
-                    "attack out of range, fanning Miss"
-                );
-                handlers::fan_out_miss(
-                    &mut *server,
-                    in_world_recipients_now,
-                    intent.attacker,
-                    intent.target_id,
-                );
                 continue;
             }
             // A bow needs sight of its target (the height model, 3.8): an

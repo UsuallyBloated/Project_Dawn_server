@@ -902,7 +902,8 @@ impl PerConnection {
             last_swing_at: [None, None],
             last_swing_haste: [[0.0; 2]; 2],
             haste_lapsed: None,
-            last_meditate_at: None,
+            // Six seconds to the first roll: a login is no roll of its own.
+            last_meditate_at: Some(now),
             // A character loaded at 0 HP died before it left (a crash, a
             // window-X, a server restart while dead) and has paid: the death
             // sweep must not kill it again (a second XP penalty and a second,

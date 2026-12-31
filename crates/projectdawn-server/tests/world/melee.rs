@@ -1288,3 +1288,126 @@ async fn a_bow_shot_takes_an_arrow_and_an_empty_quiver_fires_nothing() {
         assert_eq!(r.3, -1, "an arrow spent leaves the holdings");
     }
 }
+
+/// A swing at an id says nothing of who or what it is until that stands in reach. Asked by id
+/// from 600 m away, a plain Attack answered "Unable to attack <owner>'s <pet>." for a pet, a Miss
+/// for a player with /pvp on and "Unable to attack that target." for one without or for nobody,
+/// and a bow with an empty quiver "You have no ammunition." for a living mob and a Miss for no
+/// mob: who is online, whose pet an id is, and what is alive, from anywhere (the review of
+/// 2026-12-30; `/pet attack` told the same until the day before). Now every one of them is a
+/// swing at nothing. In reach it is as it was: the player beside them is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swing_at_an_id_says_nothing_of_who_it_is() {
+    use crate::vehicles::{beat, until_says};
+    const BOW: &str = "res://data/loot/items/hunters_shortbow.tres";
+    let h = start_both().await;
+    let (a_session, a_char, a_token) =
+        provision_client(&h.auth_url, "swinga", "Swinga", "Human", "Ranger").await;
+    let (n_session, n_char, n_token) =
+        provision_client(&h.auth_url, "swingn", "Besida", "Human", "Warrior").await;
+    let (p_session, p_char, p_token) =
+        provision_client(&h.auth_url, "swingp", "Flagga", "Human", "Warrior").await;
+    let (g_session, g_char, _stale) =
+        provision_client(&h.auth_url, "swingg", "Farra", "Human", "Beast Master").await;
+    set_char_pos(&h.db_url, a_char, 0.0, 80.0).await;
+    set_char_pos(&h.db_url, n_char, 1.0, 80.0).await;
+    set_char_pos(&h.db_url, p_char, 600.0, 80.0).await;
+    set_char_pos(&h.db_url, g_char, 604.0, 80.0).await;
+    give_char_item(&h.db_url, a_char, "base", 0, BOW, 1).await;
+    let g_token = gm_world_token(&h.auth_url, &h.db_url, "swingg", &g_session, g_char).await;
+    let mut g = WorldClient::start(g_token, &g_session, g_char).await;
+    let mut p = WorldClient::start(p_token, &p_session, p_char).await;
+    let mut n = WorldClient::start(n_token, &n_session, n_char).await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char).await;
+    let far_warder = g
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::PetSpawn { owner, .. } if *owner == g_char as u64),
+        )
+        .await;
+    let Some(ServerWorldMsg::PetSpawn { id: far_warder, .. }) = far_warder else {
+        panic!("the far Beast Master has a warder: {far_warder:?}");
+    };
+    g.send_dev_spawn("Far Gnoll", 3, 400.0, 1, 0.0, 0.0);
+    let far_mob = g
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::EnemySpawn { mob_name, .. } if mob_name == "Far Gnoll"),
+        )
+        .await;
+    let Some(ServerWorldMsg::EnemySpawn { id: far_mob, .. }) = far_mob else {
+        panic!("the far mob spawns: {far_mob:?}");
+    };
+    // The asker and one of the far players have /pvp on; the others have not.
+    a.send_pvp_toggle(true);
+    p.send_pvp_toggle(true);
+    p.pump_for(Duration::from_millis(200)).await;
+    a.pump_for(Duration::from_millis(200)).await;
+
+    /// One swing, and what came back of it: whether it missed, and what was said.
+    async fn swing(c: &mut WorldClient, me: i64, target: u64) -> (bool, Vec<String>) {
+        let _ = c.collect_for(Duration::from_millis(50)).await;
+        c.send_attack(target, "", false, DamageType::Physical);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (mut missed, mut lines) = (false, Vec::new());
+        while !missed && lines.is_empty() && Instant::now() < deadline {
+            let got = c.collect_for(Duration::from_millis(100)).await;
+            missed |= got.iter().any(|m| {
+                matches!(m, ServerWorldMsg::Miss { attacker, target: t }
+                    if *attacker == me as u64 && *t == target)
+            });
+            lines.extend(system_lines(&got));
+        }
+        lines.extend(system_lines(
+            &c.collect_for(Duration::from_millis(200)).await,
+        ));
+        (missed, lines)
+    }
+
+    let far = [
+        ("a player with /pvp on", p_char as u64),
+        ("a player without", g_char as u64),
+        ("nobody", 987_654),
+        ("a player's pet", far_warder),
+        ("a mob", far_mob),
+        ("no mob", ENEMY_ID_BASE + 987_654),
+        ("no pet", PET_ID_BASE + 987_654),
+    ];
+    // Bare hands swing every 2 s, and the limit lets one through after 1.65.
+    let pace = Duration::from_millis(1_800);
+    for (what, id) in far {
+        let started = Instant::now();
+        assert_eq!(
+            swing(&mut a, a_char, id).await,
+            (true, vec![]),
+            "{what}, out of reach"
+        );
+        beat(&mut [&mut g, &mut p, &mut n]);
+        a.pump_alive_for(pace.saturating_sub(started.elapsed()))
+            .await;
+    }
+    // In reach, and not to be fought: named, as before.
+    a.send_attack(n_char as u64, "", false, DamageType::Physical);
+    let msgs = until_says(&mut a, "Unable to attack").await;
+    assert_eq!(
+        system_lines(&msgs),
+        vec!["Unable to attack Besida.".to_string()]
+    );
+
+    // A bow with nothing in the quiver: one line for every id out of reach.
+    a.send_equip_item("base", 0, 0);
+    a.pump_alive_for(Duration::from_millis(3_300)).await;
+    for (what, id) in far {
+        beat(&mut [&mut g, &mut p, &mut n]);
+        let started = Instant::now();
+        assert_eq!(
+            swing(&mut a, a_char, id).await,
+            (false, vec!["You have no ammunition.".to_string()]),
+            "{what}, with an empty quiver"
+        );
+        a.pump_alive_for(Duration::from_millis(3_000).saturating_sub(started.elapsed()))
+            .await;
+    }
+}

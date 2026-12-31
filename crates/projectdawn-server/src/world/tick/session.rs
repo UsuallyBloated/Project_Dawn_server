@@ -983,4 +983,53 @@ mod tests {
         assert_eq!(parse_account_id_from_user_data(None), 0);
         assert!(!parse_is_gm_from_user_data(None));
     }
+
+    /// A pulled cable is no healing either: the link that drops takes the
+    /// owner's pets out of the world at once, and how hurt the warder was is
+    /// written down first. The reap half a minute later finds no warder to ask
+    /// and must leave the note alone. Fails with the note taken out of
+    /// `go_linkdead`, or put after the pets go.
+    #[test]
+    fn a_dropped_link_notes_how_hurt_the_warder_was() {
+        use super::*;
+        const OWNER: ClientId = 7;
+        let now = Instant::now();
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let mut aoi = AoiGrid::new();
+        let mut owner = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+        owner.char_id = OWNER as i64;
+        owner.in_world = true;
+        let mut connections = HashMap::from([(OWNER, owner)]);
+        let template = pet_templates::lookup("warder").expect("the warder");
+        let mut warder = Entity::from_pet_summon(OWNER, Vec3f::ZERO, template, now);
+        warder.hp = warder.max_hp * 0.4;
+        aoi.insert(warder.id, aoi::cell_for(0.0, 0.0));
+        let mut enemies = HashMap::from([(warder.id, warder)]);
+
+        go_linkdead(
+            &mut server,
+            &mut connections,
+            &mut aoi,
+            &mut enemies,
+            OWNER,
+            now,
+        );
+        assert!(
+            enemies.values().all(|e| !e.is_alive()),
+            "nobody commands a pet from a dropped link"
+        );
+        let noted = |c: &HashMap<ClientId, PerConnection>| {
+            super::super::cooldown_ledger::warder_share(c[&OWNER].warder_whole_at, now)
+        };
+        assert!(
+            (noted(&connections) - 0.4).abs() < 1e-3,
+            "{}",
+            noted(&connections)
+        );
+
+        // The reap's own look at it, with the warder gone.
+        let conn = connections.get_mut(&OWNER).expect("the lingering body");
+        super::super::cooldown_ledger::note_warder(conn, &enemies, now);
+        assert!((noted(&connections) - 0.4).abs() < 1e-3, "the note stays");
+    }
 }

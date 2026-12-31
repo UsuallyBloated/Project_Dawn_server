@@ -938,18 +938,9 @@ pub(super) async fn expire_bags_and_corpses(
         }
     }
     for id in expired_corpses {
-        if let Some(corpse) = corpses.remove(&id) {
-            let cell = aoi::cell_for(corpse.pos.x, corpse.pos.z);
-            aoi.remove(id, cell);
-            let visible = aoi.entities_visible_from(cell);
-            for &recipient in in_world_recipients_now.iter() {
-                if visible.contains(&recipient) {
-                    handlers::send_entity_despawn(&mut *server, recipient, id);
-                }
-            }
-            if let Err(e) = db::delete_corpse(pool, id as i64).await {
-                tracing::error!(corpse_id = id, error = %e, "delete_corpse on decay failed");
-            }
+        if let Some(corpse) =
+            remove_corpse(pool, server, aoi, corpses, in_world_recipients_now, id).await
+        {
             tracing::info!(
                 corpse_id = id,
                 char_id = corpse.owner_char,
@@ -957,6 +948,34 @@ pub(super) async fn expire_bags_and_corpses(
             );
         }
     }
+}
+
+/// Takes a corpse out of the world for good, with whatever is still on it: out
+/// of the map and the grid, off the screens of everybody who can see it, and
+/// out of the database, so a restart cannot bring it back. For one that has
+/// decayed, and for one body more than its owner may leave
+/// (`corpses::one_too_many`).
+pub(super) async fn remove_corpse(
+    pool: &SqlitePool,
+    server: &mut RenetServer,
+    aoi: &mut AoiGrid,
+    corpses: &mut HashMap<EntityId, crate::world::corpses::Corpse>,
+    in_world_recipients_now: &[ClientId],
+    id: EntityId,
+) -> Option<crate::world::corpses::Corpse> {
+    let corpse = corpses.remove(&id)?;
+    let cell = aoi::cell_for(corpse.pos.x, corpse.pos.z);
+    aoi.remove(id, cell);
+    let visible = aoi.entities_visible_from(cell);
+    for &recipient in in_world_recipients_now.iter() {
+        if visible.contains(&recipient) {
+            handlers::send_entity_despawn(&mut *server, recipient, id);
+        }
+    }
+    if let Err(e) = db::delete_corpse(pool, id as i64).await {
+        tracing::error!(corpse_id = id, error = %e, "delete_corpse failed; its rows stay until it is removed again");
+    }
+    Some(corpse)
 }
 
 #[cfg(test)]

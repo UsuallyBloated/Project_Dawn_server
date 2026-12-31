@@ -70,7 +70,9 @@ pub(super) fn apply_buys(world: &mut WorldState, q: &mut Intents, _now: Instant)
             ) else {
                 tracing::info!(
                     char_id = intent.owner,
-                    item_name = %intent.item_name,
+                    // {:?}: the client's own words, and a line break in them
+                    // would start a forged line in the journal.
+                    item_name = ?intent.item_name,
                     "BuyItem rejected — no merchant in reach stocks it"
                 );
                 handlers::send_refusal(&mut *server, owner_cid, "The merchant doesn't stock that.");

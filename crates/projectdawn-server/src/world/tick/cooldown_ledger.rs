@@ -16,8 +16,10 @@
 //!
 //! Two more things ended with the connection and are kept here since
 //! 2026-12-30. **A fight** (`FightLeft`): a relog was a way out of the ten
-//! seconds in which nobody struck may take a seat, and of the six in which
-//! sitting rests no faster. **A Beast Master's warder**: every login brings a
+//! seconds in which nobody struck may take a seat, of the six in which sitting
+//! rests no faster, and of the wait between two swings of one hand (a login, a
+//! swing and a quit in one message, over and over, struck as fast as the
+//! logins went). **A Beast Master's warder**: every login brings a
 //! whole one, and nothing but a spell heals a pet, so a relog healed a hurt
 //! warder for nothing and skipped the wait for a dead one.
 
@@ -25,7 +27,8 @@ use super::*;
 use crate::world::{regen, VEHICLE_COMBAT_LOCKOUT};
 
 /// How long a fight is remembered: the longest of the windows that ask about
-/// one (the seat's and the resting rate's).
+/// one (the seat's, the resting rate's, and the slowest weapon's swing, which a
+/// test holds under it).
 const FIGHT_KEPT: Duration = VEHICLE_COMBAT_LOCKOUT;
 const _: () = assert!(FIGHT_KEPT.as_millis() >= regen::COMBAT_REGEN_LOCKOUT.as_millis());
 
@@ -37,14 +40,16 @@ const WARDER_REST: Duration = Duration::from_secs(300);
 /// The share of its health a warder that died comes back with.
 pub(in crate::world) const WARDER_RETURN_SHARE: f32 = 0.3;
 
-/// When this character last fought: what `board_refusal` and the resting rate
-/// ask (`PerConnection`'s fields of the same names).
+/// When this character last fought: what `board_refusal`, the resting rate and
+/// the swing-rate limit ask (`PerConnection`'s fields of the same names).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(in crate::world) struct FightLeft {
     pub last_struck_at: Option<Instant>,
     pub last_damaged_at: Option<Instant>,
     pub last_attack_at: Option<Instant>,
     pub last_hostile_cast_at: Option<Instant>,
+    /// The main hand's last swing and the off hand's.
+    pub last_swing_at: [Option<Instant>; 2],
 }
 
 impl FightLeft {
@@ -57,6 +62,7 @@ impl FightLeft {
             last_damaged_at: recent(conn.last_damaged_at),
             last_attack_at: recent(conn.last_attack_at),
             last_hostile_cast_at: recent(conn.last_hostile_cast_at),
+            last_swing_at: conn.last_swing_at.map(recent),
         }
     }
 
@@ -67,6 +73,8 @@ impl FightLeft {
             self.last_damaged_at,
             self.last_attack_at,
             self.last_hostile_cast_at,
+            self.last_swing_at[0],
+            self.last_swing_at[1],
         ]
         .iter()
         .flatten()
@@ -132,7 +140,8 @@ pub(in crate::world) fn warder_share(whole_at: Option<Instant>, now: Instant) ->
 }
 
 /// Writes down how hurt a leaving character's living warder is, on its
-/// connection. Called just before its pets are taken out of the world
+/// connection: how much is left of the health it has without its buffs, which
+/// end here and with which it is not summoned again. Called just before its pets are taken out of the world
 /// (`despawn_owned_pets`), at a quit and at a dropped link alike; the ledger
 /// reads it when the connection itself goes.
 pub(in crate::world) fn note_warder(
@@ -147,7 +156,7 @@ pub(in crate::world) fn note_warder(
             && pet_templates::is_warder_template(&e.mob.name)
     });
     if let Some(warder) = warder {
-        conn.warder_whole_at = whole_again_at(warder.hp / warder.max_hp.max(1.0), now);
+        conn.warder_whole_at = whole_again_at(warder.hp / warder.mob.hp.max(1.0), now);
     }
 }
 
@@ -213,6 +222,9 @@ pub(in crate::world) fn note_return(
     conn.last_damaged_at = conn.last_damaged_at.max(fight.last_damaged_at);
     conn.last_attack_at = conn.last_attack_at.max(fight.last_attack_at);
     conn.last_hostile_cast_at = conn.last_hostile_cast_at.max(fight.last_hostile_cast_at);
+    for (held, left) in conn.last_swing_at.iter_mut().zip(fight.last_swing_at) {
+        *held = (*held).max(left);
+    }
     // A warder still away is waited for, as if its owner had stayed; one whose
     // wait is over comes in with its owner, as whole as the rest has made it.
     match left.warder_due.filter(|&t| t > now) {
@@ -385,6 +397,87 @@ mod tests {
         // Gone longer than a fight is remembered: nothing is kept for it.
         note_departure(&mut ledger, &leaver, start + secs(16));
         assert!(ledger.is_empty());
+    }
+
+    /// A relog is no fresh swing. The swing-rate limit starts anew with a
+    /// connection, so a login, a swing and a quit, over and over, struck as
+    /// fast as the logins went (found by a review, 2026-12-30). Each hand's
+    /// last swing is kept like the rest of the fight, and longer than the
+    /// slowest weapon there is needs between two.
+    #[test]
+    fn a_relog_is_no_fresh_swing() {
+        use crate::world::tick::swing::{
+            honest_swing_pace, min_swing_interval_secs, swing_too_fast,
+        };
+        let start = Instant::now();
+        let mut ledger = CooldownLedger::new();
+        let mut leaver = character(7, start);
+        leaver.last_swing_at = [Some(start), None];
+        note_departure(&mut ledger, &leaver, start);
+        let back_at = start + Duration::from_millis(300);
+        let mut back = character(7, back_at);
+        assert!(
+            !swing_too_fast(back.last_swing_at[0], back_at, 2.85),
+            "a fresh connection has never swung"
+        );
+        note_return(&mut ledger, &mut back, back_at);
+        assert!(
+            swing_too_fast(back.last_swing_at[0], back_at, 2.85),
+            "too soon"
+        );
+        assert!(!swing_too_fast(
+            back.last_swing_at[0],
+            start + secs(3),
+            2.85
+        ));
+        assert_eq!(back.last_swing_at[1], None, "the off hand never swung");
+
+        for item in items::items().values() {
+            for off_hand in [false, true] {
+                let wait =
+                    min_swing_interval_secs(honest_swing_pace(item.weapon_delay, off_hand, 0.0));
+                assert!(
+                    wait < FIGHT_KEPT.as_secs_f32(),
+                    "{}: {wait} s between two swings",
+                    item.name
+                );
+            }
+        }
+    }
+
+    /// A login is no skill roll: the clock of the meditate skill's roll starts
+    /// with the connection, so a login, a seat and a quit over and over do not
+    /// each win one (found by a review, 2026-12-30).
+    #[test]
+    fn a_login_is_no_meditation() {
+        let now = Instant::now();
+        assert_eq!(character(7, now).last_meditate_at, Some(now));
+    }
+
+    /// A warder is measured by the health it has without its buffs: under a
+    /// Cleric's Valor a whole one stands at its old health of a larger whole,
+    /// and a quit or a dropped link would have brought it back hurt (found by
+    /// a review, 2026-12-30). One that is hurt is hurt all the same.
+    #[test]
+    fn a_warder_is_measured_without_its_buffs() {
+        let now = Instant::now();
+        let template = pet_templates::lookup("warder").expect("the warder");
+        let mut warder = Entity::from_pet_summon(7, Vec3f::ZERO, template, now);
+        let whole = warder.max_hp;
+        warder.max_hp += 50.0;
+        let mut enemies = HashMap::from([(warder.id, warder)]);
+        let mut left_at = |hp: f32| {
+            enemies.values_mut().for_each(|w| w.hp = hp);
+            let mut conn = character(7, now);
+            note_warder(&mut conn, &enemies, now);
+            warder_share(conn.warder_whole_at, now)
+        };
+        assert!((left_at(whole) - 1.0).abs() < 1e-3, "nothing had hurt it");
+        assert!((left_at(whole * 0.4) - 0.4).abs() < 1e-3);
+        assert!(
+            (left_at(whole + 50.0) - 1.0).abs() < 1e-3,
+            "healed past its whole"
+        );
     }
 
     /// The other hole: nothing but a spell heals a pet, and every login brings

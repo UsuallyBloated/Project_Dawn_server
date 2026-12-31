@@ -744,26 +744,7 @@ pub(super) fn run_movement(
                     );
                 }
             } else if IdKind::of(peer_entity) == IdKind::Bag {
-                // Loot bag OR corpse — they share the id partition (corpses
-                // mint from mint_bag_id). Seed the mover with whichever it is.
-                if let Some(bag) = loot_bags.get(&peer_entity) {
-                    handlers::fan_out_loot_bag_spawn(
-                        &mut *server,
-                        std::slice::from_ref(mover_id),
-                        bag,
-                    );
-                } else if let Some(corpse) = corpses.get(&peer_entity) {
-                    handlers::fan_out_corpse_spawn(
-                        &mut *server,
-                        std::slice::from_ref(mover_id),
-                        corpse,
-                    );
-                    // Slice 2 — if the approaching player owns this corpse,
-                    // privately seed its contents so they can loot it.
-                    if corpse.owner_char == *mover_id as i64 {
-                        handlers::send_corpse_contents(&mut *server, *mover_id, corpse);
-                    }
-                }
+                fanout::show_litter(&mut *server, *mover_id, peer_entity, loot_bags, corpses);
             } else if IdKind::of(peer_entity) == IdKind::Player {
                 // Player — mutual EntitySpawn.
                 let peer_id = peer_entity as ClientId;
@@ -815,7 +796,9 @@ pub(super) fn run_movement(
                 let own_pet = enemies
                     .get(&peer_entity)
                     .is_some_and(|e| pet_owner_cid(e) == Some(*mover_id));
-                if !own_pet {
+                if IdKind::of(peer_entity) == IdKind::Bag {
+                    fanout::hide_litter(&mut *server, *mover_id, peer_entity);
+                } else if !own_pet {
                     handlers::send_entity_despawn(&mut *server, *mover_id, peer_entity);
                 }
             } else {

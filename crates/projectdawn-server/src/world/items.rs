@@ -193,9 +193,11 @@ impl Item {
     /// until the game's prices are set (the user, 2026-12-30: "right now it
     /// should be free so people can test it"). A merchant hands one over for
     /// nothing, one to a character (`tick/vendors.rs`). Such a deed is NO
-    /// DROP too: a thing with no price could otherwise be bought and dropped
-    /// without end, and coin is the only thing that bounds litter on the
-    /// ground. Give a deed its price back and it is an ordinary item again.
+    /// DROP too: free and droppable, it could be had and dropped every tick,
+    /// with only the cap on drops and the two minutes a bag lies there to
+    /// bound the heap. The day a deed gets its price back, the flag comes off
+    /// in the same edit, and a migration takes back the ones handed out for
+    /// nothing (a vault holds ten of a kind), or each sells for half of it.
     pub fn is_free_deed(&self) -> bool {
         self.vendor_price == 0 && !self.vehicle_kind.is_empty()
     }
@@ -219,7 +221,7 @@ pub fn is_no_rent(path: &str) -> bool {
     lookup(path).is_some_and(|i| i.no_rent)
 }
 
-fn items() -> &'static HashMap<String, Item> {
+pub(super) fn items() -> &'static HashMap<String, Item> {
     static ITEMS: OnceLock<HashMap<String, Item>> = OnceLock::new();
     ITEMS.get_or_init(|| {
         let parsed: ItemsFile = crate::world::parse_embedded("items.toml", ITEMS_TOML);

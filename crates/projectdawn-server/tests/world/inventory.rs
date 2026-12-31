@@ -507,6 +507,24 @@ async fn a_deed_costs_nothing_and_a_character_holds_one() {
         "{:?}",
         system_lines(&msgs)
     );
+
+    // Each of the three is a row in the books, with no coin in it, and what the
+    // rows say is what the character is saved with.
+    a.send_disconnect();
+    a.pump_for(Duration::from_millis(300)).await;
+    let row = |action: &str, delta: i64| {
+        (
+            action.to_string(),
+            Some(FEATHER.to_string()),
+            1i64,
+            delta,
+            0i64,
+        )
+    };
+    assert_eq!(
+        ledger_rows_at_least(&h.db_url, a_char, 3).await,
+        vec![row("buy", 1), row("destroy", -1), row("buy", 1)]
+    );
     assert!(
         ledger_mismatches(&h.db_url).await.is_empty(),
         "the books balance"

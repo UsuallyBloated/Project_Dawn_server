@@ -272,22 +272,8 @@ pub(super) fn run_spawning(
     //      the helper.
     let due_warder_respawns: Vec<(EntityId, Vec3f, u32)> = connections
         .values()
-        .filter_map(|c| {
-            if !c.in_world {
-                return None;
-            }
-            let due = c.warder_respawn_at?;
-            // `Instant::duration_since` saturates to zero when the
-            // argument is in the future, so the previous
-            // `>= 0.0` check was always true and the warder
-            // respawned on the next tick instead of after the
-            // WARDER_RETREAT_SECS retreat.
-            if now >= due {
-                Some((c.char_id as u64, c.pos, c.level.max(1) as u32))
-            } else {
-                None
-            }
-        })
+        .filter(|c| warder_is_due(c, now))
+        .map(|c| (c.char_id as u64, c.pos, c.level.max(1) as u32))
         .collect();
     for (owner_id, caster_pos, owner_level) in due_warder_respawns {
         // Same deterministic owner - 1 as the auto-summon: the respawn
@@ -406,5 +392,35 @@ pub(super) fn settle_takeoffs(
     }
     for cid in flier_cids {
         stop_song(&mut *server, &mut *connections, cid);
+    }
+}
+
+/// Whether `c`'s dead warder comes back now: its fifteen seconds are over and
+/// its owner is in the world to command it. Not beside a body whose link has
+/// dropped (`session::go_linkdead` has just taken its pets out); the time is
+/// kept for the cooldown ledger, and it comes with its owner's next login.
+fn warder_is_due(c: &PerConnection, now: Instant) -> bool {
+    c.in_world && c.linkdead_since.is_none() && c.warder_respawn_at.is_some_and(|due| now >= due)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_warder_comes_back_to_an_owner_who_is_there() {
+        let now = Instant::now();
+        let mut owner = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+        owner.in_world = true;
+        assert!(!warder_is_due(&owner, now), "it has not died");
+        owner.warder_respawn_at = Some(now + Duration::from_secs(15));
+        assert!(!warder_is_due(&owner, now + Duration::from_secs(14)));
+        let due = now + Duration::from_secs(15);
+        assert!(warder_is_due(&owner, due));
+        owner.linkdead_since = Some(now);
+        assert!(!warder_is_due(&owner, due), "nobody to command it");
+        owner.linkdead_since = None;
+        owner.in_world = false;
+        assert!(!warder_is_due(&owner, due), "not from the character screen");
     }
 }

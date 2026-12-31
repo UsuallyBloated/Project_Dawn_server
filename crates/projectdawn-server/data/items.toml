@@ -27,8 +27,9 @@ name = "Airship Bell"
 item_type = "misc"
 rarity = 3
 stack_size = 1
-vendor_price = 12000
+vendor_price = 0
 weight = 1.0
+no_drop = true
 vehicle_kind = "airship"
 
 [[item]]
@@ -206,8 +207,9 @@ name = "Clockwork Ornithopter Key"
 item_type = "misc"
 rarity = 2
 stack_size = 1
-vendor_price = 1500
+vendor_price = 0
 weight = 0.2
+no_drop = true
 vehicle_kind = "ornithopter"
 
 [[item]]
@@ -650,8 +652,9 @@ name = "Griffon Feather"
 item_type = "misc"
 rarity = 2
 stack_size = 1
-vendor_price = 1200
+vendor_price = 0
 weight = 0.1
+no_drop = true
 vehicle_kind = "griffon"
 
 [[item]]
@@ -660,8 +663,9 @@ name = "Gyrocopter Key"
 item_type = "misc"
 rarity = 2
 stack_size = 1
-vendor_price = 2500
+vendor_price = 0
 weight = 0.3
+no_drop = true
 vehicle_kind = "gyrocopter"
 
 [[item]]
@@ -1214,8 +1218,9 @@ name = "Rowboat Oar"
 item_type = "misc"
 rarity = 2
 stack_size = 1
-vendor_price = 600
+vendor_price = 0
 weight = 1.0
+no_drop = true
 vehicle_kind = "rowboat"
 
 [[item]]

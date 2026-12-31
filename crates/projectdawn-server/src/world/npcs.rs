@@ -250,8 +250,9 @@ mod tests {
         assert!(!id_within_range("aldric", dungeon));
     }
 
-    /// Every stocked name must be a real item with a price, or the vendor
-    /// lists an item the BuyItem path can never sell.
+    /// Every stocked name must be a real item with a price, or a vehicle's
+    /// deed that costs nothing for now, or the vendor lists an item the
+    /// BuyItem path can never sell.
     #[test]
     fn every_vendor_stocks_only_real_priced_items() {
         for n in table().iter().filter(|n| n.has_kind("vendor")) {
@@ -266,7 +267,7 @@ mod tests {
                     panic!("{}: stocked item '{name}' is not in items.toml", n.id)
                 });
                 assert!(
-                    item.vendor_price > 0,
+                    item.vendor_price > 0 || item.is_free_deed(),
                     "{}: '{name}' has no vendor_price",
                     n.id
                 );

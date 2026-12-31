@@ -19,7 +19,8 @@ pub(super) fn apply_buys(world: &mut WorldState, q: &mut Intents, _now: Instant)
     //      InventoryDelta per touched slot. Only an item a merchant
     //      in reach stocks is for sale (npcs.toml `stock`); the
     //      `vendor_id` field stays informational until the client
-    //      sends real ids.
+    //      sends real ids. A vehicle's deed costs nothing while the
+    //      game has no prices, one to a character.
     if !buy_item_intents.is_empty() {
         for intent in buy_item_intents.drain(..) {
             let owner_cid = intent.owner as ClientId;
@@ -85,7 +86,8 @@ pub(super) fn apply_buys(world: &mut WorldState, q: &mut Intents, _now: Instant)
                 continue;
             };
             let unit_price = item.vendor_price as i64;
-            if unit_price <= 0 {
+            let free = item.is_free_deed();
+            if unit_price <= 0 && !free {
                 tracing::info!(
                     char_id = intent.owner,
                     item_name = %intent.item_name,
@@ -94,7 +96,17 @@ pub(super) fn apply_buys(world: &mut WorldState, q: &mut Intents, _now: Instant)
                 handlers::send_refusal(&mut *server, owner_cid, "That isn't for sale.");
                 continue;
             }
-            let total_cost = unit_price.saturating_mul(intent.qty as i64);
+            if free && conn.inventory.holds(&item.path) {
+                tracing::info!(
+                    char_id = intent.owner,
+                    item_name = %intent.item_name,
+                    "BuyItem rejected — already holds this free deed"
+                );
+                handlers::send_refusal(&mut *server, owner_cid, "You already have one of those.");
+                continue;
+            }
+            let wanted = if free { 1 } else { intent.qty };
+            let total_cost = unit_price.saturating_mul(wanted as i64);
             if !conn.coins.can_afford(total_cost) {
                 tracing::info!(
                     char_id = intent.owner,
@@ -107,8 +119,7 @@ pub(super) fn apply_buys(world: &mut WorldState, q: &mut Intents, _now: Instant)
                 continue;
             }
             let item_path = item.path.clone();
-            let (touched, leftover) = match conn.inventory.add_item_locating(&item_path, intent.qty)
-            {
+            let (touched, leftover) = match conn.inventory.add_item_locating(&item_path, wanted) {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::info!(
@@ -121,7 +132,7 @@ pub(super) fn apply_buys(world: &mut WorldState, q: &mut Intents, _now: Instant)
                     continue;
                 }
             };
-            let placed = intent.qty - leftover;
+            let placed = wanted - leftover;
             if placed == 0 {
                 tracing::info!(
                     char_id = intent.owner,

@@ -188,6 +188,17 @@ impl Item {
             crate::world::vehicles::kind(&self.vehicle_kind)
         }
     }
+
+    /// Whether this is a vehicle's deed that costs nothing. All five are,
+    /// until the game's prices are set (the user, 2026-12-30: "right now it
+    /// should be free so people can test it"). A merchant hands one over for
+    /// nothing, one to a character (`tick/vendors.rs`). Such a deed is NO
+    /// DROP too: a thing with no price could otherwise be bought and dropped
+    /// without end, and coin is the only thing that bounds litter on the
+    /// ground. Give a deed its price back and it is an ordinary item again.
+    pub fn is_free_deed(&self) -> bool {
+        self.vendor_price == 0 && !self.vehicle_kind.is_empty()
+    }
 }
 
 /// Whether the item at `path` is NO DROP. An unknown path is not.
@@ -346,6 +357,28 @@ mod tests {
             lookup_by_name("Brown Steed Whistle").is_some_and(|i| i.vehicle().is_none()),
             "a horse is no vehicle yet"
         );
+    }
+
+    /// A deed is NO DROP exactly while it costs nothing. Free and droppable, a
+    /// modified client could buy and drop deeds without end; priced and NO
+    /// DROP, a player could not hand on what they paid for. Whoever sets the
+    /// prices takes the flag off in the same edit.
+    #[test]
+    fn a_deed_is_no_drop_exactly_while_it_is_free() {
+        for item in items().values() {
+            if item.vehicle_kind.is_empty() {
+                assert!(!item.is_free_deed(), "{} is no deed", item.name);
+            } else {
+                assert_eq!(
+                    item.is_free_deed(),
+                    item.no_drop,
+                    "{}: free {}, NO DROP {}",
+                    item.name,
+                    item.is_free_deed(),
+                    item.no_drop
+                );
+            }
+        }
     }
 
     // The two-handed flag follows the skill (2026-10-29): every 2h_ or archery

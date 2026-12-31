@@ -395,6 +395,124 @@ async fn buy_item_succeeds_at_the_town_vendor() {
     assert!(delta.is_some(), "a buy at the town vendor must succeed");
 }
 
+/// A vehicle's deed costs nothing while the game has no prices (the user, 2026-12-30:
+/// "right now it should be free so people can test it"). With an empty purse a character
+/// takes one from the merchant, one however many it asks for, and no second while it
+/// holds the first; it cannot be dropped or sold, so the price of nothing buys no litter
+/// and no coin; thrown away, it may be had again. Fails on the server before, which
+/// asked 1,200 copper for a Griffon Feather.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deed_costs_nothing_and_a_character_holds_one() {
+    const FEATHER_NAME: &str = "Griffon Feather";
+    const FEATHER: &str = "res://data/loot/items/griffon_feather.tres";
+    let h = start_both().await;
+    let (a_session, a_char, a_token) =
+        provision_client(&h.auth_url, "freedeed", "Pennil", "Human", "Warrior").await;
+    let (b_session, b_char, b_token) =
+        provision_client(&h.auth_url, "freedeedb", "Pennib", "Human", "Warrior").await;
+    let pool = projectdawn_server::db::open(&h.db_url)
+        .await
+        .expect("open pool");
+    sqlx::query(
+        "UPDATE characters SET copper = 0, silver = 0, gold = 0, platinum = 0 WHERE id = ?1",
+    )
+    .bind(a_char)
+    .execute(&pool)
+    .await
+    .expect("an empty purse");
+    stand_beside(&h.db_url, a_char, "elara").await;
+    stand_beside(&h.db_url, b_char, "elara").await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char).await;
+    let mut b = WorldClient::start(b_token, &b_session, b_char).await;
+    a.pump_for(Duration::from_millis(400)).await;
+    b.pump_for(Duration::from_millis(200)).await;
+    let _ = a.collect_for(Duration::from_millis(200)).await;
+
+    let feathers = |msgs: &[ServerWorldMsg]| -> Vec<(String, u32, u32)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerWorldMsg::InventoryDelta {
+                    location,
+                    slot,
+                    item_path: Some(p),
+                    count,
+                } if p == FEATHER => Some((location.clone(), *slot, *count)),
+                _ => None,
+            })
+            .collect()
+    };
+    let purse = |msgs: &[ServerWorldMsg]| -> Option<i64> {
+        msgs.iter().rev().find_map(|m| match m {
+            ServerWorldMsg::CoinsUpdate { coins, .. } => Some(coins.total_copper()),
+            _ => None,
+        })
+    };
+
+    // Five asked for: one is handed over, and the purse stays as empty as it was.
+    a.send_buy_item(0, FEATHER_NAME, 5);
+    let msgs = a.collect_for(Duration::from_millis(700)).await;
+    let got = feathers(&msgs);
+    assert!(
+        got.len() == 1 && got[0].2 == 1,
+        "one feather for nothing: {got:?} {:?}",
+        system_lines(&msgs)
+    );
+    assert_eq!(purse(&msgs), Some(0), "nothing was charged");
+    let (loc, slot, _) = got[0].clone();
+
+    // No second one while the first is held.
+    a.send_buy_item(0, FEATHER_NAME, 1);
+    let msgs = a.collect_for(Duration::from_millis(700)).await;
+    assert!(feathers(&msgs).is_empty(), "{msgs:?}");
+    assert!(
+        system_lines(&msgs)
+            .iter()
+            .any(|l| l == "You already have one of those."),
+        "{:?}",
+        system_lines(&msgs)
+    );
+
+    // Neither dropped nor sold.
+    a.send_drop_item(&loc, slot, 1);
+    a.send_sell_item(SlotRef::BaseSlot { idx: slot as u8 }, 1);
+    let msgs = a.collect_for(Duration::from_millis(700)).await;
+    let refused = system_lines(&msgs)
+        .iter()
+        .filter(|l| l.contains("NO DROP"))
+        .count();
+    assert_eq!(refused, 2, "{:?}", system_lines(&msgs));
+    let seen = b.collect_for(Duration::from_millis(300)).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|m| matches!(m, ServerWorldMsg::LootBagSpawn { .. })),
+        "nothing reaches the ground"
+    );
+
+    // Thrown away, it may be had again.
+    a.send_destroy_item(&loc, slot, 1);
+    a.pump_for(Duration::from_millis(300)).await;
+    let _ = a.collect_for(Duration::from_millis(100)).await;
+    a.send_buy_item(0, FEATHER_NAME, 1);
+    let msgs = a.collect_for(Duration::from_millis(700)).await;
+    assert_eq!(feathers(&msgs).len(), 1, "{:?}", system_lines(&msgs));
+
+    // What is not for sale is still not for sale, whatever it is worth.
+    a.send_buy_item(0, "Ragged Shirt", 1);
+    let msgs = a.collect_for(Duration::from_millis(500)).await;
+    assert!(
+        system_lines(&msgs)
+            .iter()
+            .any(|l| l == "The merchant doesn't stock that."),
+        "{:?}",
+        system_lines(&msgs)
+    );
+    assert!(
+        ledger_mismatches(&h.db_url).await.is_empty(),
+        "the books balance"
+    );
+}
+
 /// Track 14 follow-up â€” BuyItem rejects when the player can't
 /// afford the purchase; no Delta / CoinsUpdate lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

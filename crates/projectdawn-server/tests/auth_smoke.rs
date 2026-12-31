@@ -317,3 +317,49 @@ async fn character_creation_accepts_only_the_creation_lists() {
     })).await;
     assert_eq!(resp["type"], "CharCreated", "a real pair creates: {resp}");
 }
+
+/// A world token is a place at the world's door, and the door has so many for everybody
+/// together (`auth/world_tokens.rs`): an account is given twenty in a minute, the next is
+/// refused with a line the launcher shows, and another account has its own.
+#[tokio::test]
+async fn an_account_is_given_so_many_ways_into_the_world_a_minute() {
+    let (url, _tmp) = start_server().await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("connect");
+    let mut ask = Vec::new();
+    for name in ["greedy", "modest"] {
+        let account = serde_json::json!({
+            "type": "Register", "username": name, "password": "hunter2!",
+        });
+        assert_eq!(rpc(&mut ws, account).await["type"], "RegisterOk");
+        let login = serde_json::json!({
+            "type": "Login", "username": name, "password": "hunter2!", "client_version": "0.1.0",
+        });
+        let session = rpc(&mut ws, login).await["session_token"].clone();
+        let character = serde_json::json!({
+            "type": "CharCreate", "session_token": session,
+            "name": name, "race": "Human", "class": "Warrior",
+        });
+        let char_id = rpc(&mut ws, character).await["char_id"].clone();
+        ask.push(serde_json::json!({
+            "type": "RequestWorldToken", "session_token": session, "char_id": char_id,
+        }));
+    }
+    let [greedy, modest] = &ask[..] else {
+        unreachable!()
+    };
+    for i in 0..20 {
+        let given = rpc(&mut ws, greedy.clone()).await;
+        assert_eq!(given["type"], "WorldConnectToken", "token {i}: {given}");
+    }
+    let refused = rpc(&mut ws, greedy.clone()).await;
+    assert_eq!(refused["type"], "Error", "{refused}");
+    let line = refused["msg"].as_str().expect("a message");
+    assert!(line.contains("wait a minute"), "{line}");
+    let given = rpc(&mut ws, modest.clone()).await;
+    assert_eq!(
+        given["type"], "WorldConnectToken",
+        "another account: {given}"
+    );
+}

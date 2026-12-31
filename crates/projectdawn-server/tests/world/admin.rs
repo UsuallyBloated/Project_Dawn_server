@@ -144,6 +144,39 @@ async fn is_gm_gates_dev_commands() {
     );
 }
 
+/// A token says what an account was when it was made, and a login's handshake can be answered
+/// with one recorded long before. Somebody who is a GM no more comes in as a player, whatever
+/// theirs says (until 2026-12-31 the token's word was taken).
+#[tokio::test]
+async fn a_gm_is_one_no_longer_than_the_account_says() {
+    if std::env::var("PD_DEV_CMDS").as_deref() == Ok("1") {
+        eprintln!("skipping: PD_DEV_CMDS=1 makes every connection dev");
+        return;
+    }
+    let h = start_both().await;
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, "wasgm", "Wasgm", "Human", "Warrior").await;
+    let token = gm_world_token(&h.auth_url, &h.db_url, "wasgm", &session, char_id).await;
+    let pool = db::open(&h.db_url).await.expect("open pool");
+    let was = db::set_account_gm(&pool, "wasgm", false)
+        .await
+        .expect("clear is_gm");
+    assert_eq!(was, Some(true), "a GM when the token was made");
+    let mut c = WorldClient::start(token, &session, char_id).await;
+
+    const PROBE_XP: i32 = 250;
+    c.send_grant_quest_xp(PROBE_XP);
+    let gain = c
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(2),
+            |m| matches!(m, ServerWorldMsg::XpGained { amount, .. } if *amount == PROBE_XP),
+        )
+        .await;
+    assert!(gain.is_none(), "a GM's command, from nobody's GM: {gain:?}");
+    still_answered(&h, &mut c, "a GM's token on a player's account").await;
+}
+
 /// Every AUTHORIZED dev/GM command lands in `gm_actions`, tagged with the
 /// authority that allowed it; the same commands from a plain account are
 /// ignored by the gate and leave no row (a refused attempt must not be a way

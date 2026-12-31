@@ -11,6 +11,7 @@ went down for everyone).
 |---|---|
 | `handle_arbitrary` | A well-formed message of any type, built from the bytes. The useful one. |
 | `decode_and_handle` | Raw bytes as they arrive on the wire, decoded first. Mostly exercises the decoder. |
+| `wire` | Datagrams and packets, whole, torn and made up, through the world's real socket over the loopback: from a stranger, from somebody half way through logging in, and from a logged-in client with the network library taken off it. An honest player stands by. |
 | `bank_sitting` | A character at the banker (bags, hand, both vaults) and a run of moves, destroys and bank intents, through the real item-vault step. |
 | `walk` | A small ground with solids on it, half the time partly under water, and a GM stood there, then ticks of the real movement step and the breath step under Moves, silences, flight, flings, deaths and dropped links. |
 | `mob_chase` | A small ground with solids, water and a tall perch or two, a wounded mob set on a player who stands on the ground or on a top, then ticks of the mob's real AI step. |
@@ -27,6 +28,11 @@ its own: no item made or lost, every changed store marked for saving, the
 ledger rows exactly what crossed into and out of each vault, and each vault
 what a save and a load of it give back. A failure there is a dupe or a loss,
 not only a crash.
+
+`wire` goes underneath the messages (`transport.rs`): whatever is let
+through to the network libraries must not panic one, and the honest player who
+was there all along is still heard at the end. A failure there is one datagram
+that ends the world for everybody (three were found on 2026-12-31).
 
 `walk` goes where a Move is taken (`tick/movement.rs`) and holds every tick
 to the rules of where a body may be: on the plate it stood on, on or above

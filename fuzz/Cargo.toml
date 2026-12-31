@@ -76,3 +76,9 @@ name = "vehicle_voyage"
 path = "fuzz_targets/vehicle_voyage.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false

@@ -3,6 +3,7 @@
 //! the graceful shutdown.
 
 use super::*;
+use std::collections::hash_map::Entry;
 
 /// What a player is told when the server shuts down cleanly (a deploy or any
 /// `systemctl stop`/`restart`) and their character was saved. Rides
@@ -310,6 +311,25 @@ pub(super) fn client_id_to_char(client_id: ClientId) -> i64 {
     client_id as i64
 }
 
+/// Whether an account that comes to the world's door now is looked at: not
+/// within `LOGINS_APART` of the last time it was. One that is not is no reason
+/// to wait longer.
+fn may_knock(logins: &mut HashMap<i64, Instant>, account: i64, now: Instant) -> bool {
+    logins.retain(|_, last| now.saturating_duration_since(*last) < LOGINS_APART);
+    match logins.entry(account) {
+        Entry::Occupied(_) => false,
+        Entry::Vacant(door) => {
+            door.insert(now);
+            true
+        }
+    }
+}
+
+/// What a login hears when the database will not say who it is. Never that it
+/// is banned: it may well not be.
+const COULD_NOT_LOAD: &str =
+    "The server could not load your character. Please try again in a moment.";
+
 pub(super) fn parse_account_id_from_user_data(user_data: [u8; 256]) -> i64 {
     let mut buf = [0u8; 8];
     buf.copy_from_slice(&user_data[..8]);
@@ -353,13 +373,11 @@ pub(super) async fn handle_transport_events(
                     continue;
                 };
                 let account_id = parse_account_id_from_user_data(user_data);
-                logins.retain(|_, t| now.duration_since(*t) < LOGINS_APART);
-                if logins.contains_key(&account_id) {
+                if !may_knock(logins, account_id, now) {
                     tracing::debug!(%client_id, account_id, "logins too close together");
                     server.disconnect(client_id);
                     continue;
                 }
-                logins.insert(account_id, now);
                 // The renet ClientId equals the ConnectToken's `client_id`,
                 // which the auth handler set to `char_id`.
                 let char_id = client_id_to_char(client_id);
@@ -477,10 +495,16 @@ pub(super) async fn handle_transport_events(
                             Err(e) => {
                                 tracing::error!(account_id, char_id, error = %e,
                                     "could not read the account's standing at connect — refusing");
-                                db::AccountStanding {
-                                    banned: true,
-                                    gm: false,
-                                }
+                                turn_away(
+                                    &mut *server,
+                                    &mut *turned_away,
+                                    client_id,
+                                    now,
+                                    KickCode::Unknown,
+                                    COULD_NOT_LOAD,
+                                    None,
+                                );
+                                continue;
                             }
                         };
                         // A GM by the token AND by the database. The token's
@@ -552,7 +576,7 @@ pub(super) async fn handle_transport_events(
                                     client_id,
                                     now,
                                     KickCode::Unknown,
-                                    "The server could not load your character. Please try again in a moment.",
+                                    COULD_NOT_LOAD,
                                     None,
                                 );
                                 continue;
@@ -696,24 +720,6 @@ pub(super) async fn handle_transport_events(
                 {
                     tracing::debug!(%client_id, "the body is linkdead already");
                     continue;
-                }
-
-                // Drain any pending app-layer messages before removing the
-                // connection. Without this, if the client sent
-                // ClientWorldMsg::Disconnect and then tore down the
-                // transport in the same UDP burst, the message is silently
-                // lost because this event handler runs before the
-                // message-drain phase below — and that phase skips clients
-                // not in `connections`. Outcome is ignored; we're already
-                // disconnecting.
-                if let Some(conn) = connections.get_mut(&client_id) {
-                    let msgs = intake::receive_batch(&mut *server, conn, client_id, now);
-                    // A panic puts the connection back as it was before
-                    // these messages, which also leaves it unclean: it
-                    // lingers below like any cut connection.
-                    let _ = intake::handle_batch(conn, client_id, msgs, |conn, msg| {
-                        handlers::handle_message(&mut *server, conn, client_id, msg, now)
-                    });
                 }
 
                 // Camp + linkdead: a CLEAN leave (Quit Game, or a completed
@@ -1028,6 +1034,24 @@ mod tests {
         assert!(parse_is_gm_from_user_data(ud));
         ud[8] = 0;
         assert!(!parse_is_gm_from_user_data(ud));
+    }
+
+    /// One token lets the same address in again and again until it runs out,
+    /// and every login is a handful of reads in the middle of a tick.
+    #[test]
+    fn an_account_is_looked_at_once_in_a_while() {
+        use super::*;
+        let mut logins = HashMap::new();
+        let t = Instant::now();
+        assert!(may_knock(&mut logins, 1, t));
+        assert!(may_knock(&mut logins, 2, t), "another account");
+        let almost = t + LOGINS_APART - Duration::from_millis(1);
+        for again in [t, almost] {
+            assert!(!may_knock(&mut logins, 1, again));
+        }
+        // Knocking too soon is no reason to wait longer.
+        assert!(may_knock(&mut logins, 1, t + LOGINS_APART));
+        assert_eq!(logins.len(), 1, "and nobody is remembered for good");
     }
 
     /// A pulled cable is no healing either: the link that drops takes the

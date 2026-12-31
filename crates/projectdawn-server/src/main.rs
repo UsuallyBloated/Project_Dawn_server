@@ -2,7 +2,7 @@
 //! library crate.
 
 use anyhow::Context;
-use projectdawn_server::{auth, db, world, Config};
+use projectdawn_server::{auth, db, journal::OneLineEach, world, Config};
 use tracing_subscriber::EnvFilter;
 
 /// A plain synchronous `main`, so `.env` is loaded before the tokio runtime
@@ -23,6 +23,7 @@ async fn run() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("projectdawn_server=info,sqlx=warn")),
         )
+        .with_writer(|| OneLineEach(std::io::stdout()))
         .init();
 
     // `Config::load` enforces PROJECTDAWN_NETCODE_KEY presence — we'll fail

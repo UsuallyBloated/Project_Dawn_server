@@ -12,6 +12,7 @@ pub mod char_data;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod journal;
 pub mod world;
 
 pub use config::Config;

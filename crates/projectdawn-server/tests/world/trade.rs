@@ -207,6 +207,84 @@ async fn trade_edits_clear_accepts_and_locks_hold() {
     );
 }
 
+/// Goods taken back in the moment before the other side's accept lands. It was
+/// pressed on what lay there before, and a modified client could try for that
+/// moment as often as it liked: the accept counted for whatever the offer had
+/// become, and a platinum went for nothing (until 2026-12-31). Now it does not
+/// count, its sender is told why, and one pressed on what is there now does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accept_does_not_land_on_what_the_offer_has_become() {
+    let h = start_both().await;
+    let (cheat_session, cheat_id, cheat_token) =
+        provision_client(&h.auth_url, "baiter", "Baiter", "Human", "Warrior").await;
+    give_char_item(&h.db_url, cheat_id, "base", 3, BREAD, 3).await;
+    let (buyer_session, buyer_id, buyer_token) =
+        provision_client(&h.auth_url, "buyer", "Buyera", "Human", "Warrior").await;
+    fund_char(&h.db_url, buyer_id).await;
+    let mut cheat = WorldClient::start(cheat_token, &cheat_session, cheat_id).await;
+    let mut buyer = WorldClient::start(buyer_token, &buyer_session, buyer_id).await;
+
+    cheat.send_trade_request(buyer_id as u64);
+    pump_both_for(&mut cheat, &mut buyer, Duration::from_millis(200)).await;
+    cheat.send_trade_offer_item(0, "base", 3);
+    buyer.send_trade_offer_coins(protocol::world::Coins {
+        platinum: 1,
+        ..protocol::world::Coins::ZERO
+    });
+    pump_both_for(&mut cheat, &mut buyer, Duration::from_millis(200)).await;
+    buyer
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::TradeOfferUpdate { mine: false, slots, .. }
+                if slots.first().is_some_and(|(path, count)| path == BREAD && *count == 3))
+        })
+        .await
+        .expect("the buyer sees three loaves");
+    let_it_stand(&mut cheat, &mut buyer).await;
+
+    // The loaves go back, and the buyer's accept is on its way already.
+    let back = ClientWorldMsg::TradeRetrieveItem { window_slot: 0 };
+    send_msg(&mut cheat.client, CHANNEL_SYSTEM, &back);
+    cheat
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::TradeOfferUpdate { mine: true, slots, .. }
+                if slots.iter().all(|(path, _)| path.is_empty()))
+        })
+        .await
+        .expect("the cheat has taken the loaves back");
+    buyer.send_trade_accept();
+    cheat.send_trade_accept();
+    pump_both_for(&mut cheat, &mut buyer, Duration::from_millis(100)).await;
+    let committed = |m: &ServerWorldMsg| {
+        matches!(
+            m,
+            ServerWorldMsg::TradeClosed {
+                committed: true,
+                ..
+            }
+        )
+    };
+    let answers = buyer.collect_for(Duration::from_millis(500)).await;
+    assert!(
+        !answers.iter().any(committed),
+        "a platinum for nothing at all"
+    );
+    assert!(
+        system_lines(&answers)
+            .iter()
+            .any(|l| l.contains("has just changed")),
+        "{:?}",
+        system_lines(&answers)
+    );
+
+    // Somebody who has seen that nothing lies there may still give it.
+    let_it_stand(&mut cheat, &mut buyer).await;
+    buyer.send_trade_accept();
+    let closed = buyer
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), committed)
+        .await;
+    assert!(closed.is_some(), "a gift, pressed on what is there");
+}
+
 /// Review 2026-10-12: an offer is a reference to `bag_<k>` slot `s`, and a
 /// full bag moves with its contents (re-keyed to its new base slot) since
 /// 2026-09-27. Swapping the PARENT bag was not locked, so after B accepted,

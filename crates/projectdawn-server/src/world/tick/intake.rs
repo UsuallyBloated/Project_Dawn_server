@@ -71,7 +71,7 @@ const MOVES_PER_TICK: usize = 16;
 /// so all of them are taken off it, and nothing else is: a client that puts
 /// anything but a Move there is not the game, and would have found a way
 /// round the limit.
-pub(super) fn receive_batch(
+fn receive_batch(
     server: &mut RenetServer,
     conn: &mut PerConnection,
     client_id: ClientId,
@@ -109,7 +109,7 @@ pub(super) fn receive_batch(
 /// sender, and every move of an item or coin between players happens in the
 /// steps after the drain, from the outcomes the caller discards. A handler
 /// that reached any other state would break this.
-pub(super) fn handle_batch<F>(
+fn handle_batch<F>(
     conn: &mut PerConnection,
     client_id: ClientId,
     msgs: Vec<ClientWorldMsg>,

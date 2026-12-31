@@ -39,6 +39,9 @@ mod round;
 pub use round::{mob_way_round, RoundReport};
 mod vehicles;
 pub use vehicles::{vehicle_voyage, VoyageReport};
+// Its sockets and sessions are its own, and never the deployed server's: one
+// that cannot be made ends the run.
+#[allow(clippy::expect_used)]
 mod wire;
 pub use wire::{wire, WireReport};
 #[cfg(test)]

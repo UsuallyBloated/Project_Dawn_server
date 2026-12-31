@@ -542,7 +542,12 @@ mod tests {
     impl Knocker {
         /// The character `id`, of an account that has no other.
         fn new(id: ClientId, world: SocketAddr) -> Self {
-            let user_data = crate::world::packed(id as i64, false, id);
+            Self::of(id as i64, id, world)
+        }
+
+        /// The character `id` of `account`.
+        fn of(account: i64, id: ClientId, world: SocketAddr) -> Self {
+            let user_data = crate::world::packed(account, false, id);
             let token = ConnectToken::generate(
                 START,
                 WORLD_PROTOCOL_ID,
@@ -618,35 +623,25 @@ mod tests {
     /// With a challenge recorded from another character of theirs, one player
     /// answered for this one at every door at once, and held every place in
     /// the world: nobody else could log in for as long as one of them was kept
-    /// alive. Now whoever answers with another's is shown the door, and with
-    /// those of many accounts as well, of which none would hold too many.
+    /// alive. Now whoever answers with another's is shown the door.
     #[test]
     fn one_character_never_holds_every_place() {
-        for accounts in [1, PLACES] {
-            answered_with_the_challenges_of(accounts);
-        }
-    }
-
-    fn answered_with_the_challenges_of(accounts: usize) {
         let mut world = World::new();
-        let spares = (0..accounts as u64).map(|n| {
-            let spare = Knocker::new(100 + n, world.at);
-            spare.knock(world.at);
-            world.turn();
-            spare.challenge()
-        });
-        let recorded: Vec<Vec<u8>> = spares.collect();
+        let spare = Knocker::new(100, world.at);
+        spare.knock(world.at);
+        world.turn();
+        let recorded = spare.challenge();
 
         let doors: Vec<Knocker> = (0..PLACES).map(|_| Knocker::new(5, world.at)).collect();
         for door in &doors {
             door.knock(world.at);
         }
         world.turn();
-        for (door, challenge) in doors.iter().zip(recorded.iter().cycle()) {
-            door.answer(challenge, world.at);
+        for door in &doors {
+            door.answer(&recorded, world.at);
         }
         world.turn();
-        assert!(!world.server.is_connected(5), "{accounts} accounts");
+        assert!(!world.server.is_connected(5));
 
         // Whoever comes next is let in, and stays.
         let mut honest = world.log_in(1);
@@ -655,6 +650,26 @@ mod tests {
             world.turn();
         }
         assert!(honest.netcode.is_connected() && world.server.is_connected(1));
+    }
+
+    /// The characters of one account, each let in by a challenge given to
+    /// somebody of another, would be counted as those others', and the account
+    /// have as many places as it has characters.
+    #[test]
+    fn no_account_hides_behind_the_challenges_of_others() {
+        let mut world = World::new();
+        let theirs: Vec<Knocker> = (0..8).map(|n| Knocker::of(1, 10 + n, world.at)).collect();
+        let others: Vec<Knocker> = (0..8).map(|n| Knocker::new(100 + n, world.at)).collect();
+        for door in theirs.iter().chain(&others) {
+            door.knock(world.at);
+        }
+        world.turn();
+        for (door, other) in theirs.iter().zip(&others) {
+            door.answer(&other.challenge(), world.at);
+        }
+        world.turn();
+        let let_in = world.server.clients_id();
+        assert!(let_in.is_empty(), "{let_in:?}");
     }
 
     /// A character at two doors, each answered with the challenge it was given

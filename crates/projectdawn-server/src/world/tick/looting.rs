@@ -687,17 +687,12 @@ pub(super) async fn apply_loot_intents(
                     }
                 }
                 if leftover_count > 0 {
-                    // Refund: what did not fit goes back where it lay, so
-                    // that a bag nothing was taken from is as it was.
-                    let at = intent.slot.map_or(bag.items.len(), |i| i as usize);
-                    bag.items.insert(
-                        at.min(bag.items.len()),
-                        loot::LootItemStack {
-                            item_path: path,
-                            count: leftover_count,
-                            equip_slot: None,
-                        },
-                    );
+                    let left = loot::LootItemStack {
+                        item_path: path,
+                        count: leftover_count,
+                        equip_slot: None,
+                    };
+                    bag.put_back(left, intent.slot.map(|i| i as usize));
                     tracing::info!(
                         char_id = intent.looter,
                         bag_id = bag.id,

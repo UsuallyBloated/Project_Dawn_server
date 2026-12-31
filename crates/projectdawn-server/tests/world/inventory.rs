@@ -1270,3 +1270,51 @@ async fn a_new_character_is_born_dressed_and_the_kit_cannot_leave() {
         "the books balance after"
     );
 }
+
+/// A click on a bag that is out of reach and one on an id that is nothing are answered alike,
+/// so that asking by id says from nowhere what lies where; in reach, the thing is in the hand.
+/// (Until 2026-12-31 the one was told "That isn't there any more." and the other nothing.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pickup_says_the_same_of_a_bag_out_of_reach_and_of_none() {
+    use crate::vehicles::until_says;
+    let h = start_both().await;
+    let (mut far, _) = gm_at(&h, "dropper", "Warrior", 1, 40.0, 80.0).await;
+    let (mut near, _) = gm_at(&h, "picker", "Warrior", 1, 0.0, 80.0).await;
+    let mut dropped = Vec::new();
+    for c in [&mut far, &mut near] {
+        c.send_gm_command("give Bread Loaf 1");
+        c.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::InventoryDelta { item_path: Some(p), .. } if p == BREAD)
+        })
+        .await
+        .expect("a loaf");
+        c.send_drop_item("base", 0, 1);
+        let bag = c
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+                matches!(m, ServerWorldMsg::LootBagSpawn { bag_id, .. } if !dropped.contains(bag_id))
+            })
+            .await;
+        let Some(ServerWorldMsg::LootBagSpawn { bag_id, .. }) = bag else {
+            panic!("the loaf lies on the ground: {bag:?}");
+        };
+        dropped.push(bag_id);
+    }
+    let [out_of_reach, in_reach] = dropped[..] else {
+        unreachable!()
+    };
+    for bag_id in [out_of_reach, in_reach + 1_000] {
+        let click = ClientWorldMsg::LootToCursor { bag_id };
+        send_msg(&mut near.client, CHANNEL_SYSTEM, &click);
+        let line = "That is gone, or out of your reach.";
+        assert_eq!(system_lines(&until_says(&mut near, line).await), [line]);
+    }
+    let click = ClientWorldMsg::LootToCursor { bag_id: in_reach };
+    send_msg(&mut near.client, CHANNEL_SYSTEM, &click);
+    let held = near
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::InventoryDelta { location, item_path: Some(p), .. }
+                if location == "cursor" && p == BREAD)
+        })
+        .await;
+    assert!(held.is_some(), "the loaf at its feet is in the hand");
+}

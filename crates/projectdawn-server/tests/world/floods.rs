@@ -134,6 +134,39 @@ async fn a_loot_mode_set_without_end_cuts_nobody_off() {
     still_answered(&h, &mut witness, "a loot mode set without end").await;
 }
 
+/// A group is told of what changed in it, once, and of nothing else: not of a
+/// mode set to what it is, nor of a lead handed to the one who has it.
+#[tokio::test]
+async fn a_group_is_told_of_what_changed_and_of_nothing_else() {
+    let h = start_both().await;
+    let (mut leader, leader_id, mut member, member_id) = flooder_and_witness(&h, &[], &[]).await;
+    leader.send_group_invite("Witness");
+    pump_both_for(&mut leader, &mut member, Duration::from_millis(300)).await;
+    member.send_group_accept(leader_id as u64);
+    pump_both_for(&mut leader, &mut member, Duration::from_millis(500)).await;
+    member.collect_for(Duration::from_millis(200)).await;
+
+    let lead = |to: i64| ClientWorldMsg::PassLeadership {
+        new_leader: to as u64,
+    };
+    let mode = |mode: u8| ClientWorldMsg::SetGroupLootMode { mode };
+    for (what, sent, rosters) in [
+        ("another mode", vec![mode(1)], 1),
+        ("the mode it is", vec![mode(1), mode(1)], 0),
+        ("one and back", vec![mode(0), mode(1), mode(0)], 1),
+        ("the lead to its leader", vec![lead(leader_id); 3], 0),
+        ("the lead to the other", vec![lead(member_id)], 1),
+    ] {
+        for msg in sent {
+            send_msg(&mut leader.client, CHANNEL_SYSTEM, &msg);
+        }
+        pump_both_for(&mut leader, &mut member, Duration::from_millis(300)).await;
+        let told = member.collect_for(Duration::from_millis(200)).await;
+        let of_the_group = |m: &&ServerWorldMsg| matches!(m, ServerWorldMsg::GroupRoster { .. });
+        assert_eq!(told.iter().filter(of_the_group).count(), rosters, "{what}");
+    }
+}
+
 /// The window shows both offers whole, to both, whenever one of them changes.
 #[tokio::test]
 async fn an_offer_changed_without_end_cuts_nobody_off() {

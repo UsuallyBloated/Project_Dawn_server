@@ -4607,9 +4607,8 @@ fn warn_decode_failure(client_id: ClientId, error: &dyn std::fmt::Display) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        decode_client, message_name, truncate_to_chars, CLIENT_MSG_DECODE_LIMIT, MAX_CHAT_CHARS,
-    };
+    use super::*;
+    use crate::world::connection_config;
     use protocol::world::{ChatChannel, ClientWorldMsg};
 
     fn encode(msg: &ClientWorldMsg) -> Vec<u8> {
@@ -4652,6 +4651,110 @@ mod tests {
     fn a_message_over_the_decode_limit_is_refused() {
         let bytes = encode(&say("a".repeat(CLIENT_MSG_DECODE_LIMIT + 1)));
         assert!(decode_client(&bytes, 0).is_none());
+    }
+
+    /// A name of any other kind is the game's own and short. What a refusal
+    /// writes in the journal of it is no longer than that.
+    #[test]
+    fn only_what_a_player_writes_or_brings_is_long() {
+        let name = "n".repeat(ORDINARY_MESSAGE);
+        let too_long = [
+            ClientWorldMsg::CastStartBroadcast {
+                spell_name: name.clone(),
+                duration: 1.0,
+            },
+            ClientWorldMsg::MoveItem {
+                src_location: name.clone(),
+                src_slot: 0,
+                dst_location: "base".into(),
+                dst_slot: 0,
+            },
+            ClientWorldMsg::AcceptQuest {
+                quest_id: name.clone(),
+                giver_id: 0,
+            },
+        ];
+        for msg in too_long {
+            assert!(decode_client(&encode(&msg), 0).is_none(), "{msg:?}");
+        }
+        // The longest line, four bytes a letter; a GM's; ten gems named.
+        let may = [
+            say("\u{1F600}".repeat(MAX_CHAT_CHARS)),
+            ClientWorldMsg::GmCommand { line: name },
+            ClientWorldMsg::SeedSpellGems {
+                gems: vec!["g".repeat(60); 10],
+            },
+        ];
+        for msg in may {
+            assert!(decode_client(&encode(&msg), 0).is_some(), "{msg:?}");
+        }
+    }
+
+    /// Whatever others do, what a player is only shown of it leaves half of
+    /// their channel free, and the library, which cuts off a client whose
+    /// channel is full, has no reason to. What is about the player's own
+    /// character is told all the same.
+    #[test]
+    fn what_others_do_never_fills_a_players_channel() {
+        const PLAYER: ClientId = 7;
+        const OTHER: u64 = 8;
+        let mut server = RenetServer::new(connection_config());
+        server.add_connection(PLAYER);
+        let free = |server: &RenetServer| server.channel_available_memory(PLAYER, CHANNEL_SYSTEM);
+        let longest = "\u{1F600}".repeat(MAX_CHAT_CHARS);
+        let to = &[PLAYER];
+        type Tell<'a> = &'a dyn Fn(&mut RenetServer, u64);
+        let ordinary = protocol::world::DamageType::Physical;
+        let shown: [(&str, Tell); 13] = [
+            ("a cast begun", &|s, id| {
+                fan_out_cast_start(s, to, id, "Smite".into(), 1.0)
+            }),
+            ("a cast done", &|s, id| {
+                fan_out_cast_complete(s, to, id, "Smite".into())
+            }),
+            ("a cast broken off", &|s, id| {
+                fan_out_cast_fail(s, to, id, "cancelled".into())
+            }),
+            ("a hit", &|s, id| {
+                fan_out_hit(s, to, id, OTHER + 1, 3, false, ordinary)
+            }),
+            ("a miss", &|s, id| fan_out_miss(s, to, id, OTHER + 1)),
+            ("an evade", &|s, id| fan_out_evade(s, to, id, OTHER + 1)),
+            ("a jump", &|s, id| fan_out_player_jumped(s, to, id)),
+            ("health", &|s, id| {
+                fan_out_health_update(s, to, id, 1.0, 2.0)
+            }),
+            ("mana", &|s, id| fan_out_mana_update(s, to, id, 1.0, 2.0)),
+            ("a target", &|s, id| fan_out_entity_target(s, to, id, None)),
+            ("a line of chat", &|s, _| {
+                fan_out_chat_message(s, to, "Somebody", ChatChannel::Shout, &longest)
+            }),
+            ("a group's notice", &|s, _| {
+                send_group_notice(s, PLAYER, "Somebody has a new hat.".into())
+            }),
+            ("an invitation", &|s, id| {
+                send_group_invited(s, PLAYER, id, "Somebody".into())
+            }),
+        ];
+        for (what, tell) in shown {
+            for _ in 0..10_000 {
+                tell(&mut server, OTHER);
+            }
+            assert!(server.is_connected(PLAYER), "cut off by {what}");
+            assert!(free(&server) >= SHOW_ROOM - 2_048, "{what}");
+        }
+        // Their own health, a refusal of theirs, a word from the server.
+        let mut before = free(&server);
+        for (what, tell) in &shown[7..9] {
+            tell(&mut server, PLAYER);
+            assert!(free(&server) < before, "their own {what}");
+            before = free(&server);
+        }
+        fan_out_cast_fail(&mut server, to, PLAYER, "You are stunned.".into());
+        assert!(free(&server) < before, "their own refusal");
+        before = free(&server);
+        send_system_line(&mut server, PLAYER, "The world is being restarted.");
+        assert!(free(&server) < before, "the server's word");
     }
 
     proptest::proptest! {

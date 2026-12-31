@@ -105,6 +105,15 @@ impl LootBag {
         self.items.is_empty() && self.coins == Coins::ZERO
     }
 
+    /// Puts back what did not fit in the hands that took it: where it lay when
+    /// one thing was taken (`from`), and after what is there when everything
+    /// was. A bag nothing was taken from is as it was, so what everybody who
+    /// looks into it has on their screen stays right.
+    pub fn put_back(&mut self, stack: LootItemStack, from: Option<usize>) {
+        let at = from.unwrap_or(self.items.len()).min(self.items.len());
+        self.items.insert(at, stack);
+    }
+
     /// Whether `looter` is allowed to take from this bag. Public bags
     /// (no owner) are open to anyone in range; owned bags are restricted
     /// to the kill-creditor and their current group-mates. Group rights
@@ -459,6 +468,42 @@ mod tests {
         assert!(find_table("Decrepit Skeleton").is_some());
         assert!(find_table("Rotting Skeleton").is_some());
         assert!(find_table("Skeleton").is_some());
+    }
+
+    /// What did not fit goes back where it lay, so that a bag nothing was
+    /// taken from is as it was: what the others who look into it have on
+    /// their screens is not told them again.
+    #[test]
+    fn what_does_not_fit_goes_back_where_it_lay() {
+        let stack = |path: &str| LootItemStack {
+            item_path: path.into(),
+            count: 1,
+            equip_slot: None,
+        };
+        let things = ["a", "b", "c"].map(stack).to_vec();
+        let pos = crate::world::connection::Vec3f::ZERO;
+        let mut bag = LootBag::new(
+            pos,
+            things,
+            Coins::ZERO,
+            String::new(),
+            None,
+            Instant::now(),
+        );
+        let was = bag.snapshot();
+        for i in 0..was.len() {
+            let taken = bag.items.remove(i);
+            bag.put_back(taken, Some(i));
+            assert_eq!(bag.snapshot(), was, "one thing, from {i}");
+        }
+        for taken in std::mem::take(&mut bag.items) {
+            bag.put_back(taken, None);
+        }
+        assert_eq!(bag.snapshot(), was, "all of it");
+        // One that is no longer there to go back before.
+        bag.items.clear();
+        bag.put_back(stack("d"), Some(2));
+        assert_eq!(bag.snapshot().len(), 1);
     }
 
     #[test]

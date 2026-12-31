@@ -857,6 +857,7 @@ pub(in crate::world) fn apply_fly(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::budgets::MESSAGES_PER_TICK;
     use crate::world::obstacles::BODY_HEIGHT;
     use protocol::world::ChatChannel;
 
@@ -881,6 +882,59 @@ mod tests {
             }
         }
         Outcome::Continue
+    }
+
+    /// More than a tick carries out waits its turn, in its place. Of the Moves
+    /// only the newest are read, and nothing else is taken from their channel,
+    /// which would be a way round the limit.
+    #[test]
+    fn what_is_over_waits_and_only_moves_come_with_the_moves() {
+        const SAID: usize = MESSAGES_PER_TICK * 2 + 3;
+        const MOVED: u32 = MOVES_PER_TICK as u32 + 5;
+        let now = Instant::now();
+        let mut server = RenetServer::new(crate::world::connection_config());
+        let mut client = server.new_local_client(CLIENT);
+        let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+        conn.allowance = crate::world::budgets::Allowance::new(now);
+        let encode = |msg: &ClientWorldMsg| {
+            bincode::serde::encode_to_vec(msg, bincode::config::standard()).expect("encode")
+        };
+        for i in 0..SAID {
+            client.send_message(CHANNEL_SYSTEM, encode(&say(&i.to_string())));
+        }
+        client.send_message(CHANNEL_POSITION, encode(&say("by the other door")));
+        for sequence in 0..MOVED {
+            let step = ClientWorldMsg::Move {
+                sequence,
+                direction: protocol::world::Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                jumping: false,
+                yaw: 0.0,
+                crouching: false,
+                frame: Default::default(),
+            };
+            client.send_message(CHANNEL_POSITION, encode(&step));
+        }
+        server
+            .process_local_client(CLIENT, &mut client)
+            .expect("the client");
+        let (mut said, mut moved) = (Vec::new(), Vec::new());
+        for tick in 0..3 {
+            for msg in receive_batch(&mut server, &mut conn, CLIENT, now) {
+                match msg {
+                    ClientWorldMsg::Chat { text, .. } => said.push(text),
+                    ClientWorldMsg::Move { sequence, .. } => moved.push(sequence),
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(said.len(), SAID.min((tick + 1) * MESSAGES_PER_TICK));
+        }
+        let in_order: Vec<String> = (0..SAID).map(|i| i.to_string()).collect();
+        assert_eq!(said, in_order);
+        assert_eq!(moved, (5..MOVED).collect::<Vec<_>>());
     }
 
     #[test]

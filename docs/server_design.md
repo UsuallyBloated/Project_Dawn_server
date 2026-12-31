@@ -170,8 +170,8 @@ Server:
 
 ### Session lifecycle
 
-- Tokens expire 30 minutes after `last_seen`.
-- Every authenticated request (auth WebSocket OR world UDP packet that includes a token) updates `last_seen`.
+- Tokens expire 30 minutes after they were issued.
+- A request to the auth service that carries one updates its `last_seen`, once a minute at the most (every request did until 2026-12-31, and a client that sent them without end kept the database from everybody's saves).
 - Logout / disconnect → server sets `expires_at = now`.
 - On token expiry mid-game, server kicks with `KickReason { code: "session_expired" }`. Launcher re-auth flow kicks in.
 - Tokens are opaque random bytes, not JWTs (simpler for alpha; revoke is just a DELETE).

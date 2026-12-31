@@ -81,6 +81,7 @@ async fn run() -> anyhow::Result<()> {
 
     let pool = db::open(&cfg.database_url).await?;
     db::migrate(&pool).await?;
+    let logins = db::open_for_logins(&cfg.database_url).await?;
 
     let cfg_arc = std::sync::Arc::new(cfg);
 
@@ -104,7 +105,7 @@ async fn run() -> anyhow::Result<()> {
     // Run auth (WS) and world (UDP) together. The process ends when the world
     // ends, cleanly after a stop signal or with its error, or if auth fails.
     // Auth is simply dropped at exit: nothing it holds needs saving.
-    let auth_fut = auth::serve(cfg_arc.clone(), pool.clone());
+    let auth_fut = auth::serve(cfg_arc.clone(), logins);
     let world_fut = world::serve(cfg_arc, pool, shutdown_rx);
     tokio::select! {
         result = auth_fut => result?,

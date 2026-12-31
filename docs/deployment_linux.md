@@ -170,13 +170,13 @@ setting (Linux reports twice what it gives), `416` without it.
 
 ## 7. Stopping safely (read this before your first restart)
 
-**The server has no SIGTERM handler.** `systemctl restart` or `stop` discards up to
-`CHECKPOINT_INTERVAL` (60 s) of position, HP/MP, XP, inventory and coins **for every player
-online**. A clean player-side logout flushes immediately.
+`systemctl stop` and `restart` save everyone first and tell them so (since 2026-10-23): a
+save that fails is tried again for up to 12 s, and the process ends with an error if somebody
+could not be saved. A second stop signal ends it at once, unsaved.
 
-**Operational rule: get everyone to log out, then stop.** Inventory, quests and bank
-transactions write per-mutation and are safe; it is the 60 s checkpoint state that is at
-risk.
+**Get everyone to log out first all the same.** It costs nothing, and a crash is never clean:
+that loses up to `CHECKPOINT_INTERVAL` (60 s) of position, HP/MP, XP and coins for everybody
+online.
 
 ## 8. Backups
 
@@ -197,10 +197,9 @@ Verify a restore once, before you need it: `sqlite3 world-<ts>.db "SELECT COUNT(
 
 ## 9. Known operational gaps (accepted for the friends build)
 
-- **No kick, no ban, no shutdown warning.** `accounts.is_banned` is read at login but
-  nothing writes it. Removing a disruptive player means stopping the server and running SQL,
-  and even then it only blocks the next *login* — the live session keeps playing. There is a
-  written plan for the tooling in `docs/session_notes/handoff_account_admin.md` (client repo).
+- **A ban is made at the host's shell**, not in the game: `admin_account -- ban <username>
+  [reason]` (client repo, `docs/reference/commands.md`). It closes every way in at once, and
+  somebody already in the world is put out within ten seconds.
 - **The DB is not in WAL mode** despite two code comments claiming otherwise (verified:
   `journal_mode=delete`). Running `admin_report` against a live server can block its commits
   for up to the 5 s busy timeout. Switching to WAL is a cheap hardening but needs an
@@ -208,8 +207,6 @@ Verify a restore once, before you need it: `sqlite3 world-<ts>.db "SELECT COUNT(
 - **Log rotation:** the journal handles it here (unlike the Windows wrapper, which
   accumulates `logs/server_<timestamp>.log` forever). Cap it if the disk is small:
   `sudo journalctl --vacuum-time=30d`.
-- **`server/README.md` is badly stale** — it claims the world simulation is "not yet
-  implemented" and tells you to promote a GM with raw SQL. Trust `config.rs` and this file.
 
 ## 10. Smoke test before inviting anyone
 

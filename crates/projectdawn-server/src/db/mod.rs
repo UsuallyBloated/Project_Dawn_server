@@ -4,11 +4,12 @@
 //! Uses runtime-checked `sqlx::query`/`query_as` rather than the compile-time
 //! `query!` macros so the build doesn't need a live DATABASE_URL.
 
+mod passwords;
+
+pub use passwords::{validate_password, warm_login_timing_defense};
+
 use crate::error::{AuthError, AuthResult, DbError, DbResult};
-use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
-    Argon2, PasswordHash, PasswordVerifier,
-};
+use argon2::password_hash::rand_core::OsRng;
 use chrono::{DateTime, Duration, Utc};
 use protocol::auth::CharacterSummary;
 use protocol::world::Coins;
@@ -17,9 +18,25 @@ use sqlx::{sqlite::SqlitePoolOptions, FromRow, Row, SqlitePool};
 
 pub const SESSION_TTL: Duration = Duration::minutes(30);
 
+/// How stale a session's `last_seen` may grow before a message writes it again.
+/// Every message wrote it until 2026-12-31, and somebody who sent them without
+/// end kept the database, which has one writer, from everybody's saves.
+const LAST_SEEN_EVERY: Duration = Duration::minutes(1);
+
+/// The connections the world does everything over.
 pub async fn open(database_url: &str) -> anyhow::Result<SqlitePool> {
+    open_with(database_url, 8).await
+}
+
+/// The login port's own few, so that what strangers ask of it never stands in
+/// line before what the world is waiting for in the middle of a tick.
+pub async fn open_for_logins(database_url: &str) -> anyhow::Result<SqlitePool> {
+    open_with(database_url, 4).await
+}
+
+async fn open_with(database_url: &str, connections: u32) -> anyhow::Result<SqlitePool> {
     let pool = SqlitePoolOptions::new()
-        .max_connections(8)
+        .max_connections(connections)
         .connect(database_url)
         .await?;
     Ok(pool)
@@ -34,7 +51,9 @@ pub async fn migrate(pool: &SqlitePool) -> anyhow::Result<()> {
 
 const USERNAME_MIN: usize = 3;
 const USERNAME_MAX: usize = 20;
-const PASSWORD_MIN: usize = 8;
+/// The longest an e-mail address can be (RFC 5321). Kept as it is given, and so
+/// a stranger could put as much as they liked in the database until 2026-12-31.
+const EMAIL_MAX: usize = 254;
 
 pub fn validate_username(name: &str) -> AuthResult<()> {
     if name.len() < USERNAME_MIN || name.len() > USERNAME_MAX {
@@ -50,11 +69,11 @@ pub fn validate_username(name: &str) -> AuthResult<()> {
     Ok(())
 }
 
-pub fn validate_password(pw: &str) -> AuthResult<()> {
-    if pw.len() < PASSWORD_MIN {
-        return Err(AuthError::InvalidInput(format!(
-            "password must be at least {PASSWORD_MIN} characters"
-        )));
+fn validate_email(email: Option<&str>) -> AuthResult<()> {
+    if email.is_some_and(|e| e.len() > EMAIL_MAX) {
+        return Err(AuthError::InvalidInput(
+            "that e-mail address is too long".into(),
+        ));
     }
     Ok(())
 }
@@ -67,10 +86,9 @@ pub async fn create_account(
 ) -> AuthResult<i64> {
     validate_username(username)?;
     validate_password(password)?;
+    validate_email(email)?;
 
-    let salt = SaltString::generate(&mut OsRng);
-    let argon = Argon2::default();
-    let hash = argon.hash_password(password.as_bytes(), &salt)?.to_string();
+    let hash = passwords::hash(password).await?;
 
     let res =
         sqlx::query("INSERT INTO accounts (username, password_hash, email) VALUES (?1, ?2, ?3)")
@@ -104,32 +122,6 @@ struct AccountAuthRow {
     ban_reason: Option<String>,
 }
 
-/// A fixed, valid Argon2 PHC hash used only to burn the same CPU as a real
-/// password verify when the username doesn't exist (see `verify_login`).
-/// Computed once with the server's Argon2 params so its verify cost matches
-/// production. The password it hashes is irrelevant — the verify always fails.
-#[expect(
-    clippy::expect_used,
-    reason = "a fixed input under the default parameters; Argon2 refuses only bad parameters"
-)]
-fn dummy_login_hash() -> &'static str {
-    static H: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    H.get_or_init(|| {
-        let salt = SaltString::generate(&mut OsRng);
-        Argon2::default()
-            .hash_password(b"timing-equalizer", &salt)
-            .expect("hash dummy password")
-            .to_string()
-    })
-}
-
-/// Precompute the timing-equalizer hash at startup so the first missing-user
-/// login never pays the one-time `OnceLock` init cost (which would make that one
-/// request ~2x Argon2 and stand out). Call once during boot.
-pub fn warm_login_timing_defense() {
-    let _ = dummy_login_hash();
-}
-
 pub async fn verify_login(
     pool: &SqlitePool,
     username: &str,
@@ -152,14 +144,7 @@ pub async fn verify_login(
             // letting an attacker distinguish "user exists" by response time. Burn
             // one dummy verify against a fixed valid hash, discard it, then fail
             // with the SAME error as a wrong password.
-            #[expect(
-                clippy::expect_used,
-                reason = "dummy_login_hash is the server's own Argon2 output, always valid PHC"
-            )]
-            let _ = Argon2::default().verify_password(
-                password.as_bytes(),
-                &PasswordHash::new(dummy_login_hash()).expect("dummy hash is valid PHC"),
-            );
+            passwords::matches_nobody(password).await?;
             return Err(AuthError::AuthFailed);
         }
     };
@@ -167,11 +152,7 @@ pub async fn verify_login(
         return Err(AuthError::Banned(row.ban_reason.unwrap_or_default()));
     }
 
-    let parsed = PasswordHash::new(&row.password_hash)?;
-    if Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_err()
-    {
+    if !passwords::matches(password, &row.password_hash).await? {
         return Err(AuthError::AuthFailed);
     }
 
@@ -216,7 +197,7 @@ pub async fn touch_session(pool: &SqlitePool, token_hex: &str) -> AuthResult<i64
     let now = Utc::now();
 
     let row = sqlx::query(
-        "SELECT s.account_id, s.expires_at, a.is_banned, a.ban_reason
+        "SELECT s.account_id, s.expires_at, s.last_seen, a.is_banned, a.ban_reason
          FROM sessions s JOIN accounts a ON a.id = s.account_id
          WHERE s.token = ?1",
     )
@@ -241,11 +222,13 @@ pub async fn touch_session(pool: &SqlitePool, token_hex: &str) -> AuthResult<i64
         return Err(AuthError::Banned(reason.unwrap_or_default()));
     }
 
-    sqlx::query("UPDATE sessions SET last_seen = ?1 WHERE token = ?2")
-        .bind(now)
-        .bind(&bytes[..])
-        .execute(pool)
-        .await?;
+    if now - row.get::<DateTime<Utc>, _>("last_seen") >= LAST_SEEN_EVERY {
+        sqlx::query("UPDATE sessions SET last_seen = ?1 WHERE token = ?2")
+            .bind(now)
+            .bind(&bytes[..])
+            .execute(pool)
+            .await?;
+    }
 
     Ok(account_id)
 }
@@ -2225,10 +2208,7 @@ pub async fn reset_password(
     };
     let account_id: i64 = row.get("id");
 
-    let salt = SaltString::generate(&mut OsRng);
-    let hash = Argon2::default()
-        .hash_password(new_password.as_bytes(), &salt)?
-        .to_string();
+    let hash = passwords::hash(new_password).await?;
 
     let mut tx = pool.begin().await?;
     sqlx::query("UPDATE accounts SET password_hash = ?1 WHERE id = ?2")
@@ -2280,6 +2260,44 @@ mod test_support {
             Some((s.x, s.y, s.z)),
             "a fresh character is bound where it spawns"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::test_support::fresh_pool;
+    use super::*;
+
+    /// When a session was last used is written once a minute and not for each
+    /// message, or whoever sends them without end has the database's one
+    /// writer to themselves.
+    #[tokio::test]
+    async fn a_session_in_use_is_written_once_a_minute() {
+        let (pool, _tmp) = fresh_pool().await;
+        let account = create_account(&pool, "often", "password123", None)
+            .await
+            .expect("account");
+        let session = issue_session(&pool, account).await.expect("session");
+        let last_seen = || async {
+            sqlx::query_scalar::<_, DateTime<Utc>>("SELECT last_seen FROM sessions")
+                .fetch_one(&pool)
+                .await
+                .expect("the session")
+        };
+        let issued = last_seen().await;
+        for _ in 0..3 {
+            touch_session(&pool, &session).await.expect("it is good");
+        }
+        assert_eq!(last_seen().await, issued, "a moment later it stands");
+
+        let a_minute_ago = Utc::now() - LAST_SEEN_EVERY;
+        sqlx::query("UPDATE sessions SET last_seen = ?1")
+            .bind(a_minute_ago)
+            .execute(&pool)
+            .await
+            .expect("set back");
+        touch_session(&pool, &session).await.expect("it is good");
+        assert!(last_seen().await > a_minute_ago);
     }
 }
 

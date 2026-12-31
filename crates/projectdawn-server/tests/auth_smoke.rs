@@ -11,6 +11,7 @@
 use futures_util::{SinkExt, StreamExt};
 use projectdawn_server::{auth, db, Config};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -362,4 +363,64 @@ async fn an_account_is_given_so_many_ways_into_the_world_a_minute() {
         given["type"], "WorldConnectToken",
         "another account: {given}"
     );
+}
+
+/// Somebody who sends without end over one connection is answered twenty times,
+/// and then twice a second. The rest waits, and holds nobody else up.
+#[tokio::test]
+async fn a_connection_is_answered_at_its_own_pace() {
+    let (url, _tmp) = start_server().await;
+    let (mut flood, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("connect");
+    let ask = serde_json::json!({ "type": "CharList", "session_token": "00" });
+    for _ in 0..200 {
+        flood
+            .send(Message::Text(ask.to_string()))
+            .await
+            .expect("send");
+    }
+    let (started, for_so_long) = (Instant::now(), Duration::from_secs(2));
+    let mut answers = 0;
+    while started.elapsed() < for_so_long {
+        let left = for_so_long.saturating_sub(started.elapsed());
+        if let Ok(frame) = tokio::time::timeout(left, flood.next()).await {
+            frame.expect("still open").expect("an answer");
+            answers += 1;
+        }
+    }
+    assert!((20..=26).contains(&answers), "{answers} answers");
+
+    let (mut other, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("connect");
+    let asked = Instant::now();
+    assert_eq!(rpc(&mut other, ask).await["type"], "Error");
+    assert!(asked.elapsed() < Duration::from_millis(500), "held up");
+}
+
+/// What a stranger registers with is kept as it is given, so it has an end.
+#[tokio::test]
+async fn an_address_or_a_password_without_end_is_refused() {
+    let (url, _tmp) = start_server().await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("connect");
+    for (password, email, answer) in [
+        (8, 255, "Error"),
+        (129, 20, "Error"),
+        (128, 254, "RegisterOk"),
+    ] {
+        let resp = rpc(
+            &mut ws,
+            serde_json::json!({
+                "type": "Register",
+                "username": "endless",
+                "password": "p".repeat(password),
+                "email": "e".repeat(email),
+            }),
+        )
+        .await;
+        assert_eq!(resp["type"], answer, "{password}, {email}: {resp}");
+    }
 }

@@ -40,12 +40,17 @@ ExecStart=/opt/projectdawn/projectdawn-server
 Restart=on-failure
 RestartSec=5s
 
-# The server has no SIGTERM handler yet, so a stop or restart drops up to
-# CHECKPOINT_INTERVAL (60 s) of position/HP/XP/inventory for everyone online.
-# Give it a moment rather than SIGKILLing instantly, and see the "Stopping
-# safely" section of docs/deployment_linux.md for the operational rule.
+# A stop or restart saves everyone and tells them before the server ends (since
+# 2026-10-23). Give it the time to; see the "Stopping safely" section of
+# docs/deployment_linux.md for the operational rule.
 KillSignal=SIGTERM
 TimeoutStopSec=20s
+
+# Files and sockets the server may have open. systemd's usual 1024 is used up by
+# a thousand idle connections to the login port, and then nobody's progress can
+# be saved, since the database opens a file for every save. (The login port
+# takes at most half of whatever this is: src/auth/limits.rs.)
+LimitNOFILE=65536
 
 # Modest hardening. The service only needs its own directory and the network.
 NoNewPrivileges=true

@@ -4,6 +4,7 @@
 //! layer, writes JSON responses. No connection-level state — every
 //! message except `Register`/`Login` carries its own `session_token`.
 
+mod limits;
 mod world_tokens;
 
 use crate::{
@@ -13,6 +14,7 @@ use crate::{
     world, Config,
 };
 use futures_util::{SinkExt, StreamExt};
+use limits::LineBudget;
 use protocol::auth::{ClientAuthMsg, ServerAuthMsg};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -69,7 +71,7 @@ struct Window {
 /// wipe an in-progress Register (enumeration) budget. Without this split, the
 /// launcher's auto-login after a Register would clear the shared counter every
 /// account, and Register would never throttle (playtest 2026-07-30).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum AuthKind {
     Login,
     Register,
@@ -147,68 +149,38 @@ impl Default for LoginRateLimiter {
 // credential guess), so the line has a budget of its own: without one, anyone
 // who can reach the port could write a journal line per message.
 
-/// Refused-version lines written per `VERSION_REFUSAL_LOG_WINDOW`. Past it a
-/// refusal is only counted, and the next line written says how many were.
-const VERSION_REFUSAL_LOGS_PER_WINDOW: u32 = 10;
-/// The window for `VERSION_REFUSAL_LOGS_PER_WINDOW`.
-const VERSION_REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(60);
-
-/// The budget for refused-version lines, shared by every connection: one
-/// window for the whole service, not one per address, so cycling source
-/// addresses buys no extra lines.
-struct RefusalLogBudget {
-    window_start: Option<Instant>,
-    logged: u32,
-    unlogged: u32,
-}
-
-impl RefusalLogBudget {
-    const fn new() -> Self {
-        Self {
-            window_start: None,
-            logged: 0,
-            unlogged: 0,
-        }
-    }
-
-    /// Counts one refusal. `Some(n)` means write its line, where `n` is how
-    /// many refusals went unwritten since the last line; `None` means the
-    /// window's lines are used up and this one is only counted.
-    fn note(&mut self, now: Instant) -> Option<u32> {
-        let window_over = self
-            .window_start
-            .is_none_or(|start| now.duration_since(start) >= VERSION_REFUSAL_LOG_WINDOW);
-        if window_over {
-            self.window_start = Some(now);
-            self.logged = 0;
-        }
-        if self.logged >= VERSION_REFUSAL_LOGS_PER_WINDOW {
-            self.unlogged = self.unlogged.saturating_add(1);
-            return None;
-        }
-        self.logged += 1;
-        Some(std::mem::take(&mut self.unlogged))
-    }
-}
-
-static VERSION_REFUSAL_LOG: Mutex<RefusalLogBudget> = Mutex::new(RefusalLogBudget::new());
-
 /// Writes the journal line for a login refused as out of date, within the
 /// budget. It takes the PARSED version: the string the client sent may carry
 /// anything after a `-` or `+` (the parser ignores it), a line break included,
 /// and must never reach the log.
 fn log_version_refusal(ip: IpAddr, client: &Version, min_client: &Version) {
-    let unlogged_before = VERSION_REFUSAL_LOG
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .note(Instant::now());
-    if let Some(unlogged_before) = unlogged_before {
+    static OUT_OF_DATE: LineBudget = LineBudget::new();
+    if let Some(unlogged_before) = OUT_OF_DATE.line() {
         tracing::info!(
             ip = %ip,
             client = %client,
             min_client = %min_client,
             unlogged_before,
             "Login refused: the client is out of date"
+        );
+    }
+}
+
+/// Writes the journal line for an attempt refused for want of budget, within a
+/// budget of its own: one connection could write one for each message it sent.
+/// INFO, not debug: a throttled address is the brute-force signal an operator
+/// needs to see on a hosted server, and the generic "auth error" line is
+/// debug-level, so without this the gate leaves no trace at all.
+fn log_throttle(ip: IpAddr, kind: AuthKind) {
+    static THROTTLED: LineBudget = LineBudget::new();
+    if let Some(unlogged_before) = THROTTLED.line() {
+        tracing::info!(
+            ip = %ip,
+            kind = ?kind,
+            window_secs = LOGIN_WINDOW.as_secs(),
+            max_attempts = MAX_LOGIN_ATTEMPTS,
+            unlogged_before,
+            "auth attempt rejected — rate limited (too many attempts from this IP)"
         );
     }
 }
@@ -241,20 +213,27 @@ async fn accept_loop(listener: TcpListener, cfg: Arc<Config>, pool: SqlitePool) 
     db::warm_login_timing_defense();
 
     let limiter = Arc::new(LoginRateLimiter::new());
+    let open = limits::Open::new();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!(error = %e, "accept failed");
+                limits::accept_failed(&e).await;
                 continue;
             }
         };
+        // Past the limit a connection is closed as soon as it is made.
+        let Some(place) = open.take() else { continue };
         let cfg = cfg.clone();
         let pool = pool.clone();
         let limiter = limiter.clone();
         tokio::spawn(async move {
+            let _place = place;
             if let Err(e) = handle_connection(stream, peer, cfg, pool, limiter).await {
-                tracing::warn!(peer = %peer, error = %e, "connection ended with error");
+                static BROKEN: LineBudget = LineBudget::new();
+                if let Some(unlogged_before) = BROKEN.line() {
+                    tracing::warn!(peer = %peer, error = %e, unlogged_before, "connection ended with error");
+                }
             }
         });
     }
@@ -273,6 +252,7 @@ async fn handle_connection(
     // changes every connection, so keying on the full SocketAddr would defeat it.
     let client_ip = peer.ip();
     tracing::debug!(%peer, "ws upgraded");
+    let mut pace = limits::Pace::new(Instant::now());
 
     while let Some(frame) = read.next().await {
         let frame = match frame {
@@ -282,6 +262,12 @@ async fn handle_connection(
                 break;
             }
         };
+
+        // Whatever it is, it is seen to at this connection's pace.
+        let wait = pace.wait(Instant::now());
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
 
         let text = match frame {
             Message::Text(t) => t.to_string(),
@@ -355,14 +341,7 @@ async fn dispatch(
             // attacker a way to keep enumerating).
             let now = Instant::now();
             if !limiter.try_acquire(client_ip, AuthKind::Register, now) {
-                // INFO for the same reason as the Login throttle: account-spam /
-                // username-enumeration attempts must be visible to an operator.
-                tracing::info!(
-                    ip = %client_ip,
-                    window_secs = LOGIN_WINDOW.as_secs(),
-                    max_attempts = MAX_LOGIN_ATTEMPTS,
-                    "Register rejected — rate limited (too many attempts from this IP)"
-                );
+                log_throttle(client_ip, AuthKind::Register);
                 return Err(AuthError::RateLimited(
                     "Too many attempts. Please wait a minute and try again.".into(),
                 ));
@@ -395,16 +374,7 @@ async fn dispatch(
             // a burst of BAD logins throttles, and it clears after the window.
             let now = Instant::now();
             if !limiter.try_acquire(client_ip, AuthKind::Login, now) {
-                // INFO, not debug: a throttled IP is the brute-force signal an
-                // operator needs to see in server.log on a hosted server. The
-                // generic "auth error" line below is debug-level, so without this
-                // the gate leaves no trace at all.
-                tracing::info!(
-                    ip = %client_ip,
-                    window_secs = LOGIN_WINDOW.as_secs(),
-                    max_attempts = MAX_LOGIN_ATTEMPTS,
-                    "Login rejected — rate limited (too many attempts from this IP)"
-                );
+                log_throttle(client_ip, AuthKind::Login);
                 return Err(AuthError::RateLimited(
                     "Too many login attempts. Please wait a minute and try again.".into(),
                 ));
@@ -561,30 +531,5 @@ mod tests {
         );
         // And Login is still freely available (its budget was cleared each time).
         assert!(lim.try_acquire(ip, Login, t));
-    }
-
-    /// A flood of out-of-date logins writes a bounded number of journal lines:
-    /// the window's lines, then nothing until the window rolls over, and the
-    /// first line after it says how many went unwritten.
-    #[test]
-    fn refused_version_lines_are_bounded_and_the_unwritten_are_counted() {
-        let mut budget = RefusalLogBudget::new();
-        let t = Instant::now();
-        for _ in 0..VERSION_REFUSAL_LOGS_PER_WINDOW {
-            assert_eq!(budget.note(t), Some(0), "the window's lines are written");
-        }
-        for _ in 0..3 {
-            assert_eq!(budget.note(t), None, "past the budget nothing is written");
-        }
-        let almost = t + VERSION_REFUSAL_LOG_WINDOW - Duration::from_millis(1);
-        assert_eq!(budget.note(almost), None, "the window has not rolled over");
-
-        let next = t + VERSION_REFUSAL_LOG_WINDOW;
-        assert_eq!(
-            budget.note(next),
-            Some(4),
-            "the next window's first line reports the four that went unwritten"
-        );
-        assert_eq!(budget.note(next), Some(0), "and the count starts again");
     }
 }

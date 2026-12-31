@@ -715,9 +715,15 @@ pub struct PerConnection {
     /// Track 12 Piece B — Beast Master warder respawn timer. Set
     /// when the warder dies (`Some(now + WARDER_RETREAT_SECS)`);
     /// the tick loop's pre-AI sweep auto-summons a fresh warder at
-    /// 30 % HP when this time has passed. Cleared on respawn or on
-    /// disconnect.
+    /// 30 % HP when this time has passed. Cleared on respawn; a
+    /// departure hands it to the cooldown ledger, which gives it back.
     pub warder_respawn_at: Option<Instant>,
+
+    /// When this character's warder will be whole again, if it was hurt when
+    /// it was last taken out of the world with its owner
+    /// (`cooldown_ledger::note_warder`). The login's summon reads it and
+    /// clears it.
+    pub warder_whole_at: Option<Instant>,
 
     /// Track 13.1 — server-side inventory snapshot. Loaded from the
     /// `character_items` table on `load_character`, mutated when
@@ -993,6 +999,7 @@ impl PerConnection {
             last_attacked_at: None,
             current_target: None,
             warder_respawn_at: None,
+            warder_whole_at: None,
             inventory: super::inventory::PlayerInventory::new(),
             inventory_dirty: false,
             coins_dirty: false,

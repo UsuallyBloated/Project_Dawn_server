@@ -33,7 +33,7 @@ const STAMINA_REGEN_PER_TICK: f32 = 10.0;
 
 /// The seated (meditation) rate is suppressed for this long after the player last
 /// dealt OR took damage — a seated player in combat regens at the standing rate.
-const COMBAT_REGEN_LOCKOUT: Duration = Duration::from_secs(6);
+pub(super) const COMBAT_REGEN_LOCKOUT: Duration = Duration::from_secs(6);
 
 /// The regen tick cadence. The server integrates every `TICK_DT` (50 ms) but the
 /// model's numbers are per this cadence, so multiply by `dt /

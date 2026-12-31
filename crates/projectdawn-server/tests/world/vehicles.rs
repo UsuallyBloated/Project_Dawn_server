@@ -375,6 +375,67 @@ async fn a_board_in_a_fight_says_so_whatever_it_names_and_a_fall_is_no_fight() {
     );
 }
 
+/// The ten seconds after a blow outlive a relog. A quit is instant and a mob forgets who
+/// has left, so a quit and a login were a way out of a fight and into a seat (found
+/// 2026-12-24 by the readers of the vehicles merge). The refusal ends ten seconds after the
+/// blow, as it would have for one who stayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relog_is_no_way_out_of_a_fight_and_into_a_seat() {
+    let h = start_both().await;
+    let (a_session, a_char_id, _stale) =
+        provision_client(&h.auth_url, "vehrelog", "Dodgea", "Human", "Warrior").await;
+    set_char_pos(&h.db_url, a_char_id, 0.0, 80.0).await;
+    let token = gm_world_token(&h.auth_url, &h.db_url, "vehrelog", &a_session, a_char_id).await;
+    let mut a = WorldClient::start(token, &a_session, a_char_id).await;
+    a.pump_for(Duration::from_millis(400)).await;
+    let made_up = VEHICLE_ID_BASE + 987_654;
+
+    a.send_dev_spawn("Relog Poker", 1, 400.0, 1, 4.0, 30.0);
+    a.wait_for(
+        CHANNEL_SYSTEM,
+        Duration::from_secs(8),
+        |m| matches!(m, ServerWorldMsg::Hit { target, .. } if *target == a_char_id as u64),
+    )
+    .await
+    .expect("the mob lands a blow");
+    let struck = Instant::now();
+    a.send_dev_despawn_enemies();
+    a.pump_for(Duration::from_millis(200)).await;
+    a.send_disconnect();
+    a.pump_for(Duration::from_millis(300)).await;
+    drop(a);
+
+    let token = request_world_token(&h.auth_url, &a_session, a_char_id).await;
+    let mut a = WorldClient::start(token, &a_session, a_char_id).await;
+    a.pump_for(Duration::from_millis(300)).await;
+    a.send_board(made_up, ANY_SEAT);
+    let msgs = until_says(&mut a, IN_A_FIGHT).await;
+    let asked = struck.elapsed();
+    assert!(
+        asked < Duration::from_secs(9),
+        "the login took {asked:?}, too slow to tell anything"
+    );
+    assert!(
+        says(&msgs, IN_A_FIGHT) && !says(&msgs, NOTHING),
+        "back {asked:?} after the blow: {:?}",
+        system_lines(&msgs)
+    );
+
+    // Ten seconds from the blow it is over. (Another blow may have landed before the mob
+    // was taken away, hence the second to spare.)
+    while struck.elapsed() < Duration::from_millis(11_500) {
+        a.send_heartbeat();
+        a.pump_for(Duration::from_millis(500)).await;
+    }
+    a.send_board(made_up, ANY_SEAT);
+    let msgs = until_says(&mut a, NOTHING).await;
+    assert!(
+        says(&msgs, NOTHING) && !says(&msgs, IN_A_FIGHT),
+        "the fight is over: {:?}",
+        system_lines(&msgs)
+    );
+}
+
 /// An owner alone in a two-seat vehicle. A camp from the helm runs while the vehicle
 /// holds and ends the moment the helm steers (a seat is a seat, but flying one is not
 /// sitting still), and one asked for while steering never starts. And the owner lands

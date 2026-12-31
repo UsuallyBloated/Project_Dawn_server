@@ -7,6 +7,7 @@ pub(super) fn apply_pet_commands(world: &mut WorldState, q: &mut Intents, now: I
         server,
         connections,
         enemies,
+        aoi,
         ..
     } = world;
     let Intents {
@@ -43,12 +44,30 @@ pub(super) fn apply_pet_commands(world: &mut WorldState, q: &mut Intents, now: I
                         );
                         continue;
                     };
+                    // Only at what its owner can see. An honest client targets
+                    // nothing else; asked by id from anywhere, the refusals
+                    // below named a player and said they were online, and a pet
+                    // that sets off shows its owner (who sees it wherever it
+                    // is) which way its target lies.
+                    let owner_cid = intent.owner as ClientId;
+                    if !target_in_view(connections, enemies, aoi, owner_cid, target_id) {
+                        handlers::send_system_line(
+                            &mut *server,
+                            owner_cid,
+                            "Unable to attack that target.",
+                        );
+                        tracing::debug!(
+                            char_id = intent.owner,
+                            target = target_id,
+                            "PetCommand ATTACK rejected — target not in the owner's view"
+                        );
+                        continue;
+                    }
                     // Pet-on-player engage: target ids below
                     // ENEMY_ID_BASE are player char_ids. PvP rules
                     // mirror direct player-on-player melee (both
                     // need /pvp on, can't target self).
                     if IdKind::of(target_id) == IdKind::Player {
-                        let owner_cid = intent.owner as ClientId;
                         let target_cid = target_id as ClientId;
                         let allowed = if target_cid == owner_cid {
                             false
@@ -121,7 +140,6 @@ pub(super) fn apply_pet_commands(world: &mut WorldState, q: &mut Intents, now: I
                     // same "Unable to attack" line to the owner so
                     // the failure mode matches direct attacks.
                     if target_is_pet {
-                        let owner_cid = intent.owner as ClientId;
                         // Own pet — refuse with a distinct line so
                         // the player isn't confused by an
                         // "Unable to attack Self's Wolf." rejection.
@@ -233,4 +251,30 @@ pub(super) fn apply_pet_commands(world: &mut WorldState, q: &mut Intents, now: I
             }
         }
     }
+}
+
+/// Whether the owner's client has been shown `target_id`: a player in the
+/// world, or a mob or a pet, standing in a cell the owner's own cell can see
+/// (what the position fan asks).
+fn target_in_view(
+    connections: &HashMap<ClientId, PerConnection>,
+    enemies: &HashMap<EntityId, Entity>,
+    aoi: &AoiGrid,
+    owner_cid: ClientId,
+    target_id: EntityId,
+) -> bool {
+    let target_cell = if IdKind::of(target_id) == IdKind::Player {
+        connections
+            .get(&(target_id as ClientId))
+            .filter(|t| t.in_world)
+            .map(|t| t.aoi_cell)
+    } else {
+        enemies
+            .get(&target_id)
+            .map(|e| aoi::cell_for(e.pos.x, e.pos.z))
+    };
+    let owner_cell = connections.get(&owner_cid).map(|o| o.aoi_cell);
+    owner_cell
+        .zip(target_cell)
+        .is_some_and(|(from, to)| aoi.can_see(from, to))
 }

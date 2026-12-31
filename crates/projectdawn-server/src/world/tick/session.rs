@@ -119,6 +119,10 @@ pub(super) async fn reap_connection(
         for peer_id in peer_ids {
             handlers::send_entity_despawn(server, peer_id, entity_id);
         }
+        // How hurt its warder is, before the pets go: a relog is no healing.
+        if let Some(conn) = connections.get_mut(&client_id) {
+            super::cooldown_ledger::note_warder(conn, enemies, now);
+        }
         // Despawn any pet still alive (no-op if linkdead already dropped it).
         despawn_owned_pets(server, connections, aoi, enemies, entity_id, client_id, now);
         // Their DoTs end with them (spell batch step 5): a logout pays
@@ -778,6 +782,9 @@ fn go_linkdead(
         .filter(|c| c.in_world)
         .map(|c| c.char_id as u64);
     if let Some(owner_entity) = owner_entity {
+        if let Some(conn) = connections.get_mut(&client_id) {
+            super::cooldown_ledger::note_warder(conn, enemies, now);
+        }
         despawn_owned_pets(
             server,
             connections,

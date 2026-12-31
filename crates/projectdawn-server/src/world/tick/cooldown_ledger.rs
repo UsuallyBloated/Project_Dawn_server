@@ -13,8 +13,66 @@
 //! keeps running while its owner is away and is over when it would have been.
 //! Kept in memory only, as the air ledger is (`tick/breath.rs`): a server
 //! restart forgets it, and everyone starts with nothing on cooldown.
+//!
+//! Two more things ended with the connection and are kept here since
+//! 2026-12-30. **A fight** (`FightLeft`): a relog was a way out of the ten
+//! seconds in which nobody struck may take a seat, and of the six in which
+//! sitting rests no faster. **A Beast Master's warder**: every login brings a
+//! whole one, and nothing but a spell heals a pet, so a relog healed a hurt
+//! warder for nothing and skipped the wait for a dead one.
 
 use super::*;
+use crate::world::{regen, VEHICLE_COMBAT_LOCKOUT};
+
+/// How long a fight is remembered: the longest of the windows that ask about
+/// one (the seat's and the resting rate's).
+const FIGHT_KEPT: Duration = VEHICLE_COMBAT_LOCKOUT;
+const _: () = assert!(FIGHT_KEPT.as_millis() >= regen::COMBAT_REGEN_LOCKOUT.as_millis());
+
+/// How long a warder takes to go from nothing to whole while its owner is out
+/// of the world. A quick relog heals nothing worth having; a night's sleep
+/// brings back a whole warder.
+const WARDER_REST: Duration = Duration::from_secs(300);
+
+/// The share of its health a warder that died comes back with.
+pub(in crate::world) const WARDER_RETURN_SHARE: f32 = 0.3;
+
+/// When this character last fought: what `board_refusal` and the resting rate
+/// ask (`PerConnection`'s fields of the same names).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(in crate::world) struct FightLeft {
+    pub last_struck_at: Option<Instant>,
+    pub last_damaged_at: Option<Instant>,
+    pub last_attack_at: Option<Instant>,
+    pub last_hostile_cast_at: Option<Instant>,
+}
+
+impl FightLeft {
+    /// The clocks of `conn` that still matter at `now`.
+    fn of(conn: &PerConnection, now: Instant) -> Self {
+        let recent =
+            |t: Option<Instant>| t.filter(|&t| now.saturating_duration_since(t) < FIGHT_KEPT);
+        Self {
+            last_struck_at: recent(conn.last_struck_at),
+            last_damaged_at: recent(conn.last_damaged_at),
+            last_attack_at: recent(conn.last_attack_at),
+            last_hostile_cast_at: recent(conn.last_hostile_cast_at),
+        }
+    }
+
+    /// Whether any of it still matters at `now`.
+    fn running(&self, now: Instant) -> bool {
+        [
+            self.last_struck_at,
+            self.last_damaged_at,
+            self.last_attack_at,
+            self.last_hostile_cast_at,
+        ]
+        .iter()
+        .flatten()
+        .any(|&t| now.saturating_duration_since(t) < FIGHT_KEPT)
+    }
+}
 
 /// The cooldowns one character left the world with: only those that were
 /// still running at the time.
@@ -26,6 +84,12 @@ pub(in crate::world) struct CooldownsLeft {
     pub skills: HashMap<String, Instant>,
     /// The end of the global cooldown, if one was running.
     pub gcd_until: Option<Instant>,
+    /// The fight it left, if it left one.
+    pub fight: FightLeft,
+    /// When its dead warder is due back, if it was waiting for one.
+    pub warder_due: Option<Instant>,
+    /// When its warder will be whole again, if it left one hurt or dead.
+    pub warder_whole_at: Option<Instant>,
 }
 
 impl CooldownsLeft {
@@ -34,6 +98,9 @@ impl CooldownsLeft {
         self.gcd_until.is_some_and(|t| t > now)
             || self.spells.values().any(|&t| t > now)
             || self.skills.values().any(|&t| t > now)
+            || self.fight.running(now)
+            || self.warder_due.is_some_and(|t| t > now)
+            || self.warder_whole_at.is_some_and(|t| t > now)
     }
 }
 
@@ -50,6 +117,40 @@ fn still_running(from: &HashMap<String, Instant>, now: Instant) -> HashMap<Strin
         .collect()
 }
 
+/// When a warder with `share` of its health left will be whole again, resting
+/// from `from`. `None` for one that is whole.
+fn whole_again_at(share: f32, from: Instant) -> Option<Instant> {
+    let hurt = 1.0 - share.clamp(0.0, 1.0);
+    (hurt > 0.0).then(|| from + WARDER_REST.mul_f32(hurt))
+}
+
+/// The share of its health a warder comes back with at `now`, if it will be
+/// whole at `whole_at`: all of it when nothing was noted.
+pub(in crate::world) fn warder_share(whole_at: Option<Instant>, now: Instant) -> f32 {
+    let left = whole_at.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+    (1.0 - left.as_secs_f32() / WARDER_REST.as_secs_f32()).clamp(0.0, 1.0)
+}
+
+/// Writes down how hurt a leaving character's living warder is, on its
+/// connection. Called just before its pets are taken out of the world
+/// (`despawn_owned_pets`), at a quit and at a dropped link alike; the ledger
+/// reads it when the connection itself goes.
+pub(in crate::world) fn note_warder(
+    conn: &mut PerConnection,
+    enemies: &HashMap<EntityId, Entity>,
+    now: Instant,
+) {
+    let warder = enemies.values().find(|e| {
+        e.owner == Some(conn.char_id as EntityId)
+            && e.is_alive()
+            && e.charm_expires_at.is_none()
+            && pet_templates::is_warder_template(&e.mob.name)
+    });
+    if let Some(warder) = warder {
+        conn.warder_whole_at = whole_again_at(warder.hp / warder.max_hp.max(1.0), now);
+    }
+}
+
 /// Records what a departing character still has on cooldown. Every entry
 /// whose cooldowns have all run out goes at the same time, so the ledger
 /// holds nothing for a character who never comes back.
@@ -62,6 +163,14 @@ pub(in crate::world) fn note_departure(
         spells: still_running(&conn.spell_cooldowns, now),
         skills: still_running(&conn.skill_cooldowns, now),
         gcd_until: conn.gcd_until.filter(|&t| t > now),
+        fight: FightLeft::of(conn, now),
+        warder_due: conn.warder_respawn_at.filter(|&t| t > now),
+        // A dead one rests from the moment it would have come back.
+        warder_whole_at: match conn.warder_respawn_at {
+            Some(due) => whole_again_at(WARDER_RETURN_SHARE, due),
+            None => conn.warder_whole_at,
+        }
+        .filter(|&t| t > now),
     };
     if left.running(now) {
         ledger.insert(conn.char_id, left);
@@ -97,6 +206,18 @@ pub(in crate::world) fn note_return(
     }
     if let Some(until) = left.gcd_until.filter(|&t| t > now) {
         conn.gcd_until = Some(conn.gcd_until.map_or(until, |held| held.max(until)));
+    }
+    // The later of each pair (`None` is before every instant).
+    let fight = left.fight;
+    conn.last_struck_at = conn.last_struck_at.max(fight.last_struck_at);
+    conn.last_damaged_at = conn.last_damaged_at.max(fight.last_damaged_at);
+    conn.last_attack_at = conn.last_attack_at.max(fight.last_attack_at);
+    conn.last_hostile_cast_at = conn.last_hostile_cast_at.max(fight.last_hostile_cast_at);
+    // A warder still away is waited for, as if its owner had stayed; one whose
+    // wait is over comes in with its owner, as whole as the rest has made it.
+    match left.warder_due.filter(|&t| t > now) {
+        Some(due) => conn.warder_respawn_at = conn.warder_respawn_at.max(Some(due)),
+        None => conn.warder_whole_at = conn.warder_whole_at.max(left.warder_whole_at),
     }
 }
 
@@ -222,6 +343,101 @@ mod tests {
             in_again.spell_cooldowns.get("Gate"),
             Some(&(start + secs(300)))
         );
+    }
+
+    /// The hole: a blow taken, a swing or a hostile cast was forgotten by a
+    /// quit and a login, so a relog was the way out of the ten seconds in
+    /// which nobody in a fight may take a seat. What has run out is not kept.
+    #[test]
+    fn leaving_is_no_way_out_of_a_fight() {
+        let start = Instant::now();
+        let mut ledger = CooldownLedger::new();
+        let mut leaver = character(7, start);
+        leaver.note_damage_taken(start + secs(5));
+        leaver.last_attack_at = Some(start + secs(4));
+        leaver.last_hostile_cast_at = Some(start);
+        note_departure(&mut ledger, &leaver, start + secs(6));
+        assert_eq!(ledger.len(), 1);
+
+        let back_at = start + secs(8);
+        let mut back = character(7, back_at);
+        let seat = |conn: &PerConnection, at: Instant| {
+            crate::world::tick::vehicles::board_refusal(conn, false, at)
+        };
+        assert_eq!(
+            seat(&back, back_at),
+            None,
+            "a fresh connection is in no fight"
+        );
+        note_return(&mut ledger, &mut back, back_at);
+        assert_eq!(back.last_struck_at, Some(start + secs(5)));
+        assert_eq!(back.last_damaged_at, Some(start + secs(5)));
+        assert_eq!(back.last_attack_at, Some(start + secs(4)));
+        assert_eq!(back.last_hostile_cast_at, Some(start));
+        assert!(seat(&back, back_at).is_some(), "still in the fight it left");
+        assert!(seat(&back, start + secs(14)).is_some());
+        assert_eq!(
+            seat(&back, start + secs(15)),
+            None,
+            "ten seconds from the last blow, whoever quit in between"
+        );
+
+        // Gone longer than a fight is remembered: nothing is kept for it.
+        note_departure(&mut ledger, &leaver, start + secs(16));
+        assert!(ledger.is_empty());
+    }
+
+    /// The other hole: nothing but a spell heals a pet, and every login brings
+    /// a whole warder. One left hurt comes back as hurt, less what the time
+    /// away has mended; one that died is waited for as if its owner had
+    /// stayed, by way of the lobby or not.
+    #[test]
+    fn a_relog_heals_no_warder() {
+        let start = Instant::now();
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+
+        // Left at two fifths of its health, back six seconds later.
+        let mut ledger = CooldownLedger::new();
+        let mut leaver = character(7, start);
+        leaver.warder_whole_at = whole_again_at(0.4, start);
+        note_departure(&mut ledger, &leaver, start);
+        let mut back = character(7, start + secs(6));
+        note_return(&mut ledger, &mut back, start + secs(6));
+        let share = warder_share(back.warder_whole_at, start + secs(6));
+        assert!(near(share, 0.4 + 6.0 / 300.0), "{share}");
+
+        // Out of the lobby again without going in: still noted. Back after
+        // five minutes: whole, and nothing is kept.
+        note_departure(&mut ledger, &back, start + secs(10));
+        assert_eq!(ledger.len(), 1);
+        let mut late = character(7, start + secs(300));
+        note_return(&mut ledger, &mut late, start + secs(300));
+        assert!(near(
+            warder_share(late.warder_whole_at, start + secs(300)),
+            1.0
+        ));
+
+        // Dead, due back in fifteen seconds; its owner quits at once.
+        let mut mourner = character(8, start);
+        mourner.warder_respawn_at = Some(start + secs(15));
+        note_departure(&mut ledger, &mourner, start + secs(1));
+        let mut early = character(8, start + secs(5));
+        note_return(&mut ledger, &mut early, start + secs(5));
+        assert_eq!(early.warder_respawn_at, Some(start + secs(15)));
+        assert_eq!(early.warder_whole_at, None, "it is not here to be hurt");
+
+        // Back once the wait is over: it comes in hurt, as it would have come
+        // back, with the rest since then.
+        note_departure(&mut ledger, &early, start + secs(6));
+        let mut later = character(8, start + secs(45));
+        note_return(&mut ledger, &mut later, start + secs(45));
+        assert_eq!(later.warder_respawn_at, None);
+        let share = warder_share(later.warder_whole_at, start + secs(45));
+        assert!(near(share, WARDER_RETURN_SHARE + 30.0 / 300.0), "{share}");
+
+        // One that is whole, or was never there, is nothing to note.
+        assert_eq!(whole_again_at(1.0, start), None);
+        assert!(near(warder_share(None, start), 1.0));
     }
 
     /// The return never shortens a cooldown the connection already holds.

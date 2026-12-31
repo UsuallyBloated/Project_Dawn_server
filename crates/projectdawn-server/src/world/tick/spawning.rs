@@ -212,19 +212,31 @@ pub(super) fn run_spawning(
     //      `newly_in_world` is non-empty so the spawn lands the
     //      same tick the client's EntitySpawn fan-out happens;
     //      AOI is already populated by the spawn loop above.
+    //      A warder left hurt comes back hurt, and one that died
+    //      just before its owner left is still waited for (4g3): a
+    //      relog is no healing (`cooldown_ledger`).
     if !newly_in_world.is_empty() {
-        let beast_master_summons: Vec<(EntityId, Vec3f, u32)> = newly_in_world
+        let beast_master_summons: Vec<(EntityId, Vec3f, u32, f32)> = newly_in_world
             .iter()
             .filter_map(|cid| {
-                let conn = connections.get(cid)?;
-                if conn.class.eq_ignore_ascii_case("Beast Master") && conn.in_world {
-                    Some((conn.char_id as u64, conn.pos, conn.level.max(1) as u32))
+                let conn = connections.get_mut(cid)?;
+                if conn.class.eq_ignore_ascii_case("Beast Master")
+                    && conn.in_world
+                    && conn.warder_respawn_at.is_none()
+                {
+                    let share = cooldown_ledger::warder_share(conn.warder_whole_at.take(), now);
+                    Some((
+                        conn.char_id as u64,
+                        conn.pos,
+                        conn.level.max(1) as u32,
+                        share,
+                    ))
                 } else {
                     None
                 }
             })
             .collect();
-        for (owner_id, caster_pos, owner_level) in beast_master_summons {
+        for (owner_id, caster_pos, owner_level, share) in beast_master_summons {
             // Owner-derived warder (pet interim A): deterministic
             // owner - 1, no variance on a free auto-summon.
             let Some((pet_id, pet_level)) = summon_scaled_pet(
@@ -237,7 +249,7 @@ pub(super) fn run_spawning(
                 caster_pos,
                 "warder",
                 0,
-                1.0,
+                share,
                 now,
                 terrain,
             ) else {
@@ -290,7 +302,7 @@ pub(super) fn run_spawning(
             caster_pos,
             "warder",
             0,
-            0.3,
+            cooldown_ledger::WARDER_RETURN_SHARE,
             now,
             terrain,
         ) else {

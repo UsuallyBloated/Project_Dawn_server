@@ -1,6 +1,7 @@
 //! Pets: summoning, following, commands, threat, the Beast Master's warder, and charm.
 
 use crate::common::*;
+use crate::vehicles::beat as beat_all;
 
 /// Track 11 â€” server-side pet summon. Necromancer A casts Summon
 /// Skeleton; the server spawns a player-owned pet entity, fans
@@ -1017,6 +1018,224 @@ async fn beast_master_auto_summons_warder() {
         );
         assert!((hp - max_hp).abs() < 0.01, "auto-summon spawns at full HP");
     }
+}
+
+/// What a player cannot see, the server does not name and a pet does not go at. Asked by
+/// id from 600 m away, `/pet attack` answered "Unable to attack <name>." for a player and
+/// for a player's pet (an id-to-name map that also said who is online) and set the pet
+/// off after a mob, and a consider said which creature an id is and that it is alive (found
+/// 2026-12-24 by the readers of the vehicles merge). Now each answers as for an id that is
+/// nothing. In view all of it is as it was: the player beside them is named, the mob beside
+/// the other is considered by the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pet_and_a_consider_reach_no_further_than_their_owner_sees() {
+    const NO_TARGET: &str = "Unable to attack that target.";
+    let h = start_both().await;
+    let (a_session, a_char, a_token) =
+        provision_client(&h.auth_url, "seea", "Farseera", "Human", "Beast Master").await;
+    let (n_session, n_char, n_token) =
+        provision_client(&h.auth_url, "seen", "Nearbya", "Human", "Warrior").await;
+    let (g_session, g_char, _stale) =
+        provision_client(&h.auth_url, "seeg", "Distanta", "Human", "Beast Master").await;
+    set_char_pos(&h.db_url, a_char, 0.0, 80.0).await;
+    set_char_pos(&h.db_url, n_char, 6.0, 80.0).await;
+    set_char_pos(&h.db_url, g_char, 600.0, 80.0).await;
+    let g_token = gm_world_token(&h.auth_url, &h.db_url, "seeg", &g_session, g_char).await;
+    let mut g = WorldClient::start(g_token, &g_session, g_char).await;
+    let mut n = WorldClient::start(n_token, &n_session, n_char).await;
+    let mut a = WorldClient::start(a_token, &a_session, a_char).await;
+
+    let warder_of = |msgs: &[ServerWorldMsg], who: i64| -> Option<u64> {
+        msgs.iter().find_map(|m| match m {
+            ServerWorldMsg::PetSpawn { id, owner, .. } if *owner == who as u64 => Some(*id),
+            _ => None,
+        })
+    };
+    let far_warder = warder_of(&g.collect_for(Duration::from_millis(500)).await, g_char)
+        .expect("the far Beast Master has a warder");
+    g.send_dev_spawn("Far Gnoll", 3, 400.0, 1, 0.0, 0.0);
+    let far_mob = match g
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(3),
+            |m| matches!(m, ServerWorldMsg::EnemySpawn { mob_name, .. } if mob_name == "Far Gnoll"),
+        )
+        .await
+    {
+        Some(ServerWorldMsg::EnemySpawn { id, .. }) => id,
+        other => panic!("the far mob spawns: {other:?}"),
+    };
+    let own_warder = warder_of(&a.collect_for(Duration::from_millis(500)).await, a_char)
+        .expect("a Beast Master has a warder");
+
+    // Out of view: a player, a player's pet and a mob, each asked for by its id. One line
+    // for all three and for an id that is nothing.
+    for (what, id) in [
+        ("a player", g_char as u64),
+        ("a player's pet", far_warder),
+        ("a mob", far_mob),
+        ("nobody", 987_654),
+    ] {
+        a.send_pet_command(protocol::world::pet_command::ATTACK, Some(id));
+        let msgs = a.collect_for(Duration::from_millis(400)).await;
+        assert_eq!(
+            system_lines(&msgs),
+            vec![NO_TARGET.to_string()],
+            "{what}, 600 m away"
+        );
+    }
+    a.send_consider(None, Some(far_mob));
+    let msgs = a.collect_for(Duration::from_millis(400)).await;
+    assert_eq!(
+        system_lines(&msgs),
+        vec!["You cannot consider that.".to_string()],
+        "a mob 600 m away"
+    );
+
+    // The warder stayed where it was: it was sent at nothing.
+    let moved = a.collect_for(Duration::from_millis(800)).await;
+    let strayed = moved.iter().any(|m| {
+        matches!(m, ServerWorldMsg::Position { id, pos, .. }
+            if *id == own_warder && (pos.x.abs() > 6.0 || (pos.z - 80.0).abs() > 6.0))
+    });
+    assert!(!strayed, "the warder set off");
+
+    // In view, as before: the player beside them by name, their own pet and the far mob's
+    // neighbour considered.
+    a.send_pet_command(protocol::world::pet_command::ATTACK, Some(n_char as u64));
+    let msgs = a.collect_for(Duration::from_millis(400)).await;
+    assert_eq!(
+        system_lines(&msgs),
+        vec!["Unable to attack Nearbya.".to_string()]
+    );
+    a.send_consider(None, Some(own_warder));
+    let msgs = a.collect_for(Duration::from_millis(400)).await;
+    assert!(
+        system_lines(&msgs).iter().any(|l| l.starts_with("Wolf")),
+        "{:?}",
+        system_lines(&msgs)
+    );
+    beat_all(&mut [&mut g, &mut n]);
+    g.send_consider(None, Some(far_mob));
+    let msgs = g.collect_for(Duration::from_millis(400)).await;
+    assert!(
+        system_lines(&msgs)
+            .iter()
+            .any(|l| l.starts_with("Far Gnoll")),
+        "{:?}",
+        system_lines(&msgs)
+    );
+}
+
+/// A relog is no healing for a warder. Nothing but a spell heals a pet, and every login
+/// brought a whole one at once: a quit and a login healed a hurt warder for nothing and
+/// skipped the fifteen seconds a dead one is away (found 2026-12-24 by the readers of the
+/// vehicles merge). Now it comes back as hurt as it was left, and a dead one when it would
+/// have come, at the share it would have had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relog_brings_no_whole_warder_back() {
+    let h = start_both().await;
+    let (a_session, a_char, _stale) =
+        provision_client(&h.auth_url, "relogbm", "Warda", "Human", "Beast Master").await;
+    set_char_level(&h.db_url, a_char, 22).await;
+    set_char_pos(&h.db_url, a_char, 0.0, 80.0).await;
+    let token = gm_world_token(&h.auth_url, &h.db_url, "relogbm", &a_session, a_char).await;
+    let mut a = WorldClient::start(token, &a_session, a_char).await;
+
+    // The warder as a login brings it: (id, health, its whole).
+    async fn warder(c: &mut WorldClient, who: i64, wait: Duration) -> Option<(u64, f32, f32)> {
+        match c
+            .wait_for(
+                CHANNEL_SYSTEM,
+                wait,
+                |m| matches!(m, ServerWorldMsg::PetSpawn { owner, .. } if *owner == who as u64),
+            )
+            .await
+        {
+            Some(ServerWorldMsg::PetSpawn { id, hp, max_hp, .. }) => Some((id, hp, max_hp)),
+            _ => None,
+        }
+    }
+    // A mob that hits for `dmg` (and notices nobody past a metre), the warder sent at it,
+    // until the warder's health is told below its whole. The mob is taken away again; the
+    // health it was left with.
+    async fn struck(c: &mut WorldClient, pet: u64, name: &str, dmg: i32) -> f32 {
+        c.send_dev_spawn(name, 20, 100_000.0, dmg, 3.0, 1.0);
+        let mob = match c
+            .wait_for(
+                CHANNEL_SYSTEM,
+                Duration::from_secs(3),
+                |m| matches!(m, ServerWorldMsg::EnemySpawn { mob_name, .. } if mob_name == name),
+            )
+            .await
+        {
+            Some(ServerWorldMsg::EnemySpawn { id, .. }) => id,
+            other => panic!("{name} spawns: {other:?}"),
+        };
+        c.send_pet_command(protocol::world::pet_command::ATTACK, Some(mob));
+        let hurt = c
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(9), |m| {
+                matches!(m, ServerWorldMsg::HealthUpdate { id, hp, max_hp }
+                    if *id == pet && *hp < *max_hp)
+            })
+            .await;
+        let Some(ServerWorldMsg::HealthUpdate { hp, .. }) = hurt else {
+            panic!("{name} strikes the warder");
+        };
+        c.send_dev_despawn_enemies();
+        c.pump_for(Duration::from_millis(200)).await;
+        hp
+    }
+
+    let (pet, hp, whole) = warder(&mut a, a_char, Duration::from_secs(5))
+        .await
+        .expect("a first login brings a warder");
+    assert!((hp - whole).abs() < 0.01, "a whole one: {hp} of {whole}");
+
+    // Hurt, and its owner quits and is back a moment later.
+    let left_at = struck(&mut a, pet, "Warder Biter", 200).await;
+    assert!(
+        left_at > 0.0 && left_at < whole * 0.75,
+        "{left_at} of {whole}"
+    );
+    a.send_disconnect();
+    a.pump_for(Duration::from_millis(300)).await;
+    drop(a);
+    let token = request_world_token(&h.auth_url, &a_session, a_char).await;
+    let mut a = WorldClient::start(token, &a_session, a_char).await;
+    let (pet, hp, _) = warder(&mut a, a_char, Duration::from_secs(5))
+        .await
+        .expect("the warder comes back with its owner");
+    assert!(
+        hp >= left_at - 0.5 && hp < left_at + whole * 0.12,
+        "left at {left_at} of {whole}, back at {hp}: a relog healed it"
+    );
+
+    // Killed, and its owner quits at once: no warder comes with the login, and the one
+    // that comes later comes when it would have, at three tenths.
+    let died = Instant::now();
+    let dead = struck(&mut a, pet, "Warder Slayer", 90_000).await;
+    assert!(dead <= 0.0, "the blow kills it: {dead}");
+    a.send_disconnect();
+    a.pump_for(Duration::from_millis(300)).await;
+    drop(a);
+    let token = request_world_token(&h.auth_url, &a_session, a_char).await;
+    let mut a = WorldClient::start(token, &a_session, a_char).await;
+    let mut back = None;
+    while back.is_none() && died.elapsed() < Duration::from_secs(40) {
+        back = warder(&mut a, a_char, Duration::from_secs(1)).await;
+        a.send_heartbeat();
+    }
+    let waited = died.elapsed();
+    let (_, hp, whole) = back.expect("the dead warder comes back");
+    assert!(
+        waited >= Duration::from_secs(15),
+        "back after {waited:?}: a relog skipped the wait"
+    );
+    assert!(
+        (hp / whole - 0.3).abs() < 0.01,
+        "at three tenths of its health: {hp} of {whole}"
+    );
 }
 
 /// Warder's Mend was the one client-only pet spell: the server had no PET_HEAL

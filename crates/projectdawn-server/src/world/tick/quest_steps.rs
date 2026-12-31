@@ -10,6 +10,7 @@ pub(super) async fn apply_quest_turn_ins(world: &mut WorldState, q: &mut Intents
         server,
         connections,
         enemies,
+        aoi,
         ..
     } = world;
     let Intents {
@@ -30,12 +31,23 @@ pub(super) async fn apply_quest_turn_ins(world: &mut WorldState, q: &mut Intents
     // Considers of mobs (factions, 2026-10-23): the faction phrase from
     // the considerer's standing with the mob's faction (Indifferent for a
     // mob with none, a dev spawn or a pet), then the level phrase. A dead
-    // or unknown id gets the same line a player id gets in the handler.
+    // or unknown id gets the same line a player id gets in the handler, and so
+    // does a mob the considerer cannot see: asked by id from anywhere, the
+    // answers were a list of what is alive across the zone. One's own pet is
+    // always in sight (its owner is told of it wherever it is).
     for (requester, target_id) in consider_intents.drain(..) {
         let Some(conn) = connections.get(&requester) else {
             continue;
         };
-        let line = match enemies.get(&target_id).filter(|e| e.is_alive()) {
+        let seen = |e: &&Entity| {
+            e.owner == Some(conn.char_id as EntityId)
+                || aoi.can_see(conn.aoi_cell, aoi::cell_for(e.pos.x, e.pos.z))
+        };
+        let line = match enemies
+            .get(&target_id)
+            .filter(|e| e.is_alive())
+            .filter(seen)
+        {
             Some(e) => {
                 let level = e
                     .mob

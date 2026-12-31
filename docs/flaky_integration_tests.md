@@ -8,6 +8,18 @@ state.
 
 ---
 
+## Update 2026-12-30: a sixth sign-up, and pauses counted from the answer
+
+`feign_death_is_rolled_told_and_held_until_a_move` failed once in a full run. It signs up a fresh
+monk for each try at the 80% roll, up to six, and one address may sign up five times a minute: five
+failed rolls in a row, one run in three thousand, and the sixth monk was refused. The sixth waits
+for its minute now. A test that needs many characters makes them on one account
+(`db::create_character`, then `request_world_token`), which no limiter counts.
+
+And for a test that swings: count the pause to the next swing from the ANSWER to the last one, not
+from when it was sent. A swing the server reads 150 ms late, followed by one read on time, is a
+swing too soon, and the rate limiter drops it without a word.
+
 ## Update 2026-10-01 — the last varier had a cause too
 
 `charm_converts_enemy_to_pet` was the one test still seen varying under load

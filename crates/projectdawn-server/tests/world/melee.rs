@@ -905,8 +905,15 @@ async fn shield_bash_holds_the_mob_for_three_seconds() {
 async fn feign_death_is_rolled_told_and_held_until_a_move() {
     let h = start_both().await;
     let mut succeeded = false;
+    let began = Instant::now();
     // Letters only: character names take no digits.
     for user in ["feigna", "feignb", "feignc", "feignd", "feigne", "feignf"] {
+        // One address may sign up five times a minute, so the sixth monk, one
+        // run in three thousand, waits for its turn (it failed the test
+        // on 2026-12-30).
+        if user == "feignf" {
+            tokio::time::sleep(Duration::from_secs(61).saturating_sub(began.elapsed())).await;
+        }
         let (mut a, a_id, dummy) = gm_beside_dummy(&h, user, "Monk", "Fd Dummy", 1, 5.0).await;
         let first = a
             .wait_for(CHANNEL_SYSTEM, Duration::from_secs(6), |m| matches!(m, ServerWorldMsg::Hit { attacker, target, .. } if *attacker == dummy && *target == a_id as u64))

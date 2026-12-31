@@ -78,11 +78,13 @@ fn spend_arrow(
 /// A swing at an id with nothing in reach by it, whether that is somebody far
 /// off or nobody at all: a miss, and a bow's arrow flies (or its empty quiver
 /// says so). One answer for all of them, so that no swing at an id says who is
-/// online, what is alive or whose it is (rule A4).
+/// online, what is alive or whose it is (rule A4). And the swinger alone hears
+/// of it: told to everybody, it would write "misses you." on the screen of
+/// anyone whose id a client cares to name, from anywhere and with /pvp off
+/// (review, 2026-12-30).
 fn swing_at_nothing(
     server: &mut RenetServer,
     connections: &mut HashMap<ClientId, PerConnection>,
-    in_world_recipients_now: &[ClientId],
     attacker_cid: ClientId,
     weapon_path: &str,
     target: u64,
@@ -92,9 +94,9 @@ fn swing_at_nothing(
             attacker = attacker_cid,
             target,
             weapon = %weapon_path,
-            "attack with nothing in reach, fanning Miss"
+            "attack with nothing in reach"
         );
-        handlers::fan_out_miss(server, in_world_recipients_now, attacker_cid, target);
+        handlers::fan_out_miss(server, &[attacker_cid], attacker_cid, target);
     }
 }
 
@@ -621,7 +623,6 @@ pub(super) fn apply_attacks(
                     swing_at_nothing(
                         &mut *server,
                         &mut *connections,
-                        in_world_recipients_now,
                         attacker_cid,
                         &server_weapon_path,
                         intent.target_id,
@@ -995,7 +996,6 @@ pub(super) fn apply_attacks(
                 swing_at_nothing(
                     &mut *server,
                     &mut *connections,
-                    in_world_recipients_now,
                     attacker_cid,
                     &server_weapon_path,
                     intent.target_id,

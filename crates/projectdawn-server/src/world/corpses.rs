@@ -14,7 +14,7 @@
 //! `loot::reserve_bag_ids_through`) so a fresh bag can't reuse a corpse id.
 
 use protocol::world::{Coins, EntityId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use super::connection::Vec3f;
@@ -31,13 +31,15 @@ use super::loot::LootItemStack;
 /// one 2026-07-17 so a grep can't return both and edit the wrong one).
 pub const CORPSE_LINGER_SECS: f32 = 604_800.0; // 7 days
 
-/// How many bodies one character may leave lying about at a time. A body lies
-/// for a week and a death can cost its owner nothing (none of the first four
-/// levels loses experience), so without a limit one client could heap them up
-/// where everybody arrives. Found 2026-12-30 by the review of the free deeds: a
-/// feather had for nothing and thrown away in the air is a death every three
-/// seconds. A knob; nobody in play comes near it.
-pub const MAX_CORPSES_PER_CHARACTER: usize = 10;
+/// How many bodies the characters of one account may leave lying about,
+/// besides the one just left. A body lies for a week and a death can cost its
+/// owner nothing (none of the first four levels loses experience), so without
+/// a limit one client could heap them up where everybody arrives: a feather
+/// had for nothing and thrown away in the air is a death every three seconds
+/// (found 2026-12-30 by the review of the free deeds). By account and not by
+/// character, since characters cost nothing either, and a new one after every
+/// ten bodies would leave the same heap. A knob; nobody in play comes near it.
+pub const MAX_OLD_CORPSES_PER_ACCOUNT: usize = 10;
 
 /// One server-owned player corpse. Lives in `tick::run`'s
 /// `HashMap<EntityId, Corpse>` between creation/boot-load and decay/retrieval.
@@ -48,6 +50,9 @@ pub const MAX_CORPSES_PER_CHARACTER: usize = 10;
 pub struct Corpse {
     pub id: EntityId,
     pub owner_char: i64,
+    /// The account that character is on, by which bodies are counted
+    /// ([`MAX_OLD_CORPSES_PER_ACCOUNT`]).
+    pub owner_account: i64,
     /// Cached display name for the "<name>'s corpse" nameplate, so a corpse
     /// reloaded at boot can be labelled without a join to the owner.
     pub owner_name: String,
@@ -71,6 +76,7 @@ impl Corpse {
     pub fn new(
         id: EntityId,
         owner_char: i64,
+        owner_account: i64,
         owner_name: String,
         zone: String,
         pos: Vec3f,
@@ -83,6 +89,7 @@ impl Corpse {
         Self {
             id,
             owner_char,
+            owner_account,
             owner_name,
             zone,
             pos,
@@ -94,99 +101,208 @@ impl Corpse {
         }
     }
 
-    /// How much its owner would come back for: the stacks on it (its coin
-    /// counts as one), then the coin, then the experience a resurrection would
-    /// still give back, then how new it is. The least of these goes first
-    /// (`one_too_many`).
-    fn worth(&self) -> (usize, i64, i32, Instant) {
-        let copper = self.coins.total_copper();
+    /// How much its owner would come back for: what the things and the coin
+    /// on it are worth (`items::worth`), then the experience a resurrection
+    /// would still give back, then how many things there are, then how new it
+    /// is. By the id and not by `spawned_at`, which a restart makes the same
+    /// for all of them; ids only rise.
+    fn worth(&self) -> (i64, i32, usize, EntityId) {
+        let things = self.items.iter().fold(0i64, |sum, stack| {
+            let each = super::items::worth(&stack.item_path);
+            sum.saturating_add(each.saturating_mul(i64::from(stack.count)))
+        });
         let refund = if self.resurrected { 0 } else { self.lost_xp };
         (
-            self.items.len() + usize::from(copper > 0),
-            copper,
+            things.saturating_add(self.coins.total_copper()),
             refund,
-            self.spawned_at,
+            self.items.len(),
+            self.id,
         )
     }
 }
 
-/// The body that goes when `owner` has left more than
-/// [`MAX_CORPSES_PER_CHARACTER`]: the one with the least on it, and of equals
-/// the oldest. The newest is asked like the rest, so a death with empty hands
-/// never costs a body with something on it.
-pub fn one_too_many(corpses: &HashMap<EntityId, Corpse>, owner: i64) -> Option<EntityId> {
-    let own = || corpses.values().filter(move |c| c.owner_char == owner);
-    if own().count() <= MAX_CORPSES_PER_CHARACTER {
+/// The bodies of `account`'s characters but for `newest`, the one just left.
+fn old_ones(
+    corpses: &HashMap<EntityId, Corpse>,
+    account: i64,
+    newest: EntityId,
+) -> impl Iterator<Item = &Corpse> {
+    corpses
+        .values()
+        .filter(move |c| c.owner_account == account && c.id != newest)
+}
+
+/// Whether more than [`MAX_OLD_CORPSES_PER_ACCOUNT`] lie there besides `newest`.
+pub fn too_many(corpses: &HashMap<EntityId, Corpse>, account: i64, newest: EntityId) -> bool {
+    old_ones(corpses, account, newest).count() > MAX_OLD_CORPSES_PER_ACCOUNT
+}
+
+/// The body that goes when `account`'s characters have left too many: one of a
+/// `deleted` character's, which nobody can ever loot, before any other, then
+/// the one with the least on it. Never `newest`: the body just left is what its
+/// owner is raised from, however little is on it, and it can go at the next
+/// death.
+pub fn one_too_many(
+    corpses: &HashMap<EntityId, Corpse>,
+    account: i64,
+    newest: EntityId,
+    deleted: &HashSet<i64>,
+) -> Option<EntityId> {
+    if !too_many(corpses, account, newest) {
         return None;
     }
-    own().min_by_key(|c| c.worth()).map(|c| c.id)
+    old_ones(corpses, account, newest)
+        .min_by_key(|c| (!deleted.contains(&c.owner_char), c.worth()))
+        .map(|c| c.id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
-    fn body(id: EntityId, owner: i64, stacks: usize, coins: Coins, at: Instant) -> Corpse {
-        let items = (0..stacks)
-            .map(|_| LootItemStack {
-                item_path: "res://data/loot/items/bread_loaf.tres".into(),
+    const BOB: i64 = 70;
+    const HIS_ACCOUNT: i64 = 7;
+    const LOAF: &str = "res://data/loot/items/bread_loaf.tres";
+    const SWORD: &str = "res://data/loot/items/iron_short_sword.tres";
+    const FEATHER: &str = "res://data/loot/items/griffon_feather.tres";
+    const CONJURED: &str = "res://data/loot/items/conjured_bread.tres";
+    const FLAMEBRAND: &str = "res://data/loot/items/flamebrand.tres";
+    const SHIRT: &str = "res://data/loot/items/ragged_shirt.tres";
+
+    /// One of Bob's bodies, with one of each of `things` on it.
+    fn body(id: EntityId, things: &[&str]) -> Corpse {
+        let items = things
+            .iter()
+            .map(|path| LootItemStack {
+                item_path: (*path).into(),
                 count: 1,
                 equip_slot: None,
             })
             .collect();
         Corpse::new(
             id,
-            owner,
-            "Somebody".into(),
+            BOB,
+            HIS_ACCOUNT,
+            "Bob".into(),
             String::new(),
             Vec3f::ZERO,
             items,
-            coins,
+            Coins::ZERO,
             0,
             false,
-            at,
+            Instant::now(),
         )
     }
 
-    /// A character leaves at most ten bodies, and what goes is always the one
-    /// with the least to come back for: an empty one before any with something
-    /// on it, the oldest of equals first, and never anybody else's.
+    fn lay(corpses: &mut HashMap<EntityId, Corpse>, body: Corpse) {
+        corpses.insert(body.id, body);
+    }
+
+    /// Which body goes now that `newest` has been left, with nobody deleted.
+    fn goes(corpses: &HashMap<EntityId, Corpse>, newest: EntityId) -> Option<EntityId> {
+        one_too_many(corpses, HIS_ACCOUNT, newest, &HashSet::new())
+    }
+
+    /// An account's characters leave ten bodies besides the newest, and what
+    /// goes is the one with the least to come back for: an empty one before
+    /// any with something on it, the oldest of equals first (by the id, since
+    /// a restart gives all of them one time), and nobody else's.
     #[test]
     fn the_body_that_goes_is_the_one_with_the_least_on_it() {
-        let start = Instant::now();
-        let at = |s: u64| start + Duration::from_secs(s);
         let mut corpses = HashMap::new();
-        let mut lay = |c: Corpse| corpses.insert(c.id, c);
-        // The first death, with everything worn; then nine with empty hands.
-        lay(body(1, 7, 12, Coins::ZERO, at(0)));
-        for n in 2..=10 {
-            lay(body(n, 7, 0, Coins::ZERO, at(n)));
+        // The first death, with a sword; then ten with empty hands.
+        lay(&mut corpses, body(1, &[SWORD]));
+        for id in 2..=11 {
+            lay(&mut corpses, body(id, &[]));
         }
         // Somebody else's bodies count for nothing here.
-        for n in 100..130 {
-            lay(body(n, 8, 0, Coins::ZERO, at(0)));
+        for id in 100..130 {
+            let mut other = body(id, &[]);
+            other.owner_char = 80;
+            other.owner_account = 8;
+            lay(&mut corpses, other);
         }
-        assert_eq!(one_too_many(&corpses, 7), None, "ten may lie");
+        assert_eq!(goes(&corpses, 11), None, "ten may lie besides the newest");
+        lay(&mut corpses, body(12, &[]));
+        assert_eq!(goes(&corpses, 12), Some(2), "the oldest empty one");
 
-        // The eleventh: the oldest empty one goes, not the gear.
-        corpses.insert(11, body(11, 7, 0, Coins::ZERO, at(11)));
-        assert_eq!(one_too_many(&corpses, 7), Some(2));
-
-        // Ten with something on them and a death with empty hands: that one.
-        for n in 2..=10 {
-            corpses.insert(n, body(n, 7, 1, Coins::ZERO, at(n)));
+        // The refund still on a body is worth coming back for, until it is
+        // had; and somebody who died with empty hands is not left without the
+        // body they would be raised from, though all the others hold more.
+        for id in 2..=11 {
+            let mut raised = body(id, &[]);
+            raised.lost_xp = 400;
+            raised.resurrected = id == 6;
+            lay(&mut corpses, raised);
         }
-        assert_eq!(one_too_many(&corpses, 7), Some(11));
+        assert_eq!(goes(&corpses, 12), Some(6), "the one raised already");
+        for id in 2..=11 {
+            lay(&mut corpses, body(id, &[LOAF]));
+        }
+        assert_eq!(goes(&corpses, 12), Some(2), "never the one just left");
+        lay(&mut corpses, body(13, &[]));
+        assert_eq!(goes(&corpses, 13), Some(12), "which can go at the next");
+    }
 
-        // One stack each, and one of them all coin: the coin stays.
-        let purse = Coins {
-            gold: 3,
-            ..Coins::ZERO
-        };
-        corpses.insert(2, body(2, 7, 0, purse, at(2)));
-        corpses.insert(11, body(11, 7, 1, Coins::ZERO, at(11)));
-        assert_eq!(one_too_many(&corpses, 7), Some(3), "the oldest loaf goes");
-        assert_eq!(one_too_many(&corpses, 9), None, "nobody's");
+    /// By what the things are worth and not by how many there are: with stacks
+    /// counted, a body with a sword on it went before nine with a free feather
+    /// each (review, 2026-12-30). What can be had again for nothing counts for
+    /// nothing, and a quest's one reward for more than any price.
+    #[test]
+    fn a_body_is_worth_what_the_things_on_it_are() {
+        let mut corpses = HashMap::new();
+        lay(&mut corpses, body(1, &[SWORD]));
+        for id in 2..=10 {
+            lay(&mut corpses, body(id, &[FEATHER, CONJURED, CONJURED]));
+        }
+        lay(&mut corpses, body(11, &[LOAF, LOAF, LOAF]));
+        assert_eq!(goes(&corpses, 99), Some(2), "a feather before the sword");
+        for id in 2..=10 {
+            lay(&mut corpses, body(id, &[SWORD, SWORD]));
+        }
+        assert_eq!(goes(&corpses, 99), Some(11), "three loaves before one");
+        lay(&mut corpses, body(11, &[FLAMEBRAND]));
+        assert_eq!(goes(&corpses, 99), Some(1), "no price is not no worth");
+        // Coin counts for what it is.
+        let mut purse = body(1, &[]);
+        purse.coins.gold = 3;
+        lay(&mut corpses, purse);
+        assert_eq!(goes(&corpses, 99), Some(2), "one sword of two before it");
+
+        use crate::world::items;
+        assert_eq!(items::worth(FEATHER), 0, "a free deed");
+        assert_eq!(items::worth(CONJURED), 0, "conjured food");
+        assert_eq!(items::worth(SHIRT), 1, "a starting kit is given once");
+        assert!(items::worth(LOAF) > 0);
+        let dearest = items::all_paths()
+            .into_iter()
+            .filter_map(items::lookup)
+            .map(|i| i64::from(i.vendor_price))
+            .max();
+        assert!(Some(items::worth(FLAMEBRAND)) > dearest);
+        assert!(Some(items::worth("res://nowhere.tres")) > dearest);
+    }
+
+    /// The count is the account's: a new character after every ten bodies
+    /// would leave the same heap. Of its bodies a deleted character's go
+    /// first, whatever is on them, since nobody can ever loot them.
+    #[test]
+    fn a_new_character_leaves_no_new_ten_and_a_deleted_ones_go_first() {
+        let mut corpses = HashMap::new();
+        for id in 1..=10 {
+            let mut theirs = body(id, &[SWORD]);
+            theirs.owner_char = BOB + (id as i64 % 3);
+            lay(&mut corpses, theirs);
+        }
+        lay(&mut corpses, body(11, &[]));
+        assert_eq!(goes(&corpses, 11), None);
+        lay(&mut corpses, body(12, &[]));
+        assert_eq!(goes(&corpses, 12), Some(11), "three characters, one count");
+        let deleted = HashSet::from([BOB + 2]);
+        assert_eq!(
+            one_too_many(&corpses, HIS_ACCOUNT, 12, &deleted),
+            Some(2),
+            "the oldest of the deleted one's, sword and all"
+        );
     }
 }

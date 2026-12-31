@@ -732,7 +732,8 @@ pub(super) fn run_movement(
             // bag arm, where they matched nothing and were skipped, so a
             // player walking into view of an existing pet never saw it.
             // An enemy or pet id with no live entry has already been
-            // cleaned up and matches no arm.
+            // cleaned up and matches no arm; bags and bodies are shown
+            // after the loop.
             if let Some(entity) = enemies.get(&peer_entity) {
                 // The mover's own pet is skipped: they have had it all
                 // along (`pet_owner_cid`).
@@ -743,8 +744,6 @@ pub(super) fn run_movement(
                         entity,
                     );
                 }
-            } else if IdKind::of(peer_entity) == IdKind::Bag {
-                fanout::show_litter(&mut *server, *mover_id, peer_entity, loot_bags, corpses);
             } else if IdKind::of(peer_entity) == IdKind::Player {
                 // Player — mutual EntitySpawn.
                 let peer_id = peer_entity as ClientId;
@@ -782,6 +781,20 @@ pub(super) fn run_movement(
                 }
             }
         }
+        // The bags and bodies among them, last: there is room for only so
+        // many, and nothing else is left out for want of it.
+        let mover_pos = connections
+            .get(mover_id)
+            .map(|c| c.aoi_pos())
+            .unwrap_or(Vec3f::ZERO);
+        fanout::show_litter(
+            &mut *server,
+            *mover_id,
+            mover_pos,
+            newly_visible,
+            loot_bags,
+            corpses,
+        );
 
         // No longer visible — entities in cells that left our neighbourhood.
         let no_longer_visible = aoi.entities_in_cells(lost_cells.iter());

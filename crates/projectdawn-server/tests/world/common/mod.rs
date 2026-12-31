@@ -360,7 +360,8 @@ pub const PLATE_STAND: Vec3 = Vec3 {
     z: 0.0,
 };
 
-async fn stand_on_the_plate(db_url: &str, char_id: i64) {
+/// Stand a new character there and bind it there (`provision_client` does).
+pub async fn stand_on_the_plate(db_url: &str, char_id: i64) {
     let pool = db::open(db_url).await.expect("open pool");
     // No saved height, as a character that has never been in the world has
     // none: the login stands it on the ground (or holds it where a test's

@@ -1366,6 +1366,9 @@ pub async fn save_inventory(
 pub struct CorpseRow {
     pub corpse_id: i64,
     pub char_id: i64,
+    /// The account the character is, or was, on: a deleted character's body
+    /// still counts among its account's.
+    pub account_id: i64,
     pub owner_name: String,
     pub zone: String,
     pub pos: (f32, f32, f32),
@@ -1380,6 +1383,7 @@ pub struct CorpseRow {
 struct CorpseHeaderRow {
     corpse_id: i64,
     char_id: i64,
+    account_id: i64,
     owner_name: String,
     zone: String,
     pos_x: f64,
@@ -1492,9 +1496,10 @@ pub async fn save_corpse(
 /// owner could log in and loot it.
 pub async fn load_corpses(pool: &SqlitePool) -> DbResult<Vec<CorpseRow>> {
     let headers: Vec<CorpseHeaderRow> = sqlx::query_as(
-        "SELECT corpse_id, char_id, owner_name, zone, pos_x, pos_y, pos_z,
-                platinum, gold, silver, copper, lost_xp, resurrected
-         FROM corpses",
+        "SELECT b.corpse_id, b.char_id, COALESCE(c.account_id, 0) AS account_id,
+                b.owner_name, b.zone, b.pos_x, b.pos_y, b.pos_z,
+                b.platinum, b.gold, b.silver, b.copper, b.lost_xp, b.resurrected
+         FROM corpses b LEFT JOIN characters c ON c.id = b.char_id",
     )
     .fetch_all(pool)
     .await?;
@@ -1509,6 +1514,7 @@ pub async fn load_corpses(pool: &SqlitePool) -> DbResult<Vec<CorpseRow>> {
         out.push(CorpseRow {
             corpse_id: h.corpse_id,
             char_id: h.char_id,
+            account_id: h.account_id,
             owner_name: h.owner_name,
             zone: h.zone,
             pos: (h.pos_x as f32, h.pos_y as f32, h.pos_z as f32),
@@ -1528,6 +1534,22 @@ pub async fn load_corpses(pool: &SqlitePool) -> DbResult<Vec<CorpseRow>> {
         });
     }
     Ok(out)
+}
+
+/// The characters of `account_id` that have been deleted. Their bodies lie on
+/// with nobody left to loot them, so they are the first to go when the account
+/// has left too many (`world::corpses::one_too_many`).
+pub async fn deleted_characters(
+    pool: &SqlitePool,
+    account_id: i64,
+) -> DbResult<std::collections::HashSet<i64>> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM characters WHERE account_id = ?1 AND deleted_at IS NOT NULL",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
 }
 
 /// Delete a corpse + its items (decay, or fully-looted in Slice 2). Explicit
@@ -2815,6 +2837,64 @@ mod corpse_loot_tests {
             "lost_xp must survive a save/load round-trip"
         );
         assert!(!loaded[0].resurrected, "a fresh corpse is not resurrected");
+    }
+
+    /// A body counts on its account over a restart, and still does when its
+    /// character has been deleted, which the account is told apart by
+    /// (`world::corpses::one_too_many`).
+    #[tokio::test]
+    async fn a_body_is_its_accounts_and_a_deleted_character_is_known_for_one() {
+        let (pool, _tmp) = fresh_pool().await;
+        // Another account first, so that no two of the ids are the same.
+        let _ = create_account(&pool, "firstone", "hunter2!", None)
+            .await
+            .expect("another account");
+        let account = create_account(&pool, "bodies", "hunter2!", None)
+            .await
+            .expect("account");
+        let kept = create_character(&pool, account, "Keptone", "Human", "Warrior")
+            .await
+            .expect("char");
+        let deleted = create_character(&pool, account, "Deadone", "Human", "Warrior")
+            .await
+            .expect("char");
+        for (n, owner) in [kept, deleted].into_iter().enumerate() {
+            save_corpse(
+                &pool,
+                2_000_000_090 + n as i64,
+                owner,
+                "Somebody",
+                "test_zone",
+                (0.0, 0.0, 0.0),
+                protocol::world::Coins::ZERO,
+                &[],
+                0,
+                false,
+                None,
+                &[],
+            )
+            .await
+            .expect("save");
+        }
+        assert!(deleted_characters(&pool, account)
+            .await
+            .expect("none")
+            .is_empty());
+        delete_character(&pool, account, deleted)
+            .await
+            .expect("delete");
+        assert_eq!(
+            deleted_characters(&pool, account).await.expect("one"),
+            std::collections::HashSet::from([deleted])
+        );
+        let mut loaded: Vec<(i64, i64)> = load_corpses(&pool)
+            .await
+            .expect("load")
+            .into_iter()
+            .map(|c| (c.char_id, c.account_id))
+            .collect();
+        loaded.sort_unstable();
+        assert_eq!(loaded, vec![(kept, account), (deleted, account)]);
     }
 
     /// The resurrected flag and the refunded XP land in one transaction: the

@@ -221,6 +221,24 @@ pub fn is_no_rent(path: &str) -> bool {
     lookup(path).is_some_and(|i| i.no_rent)
 }
 
+/// What a thing without a price counts for when it cannot simply be had again
+/// (a quest's one reward, or a path the registry does not know): a platinum,
+/// more than anything with a price.
+const PRICELESS: i64 = 1_000_000;
+
+/// What losing one of the item at `path` would cost its owner, in copper: its
+/// price. What can be had again for nothing (a free deed, conjured food) is
+/// worth nothing, and a starting kit, which nobody would buy but which is
+/// given only once, next to nothing.
+pub fn worth(path: &str) -> i64 {
+    match lookup(path) {
+        Some(i) if i.vendor_price > 0 => i64::from(i.vendor_price),
+        Some(i) if i.no_rent || i.is_free_deed() => 0,
+        Some(i) if i.no_drop => 1,
+        _ => PRICELESS,
+    }
+}
+
 pub(super) fn items() -> &'static HashMap<String, Item> {
     static ITEMS: OnceLock<HashMap<String, Item>> = OnceLock::new();
     ITEMS.get_or_init(|| {

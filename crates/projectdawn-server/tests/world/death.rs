@@ -704,78 +704,183 @@ async fn a_mob_whose_target_dies_turns_on_the_next_hater() {
     );
 }
 
-/// A character leaves at most ten bodies (`corpses::MAX_CORPSES_PER_CHARACTER`). There was no
-/// limit, a body lies for a week, and a griffon's feather had for nothing and thrown away in
-/// the air is a death every three seconds: a client could heap the square full of them (found
-/// by the review of the free deeds, 2026-12-30). The one that goes is the one with the least on
-/// it, so the first death's gear still lies there after twelve; its owner is told, everybody
-/// sees it go, and it is gone from the database too.
+/// One death by the GM's own hand: the body it leaves, and what else came with it.
+async fn one_death(c: &mut WorldClient) -> (u64, Vec<ServerWorldMsg>) {
+    c.send_damage_self(1_000_000);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut heard = Vec::new();
+    while Instant::now() < deadline {
+        heard.extend(c.collect_for(Duration::from_millis(100)).await);
+        let body = heard.iter().find_map(|m| match m {
+            ServerWorldMsg::CorpseContents { corpse_id, .. } => Some(*corpse_id),
+            _ => None,
+        });
+        if let Some(body) = body {
+            heard.extend(c.collect_for(Duration::from_millis(100)).await);
+            return (body, heard);
+        }
+    }
+    panic!("a death leaves its body; heard {heard:?}");
+}
+
+/// The characters of one account leave ten bodies besides the newest
+/// (`corpses::MAX_OLD_CORPSES_PER_ACCOUNT`). There was no limit, a body lies for a week, and a
+/// griffon's feather had for nothing and thrown away in the air is a death every three seconds:
+/// a client could heap the square full of them (found by the review of the free deeds,
+/// 2026-12-30). A deleted character's goes first, whatever is on it, and nobody is told; then
+/// the one with the least on it, so the gear of the first death still lies there after twelve,
+/// and its owner is told. Everybody sees it go, and it is gone from the database too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_character_leaves_at_most_ten_bodies_and_never_the_one_with_the_gear() {
+async fn an_account_leaves_ten_bodies_and_never_loses_the_one_with_the_gear() {
     const CAP: &str = "res://data/loot/items/cloth_cap.tres";
     const TOO_MANY: &str = "You have left too many bodies behind";
     let h = start_both().await;
-    let (session, char_id, _) =
-        provision_client(&h.auth_url, "tenbody", "Manydeaths", "Human", "Warrior").await;
-    give_char_item(&h.db_url, char_id, "equip", 2, CAP, 1).await;
-    let token = gm_world_token(&h.auth_url, &h.db_url, "tenbody", &session, char_id).await;
-    let mut a = WorldClient::start(token, &session, char_id).await;
+    let pool = db::open(&h.db_url).await.expect("open pool");
+    // A first character dies in its cap, leaves, and is deleted.
+    let (session, first, _) =
+        provision_client(&h.auth_url, "tenbody", "Firstlife", "Human", "Warrior").await;
+    give_char_item(&h.db_url, first, "equip", 2, CAP, 1).await;
+    let token = gm_world_token(&h.auth_url, &h.db_url, "tenbody", &session, first).await;
+    let mut a = WorldClient::start(token, &session, first).await;
     a.pump_for(Duration::from_millis(300)).await;
+    let (first_body, _) = one_death(&mut a).await;
+    a.send_disconnect();
+    a.pump_for(Duration::from_millis(500)).await;
+    let account: i64 = sqlx::query_scalar("SELECT account_id FROM characters WHERE id = ?1")
+        .bind(first)
+        .fetch_one(&pool)
+        .await
+        .expect("the account");
+    db::delete_character(&pool, account, first)
+        .await
+        .expect("the first character is deleted");
 
+    // The next one on that account dies twelve times, the first time in a cap.
+    let second = db::create_character(&pool, account, "Manydeaths", "Human", "Warrior")
+        .await
+        .expect("a second character");
+    strip_starter_kit(&h.db_url, second).await;
+    stand_on_the_plate(&h.db_url, second).await;
+    give_char_item(&h.db_url, second, "equip", 2, CAP, 1).await;
+    let token = request_world_token(&h.auth_url, &session, second).await;
+    let mut b = WorldClient::start(token, &session, second).await;
+    b.pump_for(Duration::from_millis(300)).await;
     let mut bodies: Vec<u64> = Vec::new();
-    let mut gone: Vec<u64> = Vec::new();
-    let mut told = 0;
+    let (mut gone, mut told) = (Vec::new(), Vec::new());
     for death in 1..=12 {
-        a.send_damage_self(1_000_000);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while bodies.len() < death && Instant::now() < deadline {
-            for m in a.collect_for(Duration::from_millis(100)).await {
-                match m {
-                    ServerWorldMsg::CorpseContents { corpse_id, .. } => bodies.push(corpse_id),
-                    ServerWorldMsg::EntityDespawn { id } if bodies.contains(&id) => gone.push(id),
-                    ServerWorldMsg::ChatMessage { text, .. } if text.starts_with(TOO_MANY) => {
-                        told += 1;
-                    }
-                    _ => {}
+        let (body, heard) = one_death(&mut b).await;
+        bodies.push(body);
+        for m in &heard {
+            match m {
+                ServerWorldMsg::EntityDespawn { id }
+                    if *id == first_body || bodies.contains(id) =>
+                {
+                    gone.push((death, *id));
                 }
+                ServerWorldMsg::ChatMessage { text, .. } if text.starts_with(TOO_MANY) => {
+                    told.push(death);
+                }
+                _ => {}
             }
         }
-        assert_eq!(bodies.len(), death, "death {death} leaves its body");
-        a.send_respawn();
-        a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(5), |m| {
+        b.send_respawn();
+        b.wait_for(CHANNEL_SYSTEM, Duration::from_secs(5), |m| {
             matches!(m, ServerWorldMsg::Teleport { .. })
         })
         .await
         .expect("respawned");
     }
-    for m in a.collect_for(Duration::from_millis(400)).await {
-        match m {
-            ServerWorldMsg::EntityDespawn { id } if bodies.contains(&id) => gone.push(id),
-            ServerWorldMsg::ChatMessage { text, .. } if text.starts_with(TOO_MANY) => told += 1,
-            _ => {}
-        }
-    }
-    assert_eq!(gone, bodies[1..3], "the two oldest of the empty ones");
-    assert_eq!(told, 2, "and their owner is told each time");
+    assert_eq!(
+        gone,
+        vec![(11, first_body), (12, bodies[1])],
+        "the deleted one's when eleven old ones lie there, then the oldest empty one"
+    );
+    assert_eq!(told, vec![12], "told of one's own, and not of the other");
 
-    let pool = db::open(&h.db_url).await.expect("open pool");
-    let mut kept: Vec<i64> =
-        sqlx::query_scalar("SELECT corpse_id FROM corpses WHERE char_id = ?1 ORDER BY corpse_id")
-            .bind(char_id)
-            .fetch_all(&pool)
-            .await
-            .expect("the bodies kept");
-    kept.sort_unstable();
+    let kept: Vec<i64> = sqlx::query_scalar("SELECT corpse_id FROM corpses ORDER BY corpse_id")
+        .fetch_all(&pool)
+        .await
+        .expect("the bodies kept");
     let expected: Vec<i64> = bodies
         .iter()
-        .filter(|id| !gone.contains(id))
+        .filter(|id| **id != bodies[1])
         .map(|id| *id as i64)
         .collect();
-    assert_eq!(kept, expected, "ten, and the first among them");
-    let cap_on: i64 = sqlx::query_scalar("SELECT corpse_id FROM corpse_items WHERE item_path = ?1")
-        .bind(CAP)
-        .fetch_one(&pool)
+    assert_eq!(kept, expected, "ten and the newest, the first among them");
+    let caps_on: Vec<i64> =
+        sqlx::query_scalar("SELECT corpse_id FROM corpse_items WHERE item_path = ?1")
+            .bind(CAP)
+            .fetch_all(&pool)
+            .await
+            .expect("the caps");
+    assert_eq!(
+        caps_on,
+        vec![bodies[0] as i64],
+        "the gear lies where it was left"
+    );
+}
+
+/// The corpse run: a body out of sight is shown to its owner, with what is on it, the moment
+/// they have walked near enough to see it, and is gone from their screen when they walk away
+/// again. (No test walked up to a body before 2026-12-30: at a login or a death it is shown
+/// another way.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_walk_back_to_ones_body_shows_it_with_what_is_on_it() {
+    use crate::vehicles::steer;
+    const CAP: &str = "res://data/loot/items/cloth_cap.tres";
+    let h = start_both().await;
+    let (session, char_id, _) =
+        provision_client(&h.auth_url, "corperun", "Backagain", "Human", "Warrior").await;
+    give_char_item(&h.db_url, char_id, "equip", 2, CAP, 1).await;
+    // It dies in the third cell and comes back in the first, 6 m short of the second, from
+    // where the third is in sight.
+    set_char_pos(&h.db_url, char_id, 250.0, 80.0).await;
+    let pool = db::open(&h.db_url).await.expect("open pool");
+    sqlx::query("UPDATE characters SET bind_x = 114.0, bind_z = 80.0 WHERE id = ?1")
+        .bind(char_id)
+        .execute(&pool)
         .await
-        .expect("the cap");
-    assert_eq!(cap_on, bodies[0] as i64, "the gear lies where it was left");
+        .expect("bind it there");
+    let token = gm_world_token(&h.auth_url, &h.db_url, "corperun", &session, char_id).await;
+    let mut a = WorldClient::start(token, &session, char_id).await;
+    a.pump_for(Duration::from_millis(300)).await;
+    let (body, _) = one_death(&mut a).await;
+    let shown = |msgs: &[ServerWorldMsg]| {
+        let spawned = msgs.iter().any(
+            |m| matches!(m, ServerWorldMsg::CorpseSpawn { corpse_id, .. } if *corpse_id == body),
+        );
+        let with_the_cap = msgs.iter().any(|m| {
+            matches!(m, ServerWorldMsg::CorpseContents { corpse_id, items, .. }
+                if *corpse_id == body && items.iter().any(|(path, _)| path == CAP))
+        });
+        (spawned, with_the_cap)
+    };
+    let gone = |msgs: &[ServerWorldMsg]| {
+        msgs.iter()
+            .any(|m| matches!(m, ServerWorldMsg::EntityDespawn { id } if *id == body))
+    };
+
+    a.send_respawn();
+    let msgs = a.collect_for(Duration::from_millis(500)).await;
+    assert!(gone(&msgs), "out of sight from where they are bound");
+    assert_eq!(shown(&msgs), (false, false));
+    let mut seq = 1;
+    let (east, west) = (
+        Vec3 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        Vec3 {
+            x: -1.0,
+            y: 0.0,
+            z: 0.0,
+        },
+    );
+    steer(&mut a, &mut seq, east, 40).await;
+    let msgs = a.collect_for(Duration::from_millis(300)).await;
+    assert_eq!(shown(&msgs), (true, true), "ten metres on, it is in sight");
+    steer(&mut a, &mut seq, west, 40).await;
+    let msgs = a.collect_for(Duration::from_millis(300)).await;
+    assert!(gone(&msgs), "and gone again ten metres back");
 }

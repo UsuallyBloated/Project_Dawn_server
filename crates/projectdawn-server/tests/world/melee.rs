@@ -1295,7 +1295,9 @@ async fn a_bow_shot_takes_an_arrow_and_an_empty_quiver_fires_nothing() {
 /// and a bow with an empty quiver "You have no ammunition." for a living mob and a Miss for no
 /// mob: who is online, whose pet an id is, and what is alive, from anywhere (the review of
 /// 2026-12-30; `/pet attack` told the same until the day before). Now every one of them is a
-/// swing at nothing. In reach it is as it was: the player beside them is named.
+/// swing at nothing, and only the swinger hears of it: told to everybody, it wrote "misses
+/// you." on the screen of anyone a client cared to name (the review after that one). In reach
+/// it is as it was: the player beside them is named.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_swing_at_an_id_says_nothing_of_who_it_is() {
     use crate::vehicles::{beat, until_says};
@@ -1376,18 +1378,26 @@ async fn a_swing_at_an_id_says_nothing_of_who_it_is() {
         ("no pet", PET_ID_BASE + 987_654),
     ];
     // Bare hands swing every 2 s, and the limit lets one through after 1.65.
-    let pace = Duration::from_millis(1_800);
+    // Counted from the answer, so that a tick read late costs nothing.
+    let mut heard = Vec::new();
     for (what, id) in far {
-        let started = Instant::now();
         assert_eq!(
             swing(&mut a, a_char, id).await,
             (true, vec![]),
             "{what}, out of reach"
         );
-        beat(&mut [&mut g, &mut p, &mut n]);
-        a.pump_alive_for(pace.saturating_sub(started.elapsed()))
-            .await;
+        for other in [&mut g, &mut p, &mut n] {
+            heard.extend(other.collect_for(Duration::from_millis(50)).await);
+        }
+        a.pump_alive_for(Duration::from_millis(1_850)).await;
     }
+    assert!(
+        !heard
+            .iter()
+            .any(|m| matches!(m, ServerWorldMsg::Miss { attacker, .. }
+            if *attacker == a_char as u64)),
+        "nobody else is told of a swing at nothing: {heard:?}"
+    );
     // In reach, and not to be fought: named, as before.
     a.send_attack(n_char as u64, "", false, DamageType::Physical);
     let msgs = until_says(&mut a, "Unable to attack").await;
@@ -1401,13 +1411,11 @@ async fn a_swing_at_an_id_says_nothing_of_who_it_is() {
     a.pump_alive_for(Duration::from_millis(3_300)).await;
     for (what, id) in far {
         beat(&mut [&mut g, &mut p, &mut n]);
-        let started = Instant::now();
         assert_eq!(
             swing(&mut a, a_char, id).await,
             (false, vec!["You have no ammunition.".to_string()]),
             "{what}, with an empty quiver"
         );
-        a.pump_alive_for(Duration::from_millis(3_000).saturating_sub(started.elapsed()))
-            .await;
+        a.pump_alive_for(Duration::from_millis(2_800)).await;
     }
 }

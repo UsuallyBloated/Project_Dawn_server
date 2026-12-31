@@ -92,9 +92,10 @@ pub(super) async fn run_death_sweep(
         if let Some(c) = connections.get_mut(&client_id) {
             c.corpse_pending = false;
         }
-        let (owner_name, zone, pos, items, coins, lost_xp, after_death) =
+        let (account, owner_name, zone, pos, items, coins, lost_xp, after_death) =
             match connections.get(&client_id) {
                 Some(c) => (
+                    c.account_id,
                     c.name.clone(),
                     c.zone.clone().unwrap_or_default(),
                     c.pos,
@@ -225,6 +226,7 @@ pub(super) async fn run_death_sweep(
         let corpse = crate::world::corpses::Corpse::new(
             corpse_id,
             cid,
+            account,
             owner_name,
             zone,
             // On the floor under the body: a deck it died on, else the ground.
@@ -246,26 +248,42 @@ pub(super) async fn run_death_sweep(
             item_stacks = items.len(),
             "corpse created"
         );
-        // One body more than a character may leave: the one with the least on
-        // it goes, as an old one does when its week is over.
-        while let Some(id) = crate::world::corpses::one_too_many(corpses, cid) {
-            let Some(gone) =
-                looting::remove_corpse(pool, server, aoi, corpses, in_world_recipients_now, id)
-                    .await
-            else {
-                break;
+        // One body more than an account may leave: one with nobody to come
+        // back for it, or else the one with the least on it, goes, as an old
+        // one does when its week is over. Never the one just left.
+        if crate::world::corpses::too_many(corpses, account, corpse_id) {
+            let deleted = match db::deleted_characters(pool, account).await {
+                Ok(ids) => ids,
+                Err(e) => {
+                    tracing::error!(account_id = account, error = %e, "deleted_characters failed; their bodies count as anybody's");
+                    std::collections::HashSet::new()
+                }
             };
-            handlers::send_system_line(
-                &mut *server,
-                client_id,
-                "You have left too many bodies behind: the one with the least on it is gone.",
-            );
-            tracing::info!(
-                char_id = cid,
-                corpse_id = id,
-                item_stacks = gone.items.len(),
-                "corpse removed — one more than its owner may leave"
-            );
+            while let Some(id) =
+                crate::world::corpses::one_too_many(corpses, account, corpse_id, &deleted)
+            {
+                let Some(gone) =
+                    looting::remove_corpse(pool, server, aoi, corpses, in_world_recipients_now, id)
+                        .await
+                else {
+                    break;
+                };
+                if !deleted.contains(&gone.owner_char) {
+                    handlers::send_system_line(
+                        &mut *server,
+                        client_id,
+                        "You have left too many bodies behind: the one with the least on it is gone.",
+                    );
+                }
+                tracing::info!(
+                    char_id = cid,
+                    corpse_id = id,
+                    owner_char = gone.owner_char,
+                    item_stacks = gone.items.len(),
+                    copper = gone.coins.total_copper(),
+                    "corpse removed — one more than its account may leave"
+                );
+            }
         }
     }
 }

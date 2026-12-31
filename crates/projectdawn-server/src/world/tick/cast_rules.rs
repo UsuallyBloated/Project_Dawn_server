@@ -862,6 +862,7 @@ mod tests {
                 Corpse::new(
                     corpse_id,
                     friend as i64,
+                    friend as i64,
                     "Char2".into(),
                     String::new(),
                     at(8.0),

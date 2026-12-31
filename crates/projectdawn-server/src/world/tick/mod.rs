@@ -336,6 +336,7 @@ pub async fn run(
                     super::corpses::Corpse::new(
                         id,
                         r.char_id,
+                        r.account_id,
                         r.owner_name,
                         r.zone,
                         pos,

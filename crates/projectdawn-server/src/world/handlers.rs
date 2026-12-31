@@ -3,6 +3,7 @@
 //! and may queue replies on the renet server for the next packet flush.
 
 use super::{
+    budgets::IntentClass,
     connection::{DevCmdAuth, PerConnection, Vec3f},
     entity::Entity,
     groups::{GroupId, GroupManager},
@@ -634,6 +635,123 @@ fn dev_cmd_allowed(
     }
 }
 
+/// Which budget an intent draws on (`budgets.rs`), or none of its own. The
+/// match is exhaustive on purpose: a new intent does not compile until it is
+/// placed, so none can slip past the budgets by being forgotten.
+pub fn intent_class(msg: &ClientWorldMsg) -> Option<IntentClass> {
+    use ClientWorldMsg as M;
+    match msg {
+        // Things moved about in one's own bags and in the trade window, and
+        // the beginning of a memorize (each answers with the slots it touched,
+        // or with the whole bar).
+        M::MoveItem { .. }
+        | M::SplitStack { .. }
+        | M::EquipItem { .. }
+        | M::UnequipItem { .. }
+        | M::TradeOfferItem { .. }
+        | M::TradeRetrieveItem { .. }
+        | M::TradeOfferCoins { .. }
+        | M::TradeCancel
+        | M::MemorizeStart { .. } => Some(IntentClass::Inventory),
+        // Written down each time. A save in the tick that carries it out:
+        // what is dropped or looted, a quest taken or given up, a spell bar
+        // changed, a bind, a trade closed, a resurrection taken. Or a row in
+        // the books of items and coin, which the next save writes one by one:
+        // the bank, the merchants, whatever is eaten or destroyed.
+        M::DropItem { .. }
+        | M::LootItem { .. }
+        | M::LootAll { .. }
+        | M::LootToCursor { .. }
+        | M::AcceptQuest { .. }
+        | M::AbandonQuest { .. }
+        | M::CompleteQuest { .. }
+        | M::MemorizeFinish
+        | M::ForgetSpell { .. }
+        | M::SeedSpellGems { .. }
+        | M::BindAtCurrentLocation
+        | M::TradeAccept
+        | M::ResurrectAccept { .. }
+        | M::BankDepositCoins { .. }
+        | M::BankWithdrawCoins { .. }
+        | M::BankExchange { .. }
+        | M::BankStoreItem { .. }
+        | M::BankWithdrawItem { .. }
+        | M::BankMoveItem { .. }
+        | M::BuyItem { .. }
+        | M::SellItem { .. }
+        | M::DestroyItem { .. }
+        | M::UseConsumable { .. } => Some(IntentClass::Books),
+        // Said to somebody who has not asked: chat, an invitation, an offer
+        // to trade, the word to a group that somebody's coin is shared.
+        M::Chat { .. }
+        | M::GroupInvite { .. }
+        | M::TradeRequest { .. }
+        | M::SetAutosplit { .. } => Some(IntentClass::Speech),
+        // Fan-outs to peers, and handlers that answer or write a log line per
+        // message: the cosmetic broadcasts, the group, pet commands, skills
+        // (each use answers, a refusal with a SkillFail), songs, consider,
+        // inspect, the sit and stand, the camp, a door worked (its change goes
+        // to everyone in the world), and a vehicle boarded or left.
+        M::CastStartBroadcast { .. }
+        | M::CastCompleteBroadcast { .. }
+        | M::CastFailBroadcast { .. }
+        | M::BuffSnapshotBroadcast { .. }
+        | M::HitBroadcast { .. }
+        | M::MissBroadcast { .. }
+        | M::EvadeBroadcast { .. }
+        | M::DeathBroadcast
+        | M::EquipUpdate { .. }
+        | M::InspectPlayer { .. }
+        | M::SetTarget { .. }
+        | M::Sit
+        | M::Stand
+        | M::GroupAcceptInvite { .. }
+        | M::GroupLeave
+        | M::GroupKick { .. }
+        | M::SetGroupLootMode { .. }
+        | M::PassLeadership { .. }
+        | M::PetCommand { .. }
+        | M::PvpToggle { .. }
+        | M::Camp
+        | M::CancelCamp
+        | M::UseSkill { .. }
+        | M::StopSong
+        | M::Consider { .. }
+        | M::UseDoor { .. }
+        | M::Board { .. }
+        | M::Disembark => Some(IntentClass::Cosmetic),
+        // Gates of their own, behind the limit on messages of every kind: the
+        // lifecycle (one each per session), movement (the last few Moves are
+        // read, and the newest is the one that counts), the swing-rate limit,
+        // one cast per caster per tick, the dead-state gate on Respawn, and
+        // every dev command (the GM command bucket, `authorize_dev_cmd`, which
+        // refuses a plain account before anything runs or is written).
+        M::Connect { .. }
+        | M::Disconnect
+        | M::Heartbeat
+        | M::EnterWorld
+        | M::Move { .. }
+        | M::Attack { .. }
+        | M::CastSpell { .. }
+        | M::Respawn
+        | M::GmCommand { .. }
+        | M::DamageSelf { .. }
+        | M::HealSelf { .. }
+        | M::GiveCoins { .. }
+        | M::GrantQuestXp { .. }
+        | M::DevSpawnMob { .. }
+        | M::DevDespawnEnemies
+        | M::DevSetFaction { .. }
+        | M::DevFling { .. } => None,
+        // No handler: these hit the dispatcher's fall-through and cost nothing.
+        M::Interact { .. }
+        | M::DialogueResponse { .. }
+        | M::StartCombine { .. }
+        | M::StartMining { .. }
+        | M::StartSkinning { .. } => None,
+    }
+}
+
 /// A coin amount from a client message, refused here if any tier is negative.
 /// Only a modified client sends one, so the refusal is silent (an answer would
 /// only help it probe); the log line names the character.
@@ -681,6 +799,25 @@ pub fn handle_message(
     // accomplice or reshuffling its group.
     if conn.kicked_at.is_some() {
         return Outcome::Continue;
+    }
+    // The budgets (budgets.rs). Past one an intent is dropped, and no answer
+    // goes out per message, which would be a flood of its own: the player is
+    // told once a second, and the journal how many there were.
+    if let Some(class) = intent_class(&msg) {
+        if !conn.allowance.take(class, now) {
+            if let Some(dropped) = conn.allowance.drop_report(now) {
+                tracing::info!(
+                    char_id = conn.char_id,
+                    ?class,
+                    dropped,
+                    "intents dropped: over this client's budget"
+                );
+                if let Some(line) = class.over_budget_line() {
+                    send_refusal(server, client_id, line);
+                }
+            }
+            return Outcome::Continue;
+        }
     }
     conn.touch(now);
     // ── The door ─────────────────────────────────────────────────────────
@@ -3112,9 +3249,7 @@ pub fn send_loot_rejected(server: &mut RenetServer, recipient_id: ClientId, reas
 /// `send_loot_rejected`'s single-recipient shape.
 pub fn send_group_notice(server: &mut RenetServer, recipient_id: ClientId, text: String) {
     let msg = ServerWorldMsg::GroupNotice { text };
-    if let Some(bytes) = encode(&msg) {
-        server.send_message(recipient_id, CHANNEL_SYSTEM, bytes);
-    }
+    show(server, &[recipient_id], &msg, None);
 }
 
 /// Track 6 sub-task 5 — forward a pending group invite to the
@@ -3127,9 +3262,7 @@ pub fn send_group_invited(
     from_name: String,
 ) {
     let msg = ServerWorldMsg::GroupInvited { from_id, from_name };
-    if let Some(bytes) = encode(&msg) {
-        server.send_message(invitee_id, CHANNEL_SYSTEM, bytes);
-    }
+    show(server, &[invitee_id], &msg, None);
 }
 
 /// Track 6 sub-task 5 — fan the current group roster to every online
@@ -3460,16 +3593,8 @@ pub fn fan_out_health_update(
     hp: f32,
     max_hp: f32,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::HealthUpdate { id, hp, max_hp };
-    let Some(bytes) = encode(&msg) else {
-        return;
-    };
-    for &recipient_id in recipients {
-        server.send_message(recipient_id, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, Some(id));
 }
 
 /// Track 6 sub-task 3b — fan out a ManaUpdate. Used by the CastSpell
@@ -3481,16 +3606,8 @@ pub fn fan_out_mana_update(
     mp: f32,
     max_mp: f32,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::ManaUpdate { id, mp, max_mp };
-    let Some(bytes) = encode(&msg) else {
-        return;
-    };
-    for &recipient_id in recipients {
-        server.send_message(recipient_id, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, Some(id));
 }
 
 /// Build a Position message for `entity`. Returns encoded bytes for
@@ -3523,16 +3640,8 @@ pub fn fan_out_entity_target(
     id: protocol::world::EntityId,
     target: Option<protocol::world::EntityId>,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::EntityTarget { id, target };
-    let Some(bytes) = encode(&msg) else {
-        return;
-    };
-    for &recipient_id in recipients {
-        server.send_message(recipient_id, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, Some(id));
 }
 
 /// Tell one client, in plain words, why the server refused something.
@@ -3716,9 +3825,6 @@ pub fn fan_out_chat_message(
     channel: protocol::world::ChatChannel,
     text: &str,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::ChatMessage {
         speaker: speaker.to_string(),
         channel,
@@ -3728,11 +3834,13 @@ pub fn fan_out_chat_message(
         // the receiver's native rendering.
         lang: String::new(),
     };
-    let Some(bytes) = encode(&msg) else {
-        return;
-    };
-    for &recipient_id in recipients {
-        server.send_message(recipient_id, CHANNEL_SYSTEM, bytes.clone());
+    if channel == protocol::world::ChatChannel::System {
+        let Some(bytes) = encode(&msg) else { return };
+        for &recipient in recipients {
+            server.send_message(recipient, CHANNEL_SYSTEM, bytes.clone());
+        }
+    } else {
+        show(server, recipients, &msg, None);
     }
 }
 
@@ -3913,31 +4021,19 @@ pub fn fan_out_cast_start(
     spell_name: String,
     duration: f32,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::CastStart {
         caster,
         spell_name,
         duration,
     };
-    let Some(bytes) = encode(&msg) else { return };
-    for recipient in recipients {
-        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, None);
 }
 
 /// A jump's one-shot to the players who can see the jumper (the jumper is
 /// not among `recipients`; their own client already played the hop).
 pub fn fan_out_player_jumped(server: &mut RenetServer, recipients: &[ClientId], id: u64) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::PlayerJumped { id };
-    let Some(bytes) = encode(&msg) else { return };
-    for recipient in recipients {
-        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, None);
 }
 
 pub fn fan_out_cast_complete(
@@ -3946,14 +4042,8 @@ pub fn fan_out_cast_complete(
     caster: u64,
     spell_name: String,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::CastComplete { caster, spell_name };
-    let Some(bytes) = encode(&msg) else { return };
-    for recipient in recipients {
-        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, None);
 }
 
 pub fn fan_out_cast_fail(
@@ -3962,14 +4052,8 @@ pub fn fan_out_cast_fail(
     caster: u64,
     reason: String,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::CastFail { caster, reason };
-    let Some(bytes) = encode(&msg) else { return };
-    for recipient in recipients {
-        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, Some(caster));
 }
 
 /// Fan out a combat hit. The attacker's `caster` id, the target's id,
@@ -3984,9 +4068,6 @@ pub fn fan_out_hit(
     crit: bool,
     dmg_type: protocol::world::DamageType,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::Hit {
         attacker,
         target,
@@ -3994,10 +4075,7 @@ pub fn fan_out_hit(
         crit,
         dmg_type,
     };
-    let Some(bytes) = encode(&msg) else { return };
-    for recipient in recipients {
-        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, None);
 }
 
 /// PD_W0025 — announce a server-authoritative weapon proc so the client renders
@@ -4015,9 +4093,6 @@ pub fn fan_out_proc_triggered(
     crit: bool,
     dmg_type: protocol::world::DamageType,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::ProcTriggered {
         attacker,
         target,
@@ -4026,10 +4101,7 @@ pub fn fan_out_proc_triggered(
         crit,
         dmg_type,
     };
-    let Some(bytes) = encode(&msg) else { return };
-    for recipient in recipients {
-        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, None);
 }
 
 /// Track 6 — broadcast a DamageShieldTrigger so both attacker + defender
@@ -4042,30 +4114,18 @@ pub fn fan_out_damage_shield_trigger(
     amount: i32,
     shield_name: String,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::DamageShieldTrigger {
         defender,
         attacker,
         amount,
         shield_name,
     };
-    let Some(bytes) = encode(&msg) else { return };
-    for recipient in recipients {
-        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, None);
 }
 
 pub fn fan_out_miss(server: &mut RenetServer, recipients: &[ClientId], attacker: u64, target: u64) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::Miss { attacker, target };
-    let Some(bytes) = encode(&msg) else { return };
-    for recipient in recipients {
-        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, None);
 }
 
 pub fn fan_out_evade(
@@ -4074,14 +4134,8 @@ pub fn fan_out_evade(
     attacker: u64,
     target: u64,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let msg = ServerWorldMsg::Evade { attacker, target };
-    let Some(bytes) = encode(&msg) else { return };
-    for recipient in recipients {
-        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, None);
 }
 
 pub fn fan_out_entity_died(server: &mut RenetServer, recipients: &[ClientId], entity_id: u64) {
@@ -4105,18 +4159,12 @@ pub fn fan_out_buff_snapshot(
     recipients: &[ClientId],
     conn: &PerConnection,
 ) {
-    if recipients.is_empty() {
-        return;
-    }
     let payload = super::buffs::snapshot_pairs(&conn.active_buffs);
     let msg = ServerWorldMsg::BuffSnapshot {
         target: conn.char_id as u64,
         buffs: payload,
     };
-    let Some(bytes) = encode(&msg) else { return };
-    for recipient in recipients {
-        server.send_message(*recipient, CHANNEL_SYSTEM, bytes.clone());
-    }
+    show(server, recipients, &msg, Some(conn.char_id as ClientId));
 }
 
 // ── PD_W0028 — trade window fans, all private per-party. ──
@@ -4362,35 +4410,26 @@ pub fn send_skill_progress_snapshot(
 /// the values come straight from `conn.hp` / `conn.mp` / `conn.stamina`
 /// (the DB-loaded snapshot at spawn, mutated by regen + combat).
 pub fn fan_out_resources(server: &mut RenetServer, recipients: &[ClientId], conn: &PerConnection) {
-    if recipients.is_empty() {
-        return;
-    }
     let id = conn.char_id as u64;
-    let h = encode(&ServerWorldMsg::HealthUpdate {
-        id,
-        hp: conn.hp,
-        max_hp: conn.max_hp,
-    });
-    let m = encode(&ServerWorldMsg::ManaUpdate {
-        id,
-        mp: conn.mp,
-        max_mp: conn.max_mp,
-    });
-    let s = encode(&ServerWorldMsg::StaminaUpdate {
-        id,
-        stamina: conn.stamina,
-        max: conn.max_stamina,
-    });
-    for recipient in recipients {
-        if let Some(b) = &h {
-            server.send_message(*recipient, CHANNEL_SYSTEM, b.clone());
-        }
-        if let Some(b) = &m {
-            server.send_message(*recipient, CHANNEL_SYSTEM, b.clone());
-        }
-        if let Some(b) = &s {
-            server.send_message(*recipient, CHANNEL_SYSTEM, b.clone());
-        }
+    let updates = [
+        ServerWorldMsg::HealthUpdate {
+            id,
+            hp: conn.hp,
+            max_hp: conn.max_hp,
+        },
+        ServerWorldMsg::ManaUpdate {
+            id,
+            mp: conn.mp,
+            max_mp: conn.max_mp,
+        },
+        ServerWorldMsg::StaminaUpdate {
+            id,
+            stamina: conn.stamina,
+            max: conn.max_stamina,
+        },
+    ];
+    for update in &updates {
+        show(server, recipients, update, Some(id));
     }
 }
 
@@ -4453,6 +4492,40 @@ pub fn send_kick_with_reconnect(
     }
 }
 
+/// How much of a player's channel has to be free for what they are only to see
+/// or to read: half of it. What a player has not yet said has arrived counts
+/// against the channel, and past its limit the network library cuts them off,
+/// so what others do may never fill it. The other half is kept for what a
+/// player has to be told to be right about the world, and none of that is sent
+/// once for every message somebody else sends.
+const SHOW_ROOM: usize = 32 * 1024;
+
+/// Whether what `client` has yet to acknowledge leaves `kept_free` bytes of its
+/// channel over.
+pub fn room_for(server: &RenetServer, client: ClientId, kept_free: usize) -> bool {
+    server.channel_available_memory(client, CHANNEL_SYSTEM) >= kept_free
+}
+
+/// Sends `msg` to those of `recipients` who have room to be shown it
+/// (`SHOW_ROOM`), and to `whose` whether there is room or not: what is about a
+/// player's own character is theirs to know.
+fn show(
+    server: &mut RenetServer,
+    recipients: &[ClientId],
+    msg: &ServerWorldMsg,
+    whose: Option<ClientId>,
+) {
+    if recipients.is_empty() {
+        return;
+    }
+    let Some(bytes) = encode(msg) else { return };
+    for &recipient in recipients {
+        if whose == Some(recipient) || room_for(server, recipient, SHOW_ROOM) {
+            server.send_message(recipient, CHANNEL_SYSTEM, bytes.clone());
+        }
+    }
+}
+
 pub(crate) fn encode(msg: &ServerWorldMsg) -> Option<Vec<u8>> {
     match bincode::serde::encode_to_vec(msg, bincode_cfg()) {
         Ok(b) => Some(b),
@@ -4479,6 +4552,10 @@ const CLIENT_MSG_DECODE_LIMIT: usize = 16 * 1024;
 pub fn decode_client(bytes: &[u8], from: ClientId) -> Option<ClientWorldMsg> {
     let cfg = bincode_cfg().with_limit::<CLIENT_MSG_DECODE_LIMIT>();
     match bincode::serde::decode_from_slice::<ClientWorldMsg, _>(bytes, cfg) {
+        Ok((msg, _)) if bytes.len() > ORDINARY_MESSAGE && !may_be_long(&msg) => {
+            warn_decode_failure(from, &"longer than anything of its kind can be");
+            None
+        }
         Ok((msg, _)) => Some(msg),
         Err(e) => {
             warn_decode_failure(from, &e);
@@ -4487,11 +4564,29 @@ pub fn decode_client(bytes: &[u8], from: ClientId) -> Option<ClientWorldMsg> {
     }
 }
 
+/// The longest any message is, in bytes, but for the few kinds a player writes
+/// or that carry a list (`may_be_long`). The names in the others (a spell, an
+/// item's path, a slot's place) are the game's own and well under a hundred
+/// letters, and a refusal may write one in the journal as it came.
+const ORDINARY_MESSAGE: usize = 300;
+
+/// The kinds of message that are longer than `ORDINARY_MESSAGE` when they are
+/// honest: a line of chat, a GM's command, and the spell bar a character
+/// brings to its first login.
+fn may_be_long(msg: &ClientWorldMsg) -> bool {
+    matches!(
+        msg,
+        ClientWorldMsg::Chat { .. }
+            | ClientWorldMsg::GmCommand { .. }
+            | ClientWorldMsg::SeedSpellGems { .. }
+    )
+}
+
 /// A forged client can send garbage as fast as it likes, and decoding comes
 /// before any intent budget, so a warning per bad message would let one
 /// client flood the log. At most one line a second, naming the client whose
 /// failure opened the window and carrying how many failures it stands for.
-fn warn_decode_failure(client_id: ClientId, error: &bincode::error::DecodeError) {
+fn warn_decode_failure(client_id: ClientId, error: &dyn std::fmt::Display) {
     use std::sync::Mutex;
     static WINDOW: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
     let Ok(mut window) = WINDOW.lock() else {

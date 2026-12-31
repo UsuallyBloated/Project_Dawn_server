@@ -256,7 +256,7 @@ pub(super) fn apply_pet_commands(world: &mut WorldState, q: &mut Intents, now: I
 /// Whether the owner's client has been shown `target_id`: a player in the
 /// world, or a mob or a pet, standing in a cell the owner's own cell can see
 /// (what the position fan asks).
-fn target_in_view(
+pub(super) fn target_in_view(
     connections: &HashMap<ClientId, PerConnection>,
     enemies: &HashMap<EntityId, Entity>,
     aoi: &AoiGrid,

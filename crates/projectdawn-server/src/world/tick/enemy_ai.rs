@@ -3,6 +3,51 @@
 
 use super::*;
 
+/// Whether `owner` may strike `target`, as things stand now: a creature of the
+/// world's own, always; a player, or somebody's pet, by the rules of
+/// `combat`; and nobody who has left the world.
+pub(super) fn may_strike(
+    owner: &PerConnection,
+    target: EntityId,
+    connections: &HashMap<ClientId, PerConnection>,
+    enemies: &HashMap<EntityId, Entity>,
+) -> bool {
+    if IdKind::of(target) == IdKind::Player {
+        return connections.get(&(target as ClientId)).is_some_and(|t| {
+            t.in_world && combat::can_attack(owner, t, owner.zone.as_deref(), t.zone.as_deref())
+        });
+    }
+    match enemies.get(&target).and_then(|e| e.owner) {
+        None => true,
+        Some(other) => {
+            other != owner.char_id as EntityId
+                && connections
+                    .get(&(other as ClientId))
+                    .is_some_and(|o| combat::can_attack_pet_of(owner, o))
+        }
+    }
+}
+
+/// Whether a pet may go on at what it is after. A creature of the world's own
+/// may, and so may a pet that is after nothing.
+///
+/// Until 2026-12-31 this was asked once, when the order was given. Either side
+/// could turn /pvp off after that, and the pet went on until its target was
+/// dead: they could not strike back, and it found them again when they logged
+/// in once more.
+fn may_go_on_at(
+    pet: &Entity,
+    connections: &HashMap<ClientId, PerConnection>,
+    enemies: &HashMap<EntityId, Entity>,
+) -> bool {
+    let (Some(owner), Some(target)) = (pet.owner, pet.target) else {
+        return true;
+    };
+    connections
+        .get(&(owner as ClientId))
+        .is_none_or(|owner| may_strike(owner, target, connections, enemies))
+}
+
 pub(super) fn run_enemy_ai(
     world: &mut WorldState,
     q: &mut Intents,
@@ -139,15 +184,12 @@ pub(super) fn run_enemy_ai(
                     if now.duration_since(at).as_secs_f32() > PET_TARGET_DECAY_SECS {
                         return None;
                     }
-                    // Confirm the target is still a live enemy.
+                    // Confirm the target is still a live enemy, and one the
+                    // owner may strike.
                     let alive = enemy_target_snapshots
                         .iter()
                         .any(|(id, _, alive)| *id == attacked && *alive);
-                    if alive {
-                        Some(attacked)
-                    } else {
-                        None
-                    }
+                    (alive && may_strike(c, attacked, connections, enemies)).then_some(attacked)
                 });
                 (*pet_id, inherited)
             })
@@ -173,7 +215,17 @@ pub(super) fn run_enemy_ai(
             .map(|c| c.char_id as u64)
             .collect();
         let stood_down = |pet: &Entity| pet.owner.is_some_and(|o| out_of_reach.contains(&o));
-        for pet in enemies.values_mut().filter(|e| stood_down(e)) {
+        // Nor does a pet go on at somebody its owner may not strike any more
+        // (`may_go_on_at`).
+        let called_off: Vec<EntityId> = enemies
+            .values()
+            .filter(|e| stood_down(e) || !may_go_on_at(e, connections, enemies))
+            .map(|e| e.id)
+            .collect();
+        for pet_id in called_off {
+            let Some(pet) = enemies.get_mut(&pet_id) else {
+                continue;
+            };
             pet.command_at = None;
             if pet.target.take().is_some() {
                 handlers::fan_out_entity_target(
@@ -910,11 +962,7 @@ pub(super) fn run_enemy_ai(
                                     .filter(|id| visible.contains(id))
                                     .collect();
                                 if !bag_recipients.is_empty() {
-                                    handlers::fan_out_loot_bag_spawn(
-                                        &mut *server,
-                                        &bag_recipients,
-                                        &bag,
-                                    );
+                                    show_bag(&mut *server, &bag_recipients, &bag);
                                 }
                                 loot_bags.insert(bag.id, bag);
                                 tracing::info!(

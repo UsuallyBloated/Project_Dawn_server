@@ -49,6 +49,7 @@ pub(super) async fn apply_loot_intents(
     //      checkpoint, a crash would lose it, the dropper's own regrab
     //      included.
     let mut bag_looters: Vec<ClientId> = Vec::new();
+    let mut changed_bags: Vec<EntityId> = Vec::new();
     if !loot_intents.is_empty() {
         for intent in loot_intents.drain(..) {
             let Some(looter_conn) = connections.get(&(intent.looter as ClientId)) else {
@@ -514,7 +515,9 @@ pub(super) async fn apply_loot_intents(
             // looter has /autosplit off; otherwise it splits evenly
             // among online group members within GROUP_SHARE_RANGE
             // of the corpse, remainder copper to the looter.
+            let mut taken = false;
             if bag.coins != protocol::world::Coins::ZERO {
+                taken = true;
                 let pot = bag.coins.total_copper();
                 bag.coins = protocol::world::Coins::ZERO;
                 let bag_pos = bag.pos;
@@ -672,6 +675,7 @@ pub(super) async fn apply_loot_intents(
                     );
                 }
                 if placed_count > 0 {
+                    taken = true;
                     handlers::send_loot_granted(
                         &mut *server,
                         looter_cid,
@@ -683,14 +687,17 @@ pub(super) async fn apply_loot_intents(
                     }
                 }
                 if leftover_count > 0 {
-                    // Refund — push the unplaced portion back into
-                    // the bag so it stays available. Bag fan-out
-                    // below re-broadcasts the updated contents.
-                    bag.items.push(loot::LootItemStack {
-                        item_path: path,
-                        count: leftover_count,
-                        equip_slot: None,
-                    });
+                    // Refund: what did not fit goes back where it lay, so
+                    // that a bag nothing was taken from is as it was.
+                    let at = intent.slot.map_or(bag.items.len(), |i| i as usize);
+                    bag.items.insert(
+                        at.min(bag.items.len()),
+                        loot::LootItemStack {
+                            item_path: path,
+                            count: leftover_count,
+                            equip_slot: None,
+                        },
+                    );
                     tracing::info!(
                         char_id = intent.looter,
                         bag_id = bag.id,
@@ -698,6 +705,13 @@ pub(super) async fn apply_loot_intents(
                         "loot partially placed; remainder refunded to bag"
                     );
                 }
+            }
+            if !taken {
+                handlers::send_loot_rejected(
+                    &mut *server,
+                    intent.looter as ClientId,
+                    "Your bags are full.".to_string(),
+                );
             }
             // Track 7: capture position before potentially removing the bag.
             let bag_id = bag.id;
@@ -712,14 +726,24 @@ pub(super) async fn apply_loot_intents(
                         handlers::send_entity_despawn(&mut *server, recipient, bag_id);
                     }
                 }
-            } else {
-                let bag_recipients: Vec<ClientId> = in_world_recipients_now
-                    .iter()
-                    .copied()
-                    .filter(|id| bag_visible.contains(id))
-                    .collect();
-                handlers::fan_out_loot_bag_spawn(&mut *server, &bag_recipients, bag);
+            } else if taken && !changed_bags.contains(&bag_id) {
+                changed_bags.push(bag_id);
             }
+        }
+        // What is left in the bags something was taken from, once each however
+        // many hands were in them. (Sent for every message until 2026-12-31,
+        // the whole bag to everybody in view, with something taken or not.)
+        for bag_id in changed_bags {
+            let Some(bag) = loot_bags.get(&bag_id) else {
+                continue;
+            };
+            let visible = aoi.entities_visible_from(aoi::cell_for(bag.pos.x, bag.pos.z));
+            let to: Vec<ClientId> = in_world_recipients_now
+                .iter()
+                .copied()
+                .filter(|id| visible.contains(id))
+                .collect();
+            show_bag(&mut *server, &to, bag);
         }
     }
 
@@ -741,13 +765,14 @@ pub(super) async fn apply_loot_intents(
             }
             let looter_pos = looter_conn.pos;
             let (stack, dropped_by_a_player) = {
-                let Some(bag) = loot_bags.get_mut(&bag_id) else {
-                    handlers::send_refusal(&mut *server, looter_cid, "That isn't there any more.");
+                // One answer for a bag out of reach and an id that is none, so
+                // that asking by id says from nowhere what lies where.
+                let within = |b: &&mut LootBag| b.pos.distance_to(looter_pos) <= LOOT_PICKUP_RANGE;
+                let Some(bag) = loot_bags.get_mut(&bag_id).filter(within) else {
+                    let line = "That is gone, or out of your reach.";
+                    handlers::send_refusal(&mut *server, looter_cid, line);
                     continue;
                 };
-                if !(bag.pos.distance_to(looter_pos) <= LOOT_PICKUP_RANGE) {
-                    continue;
-                }
                 if !bag.can_loot(looter_cid, group_manager) {
                     tracing::info!(
                         looter,

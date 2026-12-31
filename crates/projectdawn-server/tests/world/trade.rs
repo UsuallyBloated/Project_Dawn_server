@@ -2,6 +2,12 @@
 
 use crate::common::*;
 
+/// Long enough for what a side offers to have stood still
+/// (`world::trade::STANDS_STILL`, a second), with the trip there added.
+async fn let_it_stand(a: &mut WorldClient, b: &mut WorldClient) {
+    pump_both_for(a, b, Duration::from_millis(1300)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trade_commits_atomically_and_pays_both_sides() {
     let h = start_both().await;
@@ -50,6 +56,7 @@ async fn trade_commits_atomically_and_pays_both_sides() {
         copper: 25,
     });
     pump_a!();
+    let_it_stand(&mut a, &mut b).await;
 
     a.send_trade_accept();
     pump_a!();
@@ -170,7 +177,19 @@ async fn trade_edits_clear_accepts_and_locks_hold() {
     })
     .await
     .expect("the edit cleared BOTH accepts on A's display");
+    let_it_stand(&mut a, &mut b).await;
     b.send_trade_accept();
+    b.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+        matches!(
+            m,
+            ServerWorldMsg::TradeAcceptState {
+                you: true,
+                them: false
+            }
+        )
+    })
+    .await
+    .expect("B stands accepted, alone");
     let premature = b
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(2), |m| {
             matches!(
@@ -269,6 +288,7 @@ async fn trade_locks_the_bag_holding_an_offered_item() {
     })
     .await
     .expect("B sees the junk sword offered");
+    let_it_stand(&mut a, &mut b).await;
     b.send_trade_accept();
     for _ in 0..4 {
         tick_one(&mut b.client, &mut b.transport);
@@ -369,6 +389,7 @@ async fn trade_drops_an_offer_that_changed_so_the_trade_can_go_on() {
     })
     .await
     .expect("the grant merges into the offered stack");
+    let_it_stand(&mut a, &mut b).await;
 
     b.send_trade_accept();
     pump!(b);
@@ -396,6 +417,7 @@ async fn trade_drops_an_offer_that_changed_so_the_trade_can_go_on() {
     })
     .await
     .expect("B sees the re-offer at 4");
+    let_it_stand(&mut a, &mut b).await;
     b.send_trade_accept();
     pump!(b);
     a.send_trade_accept();
@@ -574,6 +596,7 @@ async fn a_traded_bank_withdrawal_leaves_the_givers_saved_vault() {
     })
     .await
     .expect("B sees the offer");
+    let_it_stand(&mut a, &mut b).await;
     a.send_trade_accept();
     a.pump_for(Duration::from_millis(200)).await;
     b.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
@@ -661,6 +684,7 @@ async fn a_trade_writes_both_sides_of_the_ledger_and_balances() {
         copper: 25,
     });
     pump_a!();
+    let_it_stand(&mut a, &mut b).await;
     a.send_trade_accept();
     pump_a!();
     b.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {

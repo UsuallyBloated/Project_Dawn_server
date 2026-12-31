@@ -21,9 +21,9 @@ use super::{
     spawn_points::Spawner,
     spells,
     transport::WorldTransport,
-    ATTACK_RANGE_TOLERANCE, BAN_SWEEP_INTERVAL, CAMP_SECS, CHANNEL_POSITION,
-    CHANNEL_SYSTEM, CHECKPOINT_INTERVAL, ENEMY_DESPAWN_LINGER_SECS, ENEMY_FAN_REPORT_INTERVAL,
-    GROUP_SHARE_RANGE, INSPECT_RANGE, KICK_FLUSH_GRACE, LINKDEAD_SECS, LOOT_BAG_LINGER_SECS,
+    ATTACK_RANGE_TOLERANCE, BAN_SWEEP_INTERVAL, CAMP_SECS, CHANNEL_POSITION, CHANNEL_SYSTEM,
+    CHECKPOINT_INTERVAL, ENEMY_DESPAWN_LINGER_SECS, ENEMY_FAN_REPORT_INTERVAL, GROUP_SHARE_RANGE,
+    INSPECT_RANGE, KICK_FLUSH_GRACE, LINKDEAD_SECS, LOGINS_APART, LOOT_BAG_LINGER_SECS,
     LOOT_PICKUP_RANGE, RANGED_ATTACK_RANGE, RUN_SPEED, STALE_MOVE_THRESHOLD, TICK_DT,
 };
 use crate::{db, Config};
@@ -83,7 +83,7 @@ use cast_rules::{
     cast_resolution_lost, cast_target_refusal, refund_spell_cost, refuse_cast, roll_cast_interrupt,
     song_pulse, stop_song, tell_interrupt_charge, InterruptOutcome, ResolvedTarget,
 };
-use fanout::{despawn_recipients, fan_entity_cell_crossing, say_recipients};
+use fanout::{despawn_recipients, fan_entity_cell_crossing, say_recipients, show_bag};
 use kills::{
     apply_spell_damage_to_enemy, award_kill, clear_player_dots_from, kill_enemy, kill_pays,
     wipe_hate, FactionKill,
@@ -363,6 +363,7 @@ pub async fn run(
         server,
         connections,
         turned_away: HashMap::new(),
+        logins: HashMap::new(),
         aoi,
         last_checkpoint,
         pending_saves,
@@ -539,7 +540,7 @@ pub async fn run(
 
         death_sweep::run_death_sweep(&mut world, &mut q, now, &in_world_recipients_now).await;
 
-        grouping::refan_rosters_on_level_change(&mut world);
+        grouping::refan_stale_rosters(&mut world);
 
         regen_tick::run_regen(&mut world, &mut q, now, dt);
 

@@ -2898,3 +2898,21 @@ pub async fn hold_direction(
     }
     seen
 }
+
+/// Someone who plays on while another client does its worst: in the world, and
+/// answered.
+pub async fn still_answered(h: &Harness, c: &mut WorldClient, after: &str) {
+    let ended = h.world.as_ref().expect("the world").is_finished();
+    assert!(!ended, "the world ended after {after}");
+    c.send_consider(Some("nobody_of_that_name"), None);
+    let answer = c
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::ChatMessage { text, .. } if text == "You cannot consider that.")
+        })
+        .await;
+    assert!(
+        answer.is_some(),
+        "no answer from the world after {after}: {:?}",
+        c.client.disconnect_reason()
+    );
+}

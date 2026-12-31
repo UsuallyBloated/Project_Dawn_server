@@ -19,12 +19,6 @@ const OWN_LITTER_ROOM: usize = 16 * 1024;
 /// not told would leave a picture of the thing behind for good.
 const HIDE_ROOM: usize = 8 * 1024;
 
-/// Whether what `client` has yet to acknowledge leaves `kept_free` bytes of its
-/// channel over.
-fn room_for(server: &RenetServer, client: ClientId, kept_free: usize) -> bool {
-    server.channel_available_memory(client, crate::world::CHANNEL_SYSTEM) >= kept_free
-}
-
 /// Shows `client`, who stands at `pos`, the loot bags and the bodies among
 /// `ids` (they share an id partition), as many as there is room for
 /// (`litter_in_order`): its own bodies with what is on them, so that they can
@@ -42,24 +36,34 @@ pub(super) fn show_litter(
         if let Some(corpse) = corpses.get(&id) {
             let own = corpse.owner_char == client as i64;
             let kept_free = if own { OWN_LITTER_ROOM } else { LITTER_ROOM };
-            if room_for(server, client, kept_free) {
+            if handlers::room_for(server, client, kept_free) {
                 handlers::fan_out_corpse_spawn(server, to, corpse);
                 if own {
                     handlers::send_corpse_contents(server, client, corpse);
                 }
             }
         } else if let Some(bag) = loot_bags.get(&id) {
-            if room_for(server, client, LITTER_ROOM) {
-                handlers::fan_out_loot_bag_spawn(server, to, bag);
-            }
+            show_bag(server, to, bag);
         }
     }
+}
+
+/// Shows a loot bag, new or with something taken from it, to those of
+/// `recipients` who have room for it. Dropping things for ever, or taking one
+/// at a time out of a heap, fills nobody's channel.
+pub(super) fn show_bag(server: &mut RenetServer, recipients: &[ClientId], bag: &LootBag) {
+    let to: Vec<ClientId> = recipients
+        .iter()
+        .copied()
+        .filter(|id| handlers::room_for(server, *id, LITTER_ROOM))
+        .collect();
+    handlers::fan_out_loot_bag_spawn(server, &to, bag);
 }
 
 /// Tells `client` that the bag or body `id` is out of its sight, if there is
 /// room: leaving a heap behind fills no channel either.
 pub(super) fn hide_litter(server: &mut RenetServer, client: ClientId, id: EntityId) {
-    if room_for(server, client, HIDE_ROOM) {
+    if handlers::room_for(server, client, HIDE_ROOM) {
         handlers::send_entity_despawn(server, client, id);
     }
 }

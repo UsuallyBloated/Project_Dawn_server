@@ -494,7 +494,7 @@ pub(super) async fn apply_drops(
                 .filter(|id| visible.contains(id))
                 .collect();
             if !bag_recipients.is_empty() {
-                handlers::fan_out_loot_bag_spawn(&mut *server, &bag_recipients, &bag);
+                show_bag(&mut *server, &bag_recipients, &bag);
             }
             loot_bags.insert(bag_id, bag);
             tracing::info!(
@@ -534,6 +534,7 @@ pub(super) fn apply_equips(
     //      registry's stat affixes and fans resource updates on
     //      max change.
     if !equip_item_intents.is_empty() {
+        let mut changed: Vec<ClientId> = Vec::new();
         for intent in equip_item_intents.drain(..) {
             let owner_cid = intent.owner as ClientId;
             // PD_W0028 escrow: an offered slot cannot be equipped from.
@@ -628,8 +629,8 @@ pub(super) fn apply_equips(
             for (loc, slot, payload) in deltas {
                 handlers::send_slot_delta(&mut *server, owner_cid, loc, slot, payload);
             }
-            if recompute.any_resource_max_changed() {
-                handlers::fan_out_resources(&mut *server, in_world_recipients_now, conn);
+            if recompute.any_resource_max_changed() && !changed.contains(&owner_cid) {
+                changed.push(owner_cid);
             }
             tracing::info!(
                 char_id = intent.owner,
@@ -642,6 +643,21 @@ pub(super) fn apply_equips(
                 "EquipItem applied"
             );
         }
+        tell_new_maxima(server, connections, &changed, in_world_recipients_now);
+    }
+}
+
+/// Tells everyone in the world the pools of those whose gear moved a maximum,
+/// once each: two pieces put on in turn for one slot, message after message,
+/// told everybody every time (until 2026-12-31).
+fn tell_new_maxima(
+    server: &mut RenetServer,
+    connections: &HashMap<ClientId, PerConnection>,
+    changed: &[ClientId],
+    in_world: &[ClientId],
+) {
+    for conn in changed.iter().filter_map(|id| connections.get(id)) {
+        handlers::fan_out_resources(server, in_world, conn);
     }
 }
 
@@ -666,6 +682,7 @@ pub(super) fn apply_unequips(
     //      runs the same stat recompute + resource fan after
     //      the mutation lands.
     if !unequip_item_intents.is_empty() {
+        let mut changed: Vec<ClientId> = Vec::new();
         for intent in unequip_item_intents.drain(..) {
             if intent.dst_location != "base" && intent.dst_location != "cursor" {
                 tracing::debug!(
@@ -755,8 +772,8 @@ pub(super) fn apply_unequips(
             for (loc, slot, payload) in deltas {
                 handlers::send_slot_delta(&mut *server, owner_cid, loc, slot, payload);
             }
-            if recompute.any_resource_max_changed() {
-                handlers::fan_out_resources(&mut *server, in_world_recipients_now, conn);
+            if recompute.any_resource_max_changed() && !changed.contains(&owner_cid) {
+                changed.push(owner_cid);
             }
             tracing::info!(
                 char_id = intent.owner,
@@ -768,6 +785,7 @@ pub(super) fn apply_unequips(
                 "UnequipItem applied"
             );
         }
+        tell_new_maxima(server, connections, &changed, in_world_recipients_now);
     }
 }
 

@@ -4,6 +4,8 @@
 //! layer, writes JSON responses. No connection-level state — every
 //! message except `Register`/`Login` carries its own `session_token`.
 
+mod world_tokens;
+
 use crate::{
     config::semver::Version,
     db,
@@ -75,12 +77,15 @@ enum AuthKind {
 
 pub struct LoginRateLimiter {
     inner: Mutex<HashMap<(IpAddr, AuthKind), Window>>,
+    /// The ways into the world each account has been given.
+    world_tokens: world_tokens::WorldTokenBudget,
 }
 
 impl LoginRateLimiter {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            world_tokens: Default::default(),
         }
     }
 
@@ -456,6 +461,12 @@ async fn dispatch(
             char_id,
         } => {
             let account_id = db::touch_session(pool, &session_token).await?;
+            if !limiter.world_tokens.take(account_id, Instant::now()) {
+                return Err(AuthError::RateLimited(
+                    "You have tried to enter the world too many times. Please wait a minute and try again."
+                        .into(),
+                ));
+            }
             db::verify_char_owned(pool, account_id, char_id).await?;
             let is_gm = db::account_is_gm(pool, account_id).await?;
             let (token_bytes, expires_at_unix) = world::mint_connect_token(

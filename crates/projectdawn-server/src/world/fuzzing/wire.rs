@@ -24,6 +24,9 @@ use std::time::Duration;
 /// The most things sent in one run, so a long input stays quick.
 const MAX_STEPS: usize = 48;
 
+/// How many can be in this world at once.
+const PLACES: usize = 8;
+
 /// The key that signs the sessions here; the world's own comes from its
 /// configuration.
 const KEY: [u8; NETCODE_KEY_BYTES] = [7; NETCODE_KEY_BYTES];
@@ -137,7 +140,7 @@ impl World {
         let at = socket.local_addr().expect("its address");
         let config = ServerConfig {
             current_time: START,
-            max_clients: 8,
+            max_clients: PLACES,
             protocol_id: WORLD_PROTOCOL_ID,
             public_addresses: vec![at],
             authentication: ServerAuthentication::Secure { private_key: KEY },
@@ -359,9 +362,17 @@ fn made_up_packet(input: &mut Unstructured<'_>, count: &mut Count) -> arbitrary:
     let right = u8::from(kind % 2 == 1);
     match kind {
         0 | 1 => {
-            packet.push(if input.ratio(15, 16)? { right } else { input.arbitrary()? });
+            packet.push(if input.ratio(15, 16)? {
+                right
+            } else {
+                input.arbitrary()?
+            });
             let messages = input.int_in_range(0..=6u16)?;
-            let said = if input.ratio(31, 32)? { messages } else { input.arbitrary()? };
+            let said = if input.ratio(31, 32)? {
+                messages
+            } else {
+                input.arbitrary()?
+            };
             packet.extend(said.to_be_bytes());
             for _ in 0..messages {
                 if kind == 0 {
@@ -370,25 +381,49 @@ fn made_up_packet(input: &mut Unstructured<'_>, count: &mut Count) -> arbitrary:
                 }
                 let shortest = u8::from(input.ratio(31, 32)?);
                 let body = vec![1u8; input.int_in_range(shortest..=30)?.into()];
-                let len = if input.ratio(31, 32)? { body.len() as u64 } else { likely(input, 40)? };
+                let len = if input.ratio(31, 32)? {
+                    body.len() as u64
+                } else {
+                    likely(input, 40)?
+                };
                 write_number(input, &mut packet, len)?;
                 packet.extend(body);
             }
         }
         2 | 3 => {
-            packet.push(if input.ratio(15, 16)? { right } else { input.arbitrary()? });
+            packet.push(if input.ratio(15, 16)? {
+                right
+            } else {
+                input.arbitrary()?
+            });
             // Both slices of the message that is next, as a rule; now and then
             // one of another, or a number of its own.
-            let message = if input.ratio(7, 8)? { count.message } else { likely(input, 6)? };
+            let message = if input.ratio(7, 8)? {
+                count.message
+            } else {
+                likely(input, 6)?
+            };
             write_number(input, &mut packet, message)?;
-            let index = if input.ratio(15, 16)? { input.int_in_range(0..=1)? } else { likely(input, 3)? };
+            let index = if input.ratio(15, 16)? {
+                input.int_in_range(0..=1)?
+            } else {
+                likely(input, 3)?
+            };
             write_number(input, &mut packet, index)?;
-            let slices = if input.ratio(15, 16)? { 2 } else { likely(input, 5)? };
+            let slices = if input.ratio(15, 16)? {
+                2
+            } else {
+                likely(input, 5)?
+            };
             write_number(input, &mut packet, slices)?;
             if index == 1 && input.arbitrary()? {
                 count.message += 1;
             }
-            let len = if index == 0 && input.ratio(15, 16)? { 1200 } else { input.int_in_range(1..=1201usize)? };
+            let len = if index == 0 && input.ratio(15, 16)? {
+                1200
+            } else {
+                input.int_in_range(1..=1201usize)?
+            };
             write_number(input, &mut packet, len as u64)?;
             packet.resize(packet.len() + len, 9);
         }
@@ -398,7 +433,11 @@ fn made_up_packet(input: &mut Unstructured<'_>, count: &mut Count) -> arbitrary:
             let size = likely(input, end.min(10))?;
             write_number(input, &mut packet, size)?;
             let ranges = input.int_in_range(0..=20u64)?;
-            let said = if input.ratio(7, 8)? { ranges } else { likely(input, 40)? };
+            let said = if input.ratio(7, 8)? {
+                ranges
+            } else {
+                likely(input, 40)?
+            };
             write_number(input, &mut packet, said)?;
             for _ in 0..2 * ranges {
                 let n = likely(input, 4)?;
@@ -435,10 +474,213 @@ fn write_number(
         0x4000..=0x3FFF_FFFF => 2,
         _ => 3,
     };
-    let size = if input.ratio(15, 16)? { least } else { input.int_in_range(least..=3)? };
+    let size = if input.ratio(15, 16)? {
+        least
+    } else {
+        input.int_in_range(least..=3)?
+    };
     let len = 1usize << size;
     let mut written = number.to_be_bytes()[8 - len..].to_vec();
     written[0] |= size << 6;
     packet.extend(written);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit};
+    use protocol::world::{ChatChannel, ClientWorldMsg};
+
+    /// Somebody at the door who writes their own handshake: one token, used
+    /// from an address of its own.
+    struct Knocker {
+        socket: UdpSocket,
+        token: ConnectToken,
+    }
+
+    impl Knocker {
+        fn new(id: ClientId, world: SocketAddr) -> Self {
+            let token = ConnectToken::generate(
+                START,
+                WORLD_PROTOCOL_ID,
+                30,
+                id,
+                15,
+                vec![world],
+                None,
+                &KEY,
+            )
+            .expect("a token");
+            Self {
+                socket: loopback(),
+                token,
+            }
+        }
+
+        /// The request that opens a session, the token's own words.
+        fn knock(&self, world: SocketAddr) {
+            let mut datagram = vec![0u8];
+            datagram.extend(self.token.version_info);
+            datagram.extend(self.token.protocol_id.to_le_bytes());
+            datagram.extend(self.token.expire_timestamp.to_le_bytes());
+            datagram.extend(self.token.xnonce);
+            datagram.extend(self.token.private_data);
+            self.socket.send_to(&datagram, world).expect("send");
+        }
+
+        /// The challenge the world answered with, sealed so that only the
+        /// world can read it: whose it is does not show.
+        fn challenge(&self) -> Vec<u8> {
+            let mut buffer = [0u8; 1400];
+            let (len, _) = self.socket.recv_from(&mut buffer).expect("a challenge");
+            let head = buffer[0];
+            assert_eq!(head & 0x0F, 2, "a challenge");
+            let sequence_len = usize::from(head >> 4);
+            let mut sequence = [0u8; 8];
+            sequence[..sequence_len].copy_from_slice(&buffer[1..1 + sequence_len]);
+            let mut body = buffer[1 + sequence_len..len].to_vec();
+            ChaCha20Poly1305::new(&self.token.server_to_client_key.into())
+                .decrypt_in_place(&nonce(sequence).into(), &bound_in(head), &mut body)
+                .expect("the world's own seal");
+            body
+        }
+
+        /// Answers with `challenge`, whoever it was given to.
+        fn answer(&self, challenge: &[u8], world: SocketAddr) {
+            let head = 3u8;
+            let mut body = challenge.to_vec();
+            ChaCha20Poly1305::new(&self.token.client_to_server_key.into())
+                .encrypt_in_place(&nonce([0; 8]).into(), &bound_in(head), &mut body)
+                .expect("sealed");
+            let mut datagram = vec![head];
+            datagram.extend(body);
+            self.socket.send_to(&datagram, world).expect("send");
+        }
+    }
+
+    fn nonce(sequence: [u8; 8]) -> [u8; 12] {
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&sequence);
+        nonce
+    }
+
+    /// What the library seals a packet to besides its body.
+    fn bound_in(head: u8) -> Vec<u8> {
+        let mut aad = b"NETCODE 1.02\0".to_vec();
+        aad.extend(WORLD_PROTOCOL_ID.to_le_bytes());
+        aad.push(head);
+        aad
+    }
+
+    /// With a challenge recorded from another character of theirs, one player
+    /// answered for this one at every door at once, and held every place in
+    /// the world: nobody else could log in for as long as one of them was kept
+    /// alive. Now the second place a character comes to closes them all.
+    #[test]
+    fn one_character_never_holds_every_place() {
+        let mut world = World::new();
+        let spare = Knocker::new(100, world.at);
+        spare.knock(world.at);
+        world.turn();
+        let recorded = spare.challenge();
+
+        let doors: Vec<Knocker> = (0..PLACES).map(|_| Knocker::new(5, world.at)).collect();
+        for door in &doors {
+            door.knock(world.at);
+        }
+        world.turn();
+        for door in &doors {
+            door.answer(&recorded, world.at);
+        }
+        world.turn();
+
+        // Whoever comes next is let in, and stays.
+        let mut honest = world.log_in(1);
+        for _ in 0..4 {
+            honest.turn();
+            world.turn();
+        }
+        assert!(honest.netcode.is_connected() && world.server.is_connected(1));
+    }
+
+    /// A character that comes to a second place loses both, and may log in
+    /// again as anybody may.
+    #[test]
+    fn a_character_with_two_places_has_neither() {
+        let mut world = World::new();
+        let spare = Knocker::new(100, world.at);
+        spare.knock(world.at);
+        world.turn();
+        let recorded = spare.challenge();
+        let doors = [Knocker::new(5, world.at), Knocker::new(5, world.at)];
+        for door in &doors {
+            door.knock(world.at);
+        }
+        world.turn();
+        doors[0].answer(&recorded, world.at);
+        world.turn();
+        assert!(world.server.is_connected(5), "one place is anybody's right");
+        doors[1].answer(&recorded, world.at);
+        world.turn();
+        assert!(!world.server.is_connected(5));
+        world.log_in(5);
+    }
+
+    /// A session has so many packets read in a tick, and somebody who sends
+    /// more takes nothing from anybody else's.
+    #[test]
+    fn a_session_has_its_share_of_a_tick_and_no_more() {
+        let mut world = World::new();
+        let mut witness = world.log_in(1);
+        let mut flooder = world.log_in(2);
+        world.heard.clear();
+        // Moves, as far as the libraries can tell: what nothing waits for.
+        for sequence in 0..600u64 {
+            let mut packet = vec![1u8];
+            packet.extend(((sequence as u16) | 0x4000).to_be_bytes());
+            packet.push(CHANNEL_POSITION);
+            packet.extend([0, 1, 1, 9]);
+            flooder.send(&packet);
+        }
+        witness.renet.send_message(CHANNEL_SYSTEM, vec![1u8, 2, 3]);
+        witness.turn();
+        world.turn();
+        let from = |id| world.heard.iter().filter(|(who, _)| *who == id).count();
+        assert_eq!(
+            from(2),
+            usize::from(crate::world::transport::PACKETS_PER_SESSION)
+        );
+        assert_eq!(from(1), 1, "the other player is heard in the same tick");
+        assert!(world.server.is_connected(2), "too many is not a crime");
+    }
+
+    /// A tell to a name as long as the line lets it be, in the longest letters
+    /// there are: the longest message an honest client can make. It goes in
+    /// two slices, and it arrives.
+    #[test]
+    fn the_longest_line_a_player_can_send_arrives_whole() {
+        let longest = "\u{10FFFF}".repeat(crate::world::handlers::MAX_CHAT_CHARS);
+        let said = ClientWorldMsg::Chat {
+            channel: ChatChannel::Tell,
+            text: longest.clone(),
+            target_name: Some(longest),
+        };
+        let bytes =
+            bincode::serde::encode_to_vec(&said, bincode::config::standard()).expect("encode");
+        assert!(
+            bytes.len() > 1_200 && bytes.len() < 2_400,
+            "{}",
+            bytes.len()
+        );
+        let mut world = World::new();
+        let mut speaker = world.log_in(1);
+        speaker.renet.send_message(CHANNEL_SYSTEM, bytes.clone());
+        for _ in 0..4 {
+            speaker.turn();
+            world.turn();
+        }
+        assert!(world.server.is_connected(1));
+        assert_eq!(world.heard, vec![(1, bytes)]);
+    }
 }

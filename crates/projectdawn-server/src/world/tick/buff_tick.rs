@@ -15,6 +15,7 @@ pub(super) fn run_buff_tick(
         server,
         connections,
         enemies,
+        aoi,
         terrain,
         ..
     } = world;
@@ -45,6 +46,7 @@ pub(super) fn run_buff_tick(
             cid,
             spell,
             now,
+            aoi,
             terrain,
         );
     }

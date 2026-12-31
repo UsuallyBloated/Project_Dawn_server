@@ -155,6 +155,19 @@ sudo ufw allow in on tailscale0 to any port 7777 proto udp
 Binding is IPv4 (`0.0.0.0`) for both. **UDP failures are silent** — if the friend can log in
 but Play times out, suspect UDP 7777 before anything else.
 
+The world reads its socket twenty times a second, so everything that arrives in between has to
+fit the kernel's receive buffer, and what does not fit is lost, whoever sent it. The server
+asks for 8 MiB; the kernel gives no more than `net.core.rmem_max`, which is about 208 KiB on a
+fresh Ubuntu. Raise it once, then restart the server:
+
+```bash
+echo 'net.core.rmem_max=8388608' | sudo tee /etc/sysctl.d/60-projectdawn.conf
+sudo sysctl --system
+```
+
+The `world UDP listening` line says what was given: `receive_buffer_kib=16384` with this
+setting (Linux reports twice what it gives), `416` without it.
+
 ## 7. Stopping safely (read this before your first restart)
 
 **The server has no SIGTERM handler.** `systemctl restart` or `stop` discards up to

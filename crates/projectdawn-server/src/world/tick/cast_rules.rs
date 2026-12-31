@@ -354,12 +354,17 @@ fn resolve_cast_target(
             let Some(corpse_id) = target_id else {
                 return Err("No corpse targeted.".to_string());
             };
-            let Some(corpse) = corpses.get(&corpse_id) else {
+            // One answer for a body out of reach and an id that is none (a
+            // loot bag shares the bodies' ids): two said from anywhere whether
+            // there was one.
+            if IdKind::of(corpse_id) != IdKind::Bag {
                 return Err("That is not a corpse.".to_string());
-            };
-            if !(corpse.pos.distance_to(caster_pos) <= reach) {
-                return Err("You are too far from the corpse.".to_string());
             }
+            let within =
+                |c: &&crate::world::corpses::Corpse| c.pos.distance_to(caster_pos) <= reach;
+            let Some(corpse) = corpses.get(&corpse_id).filter(within) else {
+                return unreachable();
+            };
             if corpse.resurrected {
                 return Err("That corpse has already been resurrected.".to_string());
             }
@@ -551,6 +556,12 @@ pub(super) fn stop_song(
 /// current target while it is a live mob in reach (out of reach, the pulse
 /// is skipped; dead or gone, the song stops: EQ's invalid-target rule). A
 /// PvP target is not a mob, so the song stops on one too (flagged).
+///
+/// A target is whatever id the client last named, so it has to be one the
+/// singer can see and may strike (`enemy_ai::may_strike`: somebody's pet only
+/// with both sides flagged, their own never), and one that is not is a target
+/// that is gone. Until 2026-12-31 the song slowed anybody's pet, and by going
+/// on or stopping it said of any id in the zone whether it was alive.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn song_pulse(
     server: &mut RenetServer,
@@ -560,6 +571,7 @@ pub(super) fn song_pulse(
     cid: ClientId,
     spell: &spells::Spell,
     now: Instant,
+    aoi: &AoiGrid,
     terrain: &crate::world::terrain::Terrain,
 ) {
     let linger = crate::world::SONG_LINGER_SECS;
@@ -569,7 +581,10 @@ pub(super) fn song_pulse(
         };
         (
             crate::world::songs::pulse_effects(spell, c.level, &c.class),
-            c.current_target,
+            c.current_target.filter(|t| {
+                pet_commands::target_in_view(connections, enemies, aoi, cid, *t)
+                    && enemy_ai::may_strike(c, *t, connections, enemies)
+            }),
             c.pos,
         )
     };
@@ -787,46 +802,81 @@ mod tests {
         }
 
         /// A pulse of the slowing song that lands is resented as a spell is.
-        /// A mob that evades is touched by none of it, and the song goes on.
+        /// Out of reach, or at a mob that evades, it lands on nothing and the
+        /// song goes on. At what the singer cannot see or may not strike it
+        /// ends, as it does at an id that is nothing.
         #[test]
-        fn a_song_is_resented_and_leaves_a_mob_that_evades_alone() {
-            let ground = crate::world::terrain::Terrain::flat(40, 20.0, 10.0);
-            let at = |x: f32| Vec3f { x, y: 10.0, z: 0.0 };
+        fn a_song_slows_what_a_spell_may_and_says_nothing_of_the_rest() {
+            let ground = crate::world::terrain::Terrain::flat(80, 20.0, 10.0);
             let song = spells::lookup("Aria of Dismay").expect("the song");
-            let singer: ClientId = 1;
+            let (singer, other): (ClientId, ClientId) = (1, 2);
+            const THEIRS: Option<u64> = Some(2);
+            const OWN: Option<u64> = Some(1);
+            // What it is, how far off, whose, /pvp on for the singer and for
+            // the other: is it slowed, and does the song go on?
+            let cases = [
+                ("a mob", 12.0, None, false, false, true, true),
+                ("a mob out of reach", 100.0, None, false, false, false, true),
+                ("a mob out of view", 300.0, None, false, false, false, false),
+                ("a pet, no flags", 12.0, THEIRS, false, false, false, false),
+                ("a pet, one flag", 12.0, THEIRS, true, false, false, false),
+                ("a pet, the other", 12.0, THEIRS, false, true, false, false),
+                ("a pet, both flags", 12.0, THEIRS, true, true, true, true),
+                ("their own pet", 12.0, OWN, true, true, false, false),
+            ];
             for evades in [false, true] {
-                let now = Instant::now();
-                let mut mob = mob_at(at(12.0), None);
-                if evades {
-                    mob.transition(crate::world::entity::EnemyState::Leash, now);
+                for (what, off, owner, on, theirs, slowed, sings_on) in cases {
+                    let now = Instant::now();
+                    let mut mob = mob_at(
+                        Vec3f {
+                            x: off,
+                            y: 10.0,
+                            z: 0.0,
+                        },
+                        owner,
+                    );
+                    if evades {
+                        mob.transition(crate::world::entity::EnemyState::Leash, now);
+                    }
+                    let slowed = slowed && !mob.is_evading(now);
+                    let here = Vec3f {
+                        x: 0.0,
+                        y: 10.0,
+                        z: 0.0,
+                    };
+                    let id = mob.id;
+                    let mut conn = conn_at(1, here, on);
+                    conn.class = "Bard".into();
+                    conn.current_target = Some(id);
+                    conn.active_song = Some(song.name.clone());
+                    let mut connections =
+                        HashMap::from([(singer, conn), (other, conn_at(2, here, theirs))]);
+                    let mut enemies = HashMap::from([(id, mob)]);
+                    super::super::song_pulse(
+                        &mut renet::RenetServer::new(crate::world::connection_config()),
+                        &[],
+                        &mut connections,
+                        &mut enemies,
+                        singer,
+                        song,
+                        now,
+                        &crate::world::aoi::AoiGrid::new(),
+                        &ground,
+                    );
+                    let mob = &enemies[&id];
+                    let hate = mob.threat.get(&singer).copied().unwrap_or(0.0);
+                    assert_eq!(
+                        !mob.active_cc.is_empty(),
+                        slowed,
+                        "{what}, evades: {evades}"
+                    );
+                    assert_eq!(hate >= 1.0, slowed, "{what}, evades: {evades}: {hate}");
+                    assert_eq!(
+                        connections[&singer].active_song.is_some(),
+                        sings_on,
+                        "{what}, evades: {evades}"
+                    );
                 }
-                assert_eq!(mob.is_evading(now), evades);
-                let id = mob.id;
-                let mut conn = conn_at(1, at(0.0), false);
-                conn.class = "Bard".into();
-                conn.current_target = Some(id);
-                conn.active_song = Some(song.name.clone());
-                let mut connections = HashMap::from([(singer, conn)]);
-                let mut enemies = HashMap::from([(id, mob)]);
-                super::super::song_pulse(
-                    &mut renet::RenetServer::new(crate::world::connection_config()),
-                    &[],
-                    &mut connections,
-                    &mut enemies,
-                    singer,
-                    song,
-                    now,
-                    &ground,
-                );
-                let mob = &enemies[&id];
-                assert_eq!(mob.active_cc.is_empty(), evades, "slowed: {evades}");
-                assert_eq!(
-                    mob.threat.get(&singer).is_none_or(|hate| *hate < 1.0),
-                    evades,
-                    "{:?}",
-                    mob.threat
-                );
-                assert!(connections[&singer].active_song.is_some());
             }
         }
 
@@ -856,23 +906,25 @@ mod tests {
             let far_mob_id = add(mob_at(at(31.0), None));
 
             let corpse_id = LOOT_BAG_ID_BASE + 7;
-            let mut corpses = HashMap::new();
-            corpses.insert(
-                corpse_id,
-                Corpse::new(
-                    corpse_id,
+            let far_corpse_id = corpse_id + 1;
+            let corpse_at = |id: u64, x: f32| {
+                let corpse = Corpse::new(
+                    id,
                     friend as i64,
                     friend as i64,
                     "Char2".into(),
                     String::new(),
-                    at(8.0),
+                    at(x),
                     Vec::new(),
                     Coins::ZERO,
                     0,
                     false,
                     Instant::now(),
-                ),
-            );
+                );
+                (id, corpse)
+            };
+            let corpses =
+                HashMap::from([corpse_at(corpse_id, 8.0), corpse_at(far_corpse_id, 31.0)]);
             let groups = GroupManager::new();
             let resolve = |name: &str, target: Option<u64>| {
                 let spell = spells::lookup(name).unwrap_or_else(|| panic!("{name} in spells.toml"));
@@ -948,10 +1000,21 @@ mod tests {
                 resolve("Charm", Some(rival_pet_id)),
                 refused("You cannot charm that.")
             );
-            // CORPSE: the corpse and its owner, who is in the world.
+            // CORPSE: the corpse and its owner, who is in the world. One out
+            // of reach and an id that is none are told alike.
             assert_eq!(
                 resolve("Resurrection (Minor)", Some(corpse_id)),
                 Ok(ResolvedTarget::Corpse(corpse_id, friend))
+            );
+            for id in [far_corpse_id, far_corpse_id + 1] {
+                assert_eq!(
+                    resolve("Resurrection (Minor)", Some(id)),
+                    refused(TARGET_UNREACHABLE)
+                );
+            }
+            assert_eq!(
+                resolve("Resurrection (Minor)", Some(mob_id)),
+                refused("That is not a corpse.")
             );
             // BIND: oneself; a group member only (none here).
             assert_eq!(

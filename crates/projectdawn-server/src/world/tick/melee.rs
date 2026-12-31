@@ -3,9 +3,16 @@
 
 use super::*;
 
-/// A player's own melee envelope, before the tolerance (a mob's is its template's
-/// `melee_range`).
+/// How near a target the client lets a melee swing start
+/// (`autoloads/combat.gd::MELEE_RANGE`, held to this by
+/// `tools/check_constant_lockstep.gd`), and a player's own melee envelope,
+/// before the tolerance (a mob's is its template's `melee_range`).
 const PLAYER_MELEE_REACH: f32 = 3.0;
+
+/// How far past that a swing at a creature still lands: the two have moved a
+/// little by the time it is judged here. No more than that. A creature reaches
+/// 2.2 m, and what a player can strike from beyond that is struck for nothing.
+const SWING_SLACK_M: f32 = 0.3;
 
 /// Whether the weapon at `weapon_path` shoots (a bow); an empty or unknown path
 /// is a melee swing.
@@ -75,9 +82,8 @@ fn spend_arrow(
     }
 }
 
-/// How far past its reach a swing still counts as one that fell short. An
-/// honest client swings at a creature from 3 m, where the server reaches 2.7,
-/// and a target moves off while the swing is on its way.
+/// How far past its reach a swing still counts as one that fell short: a target
+/// moves off while the swing is on its way.
 const FELL_SHORT_M: f32 = 2.0;
 
 /// A swing at an id with nothing in reach by it, whether that is somebody far
@@ -115,13 +121,16 @@ fn swing_at_nothing(
 }
 
 /// How far a swing or a shot reaches: a ranged weapon's own range (it carries
-/// its headroom), else the target's melee envelope with the tolerance. The one
-/// place the reach rule lives for skills, PvP swings and swings at mobs.
+/// its headroom), else the target's melee envelope with the tolerance, and
+/// never less than the client lets a swing start from. (Until 2026-12-31 a
+/// creature was reached at 2.7 m, and an honest swing from between that and
+/// 3 m always missed.) The one place the reach rule lives for skills, PvP
+/// swings and swings at mobs.
 fn attack_reach(ranged: bool, melee_reach: f32) -> f32 {
     if ranged {
         RANGED_ATTACK_RANGE
     } else {
-        melee_reach * ATTACK_RANGE_TOLERANCE
+        (melee_reach * ATTACK_RANGE_TOLERANCE).max(PLAYER_MELEE_REACH + SWING_SLACK_M)
     }
 }
 
@@ -1416,7 +1425,7 @@ pub(super) fn apply_attacks(
                         .filter(|id| visible.contains(id))
                         .collect();
                     if !bag_recipients.is_empty() {
-                        handlers::fan_out_loot_bag_spawn(&mut *server, &bag_recipients, &bag);
+                        show_bag(&mut *server, &bag_recipients, &bag);
                     }
                     loot_bags.insert(bag.id, bag);
                     tracing::info!(

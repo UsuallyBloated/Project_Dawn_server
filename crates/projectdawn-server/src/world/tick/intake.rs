@@ -4,6 +4,7 @@
 
 use super::*;
 use protocol::world::ClientWorldMsg;
+use std::collections::VecDeque;
 
 pub(super) fn drain_messages(world: &mut WorldState, q: &mut Intents, now: Instant) {
     let WorldState {
@@ -39,7 +40,7 @@ pub(super) fn drain_messages(world: &mut WorldState, q: &mut Intents, now: Insta
         // batch and the outcomes are discarded, then `session::drop_panicked`
         // drops the client as a cut connection (the body lingers and is saved
         // at the reap, as for any unclean drop).
-        let msgs = receive_batch(&mut *server, client_id);
+        let msgs = receive_batch(&mut *server, conn, client_id, now);
         let Some(outcomes) = handle_batch(conn, client_id, msgs, |conn, msg| {
             handlers::handle_message(&mut *server, conn, client_id, msg, now)
         }) else {
@@ -52,17 +53,51 @@ pub(super) fn drain_messages(world: &mut WorldState, q: &mut Intents, now: Insta
     }
 }
 
-/// Every message a client has waiting this tick, decoded, in the order the
-/// drain has always taken them (the system channel, then positions).
-pub(super) fn receive_batch(server: &mut RenetServer, client_id: ClientId) -> Vec<ClientWorldMsg> {
+/// The most Moves of one client read in a tick, the newest of those waiting:
+/// most of a second of them, so that nothing pressed in a stutter is lost. A
+/// Move says which way the body is going, and only the last is acted on.
+const MOVES_PER_TICK: usize = 16;
+
+/// What of a client's waiting messages is carried out in this tick, decoded,
+/// in the order the drain has always taken them (the system channel, then
+/// positions).
+///
+/// As many as `budgets::Allowance` has due. The rest stay where they are, in
+/// the network library's keeping, and nothing is lost or out of its place.
+/// The library keeps 64 KiB for each client and disconnects one that sends
+/// past that, so a flood ends with the one who sends it.
+///
+/// Moves come on a channel of their own that loses what it has no room for,
+/// so all of them are taken off it, and nothing else is: a client that puts
+/// anything but a Move there is not the game, and would have found a way
+/// round the limit.
+pub(super) fn receive_batch(
+    server: &mut RenetServer,
+    conn: &mut PerConnection,
+    client_id: ClientId,
+    now: Instant,
+) -> Vec<ClientWorldMsg> {
     let mut msgs = Vec::new();
-    for &channel in &[CHANNEL_SYSTEM, CHANNEL_POSITION] {
-        while let Some(bytes) = server.receive_message(client_id, channel) {
-            if let Some(msg) = handlers::decode_client(&bytes, client_id) {
-                msgs.push(msg);
-            }
-        }
+    for _ in 0..conn.allowance.due(now) {
+        let Some(bytes) = server.receive_message(client_id, CHANNEL_SYSTEM) else {
+            break;
+        };
+        conn.allowance.read_one();
+        msgs.extend(handlers::decode_client(&bytes, client_id));
     }
+    let mut moves = VecDeque::with_capacity(MOVES_PER_TICK);
+    while let Some(bytes) = server.receive_message(client_id, CHANNEL_POSITION) {
+        if moves.len() == MOVES_PER_TICK {
+            moves.pop_front();
+        }
+        moves.push_back(bytes);
+    }
+    msgs.extend(
+        moves
+            .iter()
+            .filter_map(|bytes| handlers::decode_client(bytes, client_id))
+            .filter(|msg| matches!(msg, ClientWorldMsg::Move { .. })),
+    );
     msgs
 }
 
@@ -189,7 +224,11 @@ fn route_outcome(
         ..
     } = q;
     match outcome {
-        Outcome::Disconnect => to_disconnect.push(client_id),
+        Outcome::Disconnect => {
+            if !to_disconnect.contains(&client_id) {
+                to_disconnect.push(client_id);
+            }
+        }
         Outcome::JustEnteredWorld => newly_in_world.push(client_id),
         Outcome::CastStartFanOut {
             spell_name,

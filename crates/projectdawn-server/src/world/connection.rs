@@ -2,6 +2,7 @@
 //! `client_id` (which equals the renet `ConnectToken.client_id` we minted,
 //! which equals the player's `char_id`).
 
+use super::budgets::Allowance;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -603,6 +604,10 @@ pub struct PerConnection {
     pub gm_overflow_row_at: Option<Instant>,
     pub gm_rate_notice_at: Option<Instant>,
 
+    /// How much more of what this client sends may be carried out, and how
+    /// fast (`budgets.rs`).
+    pub allowance: Allowance,
+
     /// Set when the server has sent this connection a Kick (the ban sweep).
     /// The tick drops the transport `KICK_FLUSH_GRACE` later; from there the
     /// character leaves by the ordinary unclean-exit path.
@@ -974,6 +979,7 @@ impl PerConnection {
             gm_cmd_refused: 0,
             gm_overflow_row_at: None,
             gm_rate_notice_at: None,
+            allowance: Allowance::new(now),
             kicked_at: None,
             aoi_cell: (0, 0), // tick/session.rs sets the real cell from aoi::cell_for after construction
             regen_hp_acc: 0.0,

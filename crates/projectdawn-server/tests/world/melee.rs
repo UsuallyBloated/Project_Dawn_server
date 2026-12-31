@@ -1427,10 +1427,48 @@ async fn a_swing_at_an_id_says_nothing_of_who_it_is() {
     }
 }
 
-/// A swing that falls just short is still seen by everybody, as any miss is: an honest client
-/// swings at a creature from 3 m, where the server reaches 2.7, and the others draw the
-/// swinger's blow from the Miss alone. The same for two who may fight each other; and not a word
-/// to somebody without /pvp, however near they stand (the review of 2026-12-30 again).
+/// The client lets a swing start 3 m from its target, and from there it lands. Until
+/// 2026-12-31 the server reached a creature at 2.7 m, and every swing from between the two
+/// was a miss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swing_lands_from_as_far_as_the_client_lets_it_start() {
+    let h = start_both().await;
+    let (session, char_id, _stale) =
+        provision_client(&h.auth_url, "reacher", "Reacher", "Human", "Warrior").await;
+    master_weapon_skill(&h.db_url, char_id, "hand_to_hand").await;
+    let token = gm_world_token(&h.auth_url, &h.db_url, "reacher", &session, char_id).await;
+    let mut c = WorldClient::start(token, &session, char_id).await;
+    c.pump_for(Duration::from_millis(300)).await;
+    let stands = own_position_now(&mut c, char_id).await;
+    let (dummy, at) = spawn_dummy(&mut c, "Reach Dummy", 0, 0.0).await;
+    let away = (at.x - stands.x).hypot(at.z - stands.z);
+    assert!(
+        (2.9..=3.05).contains(&away),
+        "the dummy stands {away} m off"
+    );
+
+    // One in twenty misses by the dice; four in a row do not.
+    let mut landed = false;
+    for _ in 0..4 {
+        c.send_attack(dummy, "", false, DamageType::Physical);
+        let answer = c
+            .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+                matches!(m, ServerWorldMsg::Hit { target, .. } | ServerWorldMsg::Miss { target, .. }
+                    if *target == dummy)
+            })
+            .await;
+        landed = matches!(answer, Some(ServerWorldMsg::Hit { .. }));
+        if landed {
+            break;
+        }
+        c.pump_alive_for(Duration::from_millis(1_800)).await;
+    }
+    assert!(landed, "four swings from {away} m, and none reached it");
+}
+
+/// A swing that falls just short is still seen by everybody, as any miss is: the others draw
+/// the swinger's blow from the Miss alone. The same for two who may fight each other; and not a
+/// word to somebody without /pvp, however near they stand (the review of 2026-12-30 again).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_swing_that_falls_short_is_seen_by_everybody() {
     use crate::vehicles::until_says;
@@ -1447,9 +1485,25 @@ async fn a_swing_that_falls_short_is_seen_by_everybody() {
     let mut a = WorldClient::start(a_token, &a_session, a_char).await;
     a.pump_for(Duration::from_millis(300)).await;
     let (dummy, at) = spawn_dummy(&mut a, "Short Dummy", 0, 0.0).await;
-    let away = at.x.hypot(at.z - 80.0);
+    // It is put down 3 m off, within reach: a step back from it.
+    let (mut seq, start) = (
+        1,
+        Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 80.0,
+        },
+    );
+    let back = Vec3 {
+        x: at.x * -0.45,
+        y: 0.0,
+        z: 80.0 - (at.z - 80.0) * 0.45,
+    };
+    walk_until_within(&mut a, &mut seq, a_char, start, back, 0.4).await;
+    let stands = own_position_now(&mut a, a_char).await;
+    let away = (at.x - stands.x).hypot(at.z - stands.z);
     assert!(
-        (2.7..4.7).contains(&away),
+        (3.4..5.2).contains(&away),
         "the dummy stands a step out of reach: {away}"
     );
 

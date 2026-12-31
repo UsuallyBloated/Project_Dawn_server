@@ -1,11 +1,11 @@
 //! World UDP service — renet 2.0 over Secure-mode netcode.
 //!
-//! Architecture: one `RenetServer` + `NetcodeServerTransport` driven by a
-//! 20 Hz tick task. Per-connection state lives in [`connection::PerConnection`]
-//! inside [`tick::WorldState`]; the tick loop owns it exclusively, so no
-//! locking. Persistence runs inline (every 60 s) — for one player a
-//! ~1 ms SQLite write inside the tick is acceptable; refactor when the
-//! population grows.
+//! Architecture: one `RenetServer` and the socket under it
+//! ([`transport::WorldTransport`]) driven by a 20 Hz tick task.
+//! Per-connection state lives in [`connection::PerConnection`] inside
+//! [`tick::WorldState`]; the tick loop owns it exclusively, so no locking.
+//! Persistence runs inline (every 60 s) — for one player a ~1 ms SQLite
+//! write inside the tick is acceptable; refactor when the population grows.
 //!
 //! Auth handoff: the launcher hits `RequestWorldToken` over the auth WS;
 //! the auth handler validates the session and char ownership, then calls
@@ -16,6 +16,7 @@
 mod active_skills;
 pub mod alignment;
 mod aoi;
+mod budgets;
 mod buffs;
 mod cast_gate;
 mod clock;
@@ -130,6 +131,11 @@ pub const BAN_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 /// generic connection loss). The server drops the connection itself after
 /// this, so a client that ignores the kick gains one second.
 pub const KICK_FLUSH_GRACE: Duration = Duration::from_secs(1);
+/// How long after one login an account's next is looked at. A login is a
+/// handful of reads from the database in the middle of a tick, and one token
+/// lets the same address in again and again until it runs out. Nobody honest
+/// is out, back at the character screen and in again in a quarter of a second.
+pub const LOGINS_APART: Duration = Duration::from_millis(250);
 /// Longest an enemy or pet goes without a Position fan-out while standing
 /// still. Positions fan on change (the entity moved or turned since its last
 /// send); this keepalive covers a dropped unreliable packet and bounds how
@@ -479,9 +485,22 @@ pub fn class_spell_names(class: &str) -> Vec<String> {
     names
 }
 
+/// What the world's socket is asked to hold between two ticks, in bytes: it is
+/// read once a tick, and what does not fit is lost, whoever sent it. The
+/// system's own answer on Linux is some two hundred thousand, which the
+/// ordinary traffic of a full world comes near and a few megabits a second of
+/// anybody's rubbish fills. The kernel gives no more than its
+/// `net.core.rmem_max` allows (docs/deployment_linux.md), so the boot line says
+/// what it gave.
+const WORLD_RECEIVE_BUFFER: usize = 8 * 1024 * 1024;
+
 pub fn bind_world_socket(world_bind: &str) -> std::io::Result<UdpSocket> {
     let socket = UdpSocket::bind(world_bind)?;
     socket.set_nonblocking(true)?;
+    // Less than asked for is no reason not to run.
+    if let Err(e) = socket2::SockRef::from(&socket).set_recv_buffer_size(WORLD_RECEIVE_BUFFER) {
+        tracing::warn!(error = %e, "the world socket keeps the system's receive buffer");
+    }
     Ok(socket)
 }
 
@@ -554,9 +573,12 @@ pub async fn serve(
     let socket = bind_world_socket(&cfg.world_bind)
         .with_context(|| format!("binding world UDP {}", cfg.world_bind))?;
     let local = socket.local_addr()?;
+    // Linux counts its own bookkeeping in and answers with twice what it gave.
+    let receive_buffer = socket2::SockRef::from(&socket).recv_buffer_size();
     tracing::info!(
         bind = %local,
         advertised = %cfg.world_endpoint,
+        receive_buffer_kib = receive_buffer.unwrap_or(0) / 1024,
         "world UDP listening (renet 2.0, Secure)"
     );
     let handle = serve_with_socket_until(cfg, pool, socket, shutdown).await?;

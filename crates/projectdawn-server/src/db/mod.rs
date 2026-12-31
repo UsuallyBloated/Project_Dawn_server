@@ -516,15 +516,25 @@ pub async fn set_account_gm(
     Ok(Some(before))
 }
 
-/// Read an account's ban flag, for the world server's connect-time check. A
+/// Whether an account may come into the world, and as what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountStanding {
+    pub banned: bool,
+    pub gm: bool,
+}
+
+/// Read an account's standing, for the world server's connect-time check. A
 /// missing account reads as banned (fail closed; the caller has just matched
 /// the account to a character, so the row should exist).
-pub async fn account_is_banned(pool: &SqlitePool, account_id: i64) -> AuthResult<bool> {
-    let row = sqlx::query("SELECT is_banned FROM accounts WHERE id = ?1")
+pub async fn account_standing(pool: &SqlitePool, account_id: i64) -> AuthResult<AccountStanding> {
+    let row = sqlx::query("SELECT is_banned, is_gm FROM accounts WHERE id = ?1")
         .bind(account_id)
         .fetch_optional(pool)
         .await?;
-    Ok(row.map(|r| r.get::<bool, _>("is_banned")).unwrap_or(true))
+    Ok(AccountStanding {
+        banned: row.as_ref().is_none_or(|r| r.get("is_banned")),
+        gm: row.as_ref().is_some_and(|r| r.get("is_gm")),
+    })
 }
 
 /// Every banned account id, for the world loop's ban sweep (which removes a
@@ -2316,7 +2326,8 @@ mod ban_tests {
             Some("corpse camping"),
             "the outcome reports what is stored"
         );
-        assert!(account_is_banned(&pool, 1).await.expect("read flag"));
+        let standing = account_standing(&pool, 1).await.expect("read flags");
+        assert!(standing.banned && !standing.gm);
         assert_eq!(
             banned_account_ids(&pool).await.expect("sweep query"),
             vec![1],
@@ -2357,7 +2368,11 @@ mod ban_tests {
                 .await
                 .expect("read reason");
         assert_eq!(reason, None, "an unban clears the reason");
-        assert!(!account_is_banned(&pool, 1).await.expect("read flag"));
+        let standing = account_standing(&pool, 1).await.expect("read flags");
+        assert!(!standing.banned && !standing.gm);
+        set_account_gm(&pool, "griefer", true).await.expect("gm");
+        let standing = account_standing(&pool, 1).await.expect("read flags");
+        assert!(!standing.banned && standing.gm);
         assert!(
             banned_account_ids(&pool)
                 .await
@@ -2365,8 +2380,9 @@ mod ban_tests {
                 .is_empty(),
             "an unban takes the account out of the sweep"
         );
+        let nobody = account_standing(&pool, 999).await.expect("read flags");
         assert!(
-            account_is_banned(&pool, 999).await.expect("read flag"),
+            nobody.banned && !nobody.gm,
             "an unknown account fails closed"
         );
     }

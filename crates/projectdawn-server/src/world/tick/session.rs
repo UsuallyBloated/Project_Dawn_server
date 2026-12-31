@@ -310,17 +310,15 @@ pub(super) fn client_id_to_char(client_id: ClientId) -> i64 {
     client_id as i64
 }
 
-pub(super) fn parse_account_id_from_user_data(user_data: Option<[u8; 256]>) -> i64 {
-    let Some(data) = user_data else { return 0 };
+pub(super) fn parse_account_id_from_user_data(user_data: [u8; 256]) -> i64 {
     let mut buf = [0u8; 8];
-    buf.copy_from_slice(&data[..8]);
+    buf.copy_from_slice(&user_data[..8]);
     i64::from_le_bytes(buf)
 }
 
 /// Per-account GM flag, packed at `user_data[8]` by `mint_connect_token`.
-/// Absent user_data (shouldn't happen for a Secure token) reads as non-GM.
-pub(super) fn parse_is_gm_from_user_data(user_data: Option<[u8; 256]>) -> bool {
-    user_data.map(|d| d[8] != 0).unwrap_or(false)
+pub(super) fn parse_is_gm_from_user_data(user_data: [u8; 256]) -> bool {
+    user_data[8] != 0
 }
 
 pub(super) async fn handle_transport_events(
@@ -335,6 +333,7 @@ pub(super) async fn handle_transport_events(
         server,
         connections,
         turned_away,
+        logins,
         aoi,
         pending_saves,
         enemies,
@@ -348,9 +347,19 @@ pub(super) async fn handle_transport_events(
     while let Some(event) = server.get_event() {
         match event {
             ServerEvent::ClientConnected { client_id } => {
-                let user_data = transport.user_data(client_id);
+                // Come and gone in one tick: there is nobody to load.
+                let Some(user_data) = transport.user_data(client_id) else {
+                    tracing::debug!(%client_id, "a login was gone again before it was seen");
+                    continue;
+                };
                 let account_id = parse_account_id_from_user_data(user_data);
-                let is_gm = parse_is_gm_from_user_data(user_data);
+                logins.retain(|_, t| now.duration_since(*t) < LOGINS_APART);
+                if logins.contains_key(&account_id) {
+                    tracing::debug!(%client_id, account_id, "logins too close together");
+                    server.disconnect(client_id);
+                    continue;
+                }
+                logins.insert(account_id, now);
                 // The renet ClientId equals the ConnectToken's `client_id`,
                 // which the auth handler set to `char_id`.
                 let char_id = client_id_to_char(client_id);
@@ -463,15 +472,23 @@ pub(super) async fn handle_transport_events(
                         // minted just BEFORE the ban is still valid for its
                         // short life; this is what stops it at the door.
                         // Fails closed: if the flag cannot be read, refuse.
-                        let banned = match db::account_is_banned(pool, account_id).await {
-                            Ok(banned) => banned,
+                        let standing = match db::account_standing(pool, account_id).await {
+                            Ok(standing) => standing,
                             Err(e) => {
                                 tracing::error!(account_id, char_id, error = %e,
-                                    "could not read the ban flag at connect — refusing");
-                                true
+                                    "could not read the account's standing at connect — refusing");
+                                db::AccountStanding {
+                                    banned: true,
+                                    gm: false,
+                                }
                             }
                         };
-                        if banned {
+                        // A GM by the token AND by the database. The token's
+                        // word alone outlives the right: the handshake carries
+                        // it, and an answer recorded while the account was a GM
+                        // is taken for as long as the server runs.
+                        let is_gm = parse_is_gm_from_user_data(user_data) && standing.gm;
+                        if standing.banned {
                             tracing::info!(
                                 account_id,
                                 char_id,
@@ -573,8 +590,7 @@ pub(super) async fn handle_transport_events(
                         // stat bonuses before the EnterWorld snapshot
                         // fans the resource update.
                         if let Some(conn) = connections.get_mut(&client_id) {
-                            // Stamp the GM flag from the signed token
-                            // (from_spawn only sees the character spawn).
+                            // from_spawn only sees the character.
                             conn.is_gm = is_gm;
                             if is_gm {
                                 tracing::info!(account_id, char_id, "GM account connected");
@@ -691,7 +707,7 @@ pub(super) async fn handle_transport_events(
                 // not in `connections`. Outcome is ignored; we're already
                 // disconnecting.
                 if let Some(conn) = connections.get_mut(&client_id) {
-                    let msgs = intake::receive_batch(&mut *server, client_id);
+                    let msgs = intake::receive_batch(&mut *server, conn, client_id, now);
                     // A panic puts the connection back as it was before
                     // these messages, which also leaves it unclean: it
                     // lingers below like any cut connection.
@@ -1008,14 +1024,10 @@ mod tests {
         let mut ud = [0u8; 256];
         ud[..8].copy_from_slice(&12345i64.to_le_bytes());
         ud[8] = 1;
-        assert_eq!(parse_account_id_from_user_data(Some(ud)), 12345);
-        assert!(parse_is_gm_from_user_data(Some(ud)));
+        assert_eq!(parse_account_id_from_user_data(ud), 12345);
+        assert!(parse_is_gm_from_user_data(ud));
         ud[8] = 0;
-        assert!(!parse_is_gm_from_user_data(Some(ud)));
-        // A Secure token always carries user_data, but be defensive: absent
-        // reads as account 0 / non-GM (never accidentally-GM).
-        assert_eq!(parse_account_id_from_user_data(None), 0);
-        assert!(!parse_is_gm_from_user_data(None));
+        assert!(!parse_is_gm_from_user_data(ud));
     }
 
     /// A pulled cable is no healing either: the link that drops takes the

@@ -364,7 +364,7 @@ pub(super) fn kill_enemy(
             .filter(|id| visible.contains(id))
             .collect();
         if !bag_recipients.is_empty() {
-            handlers::fan_out_loot_bag_spawn(server, &bag_recipients, &bag);
+            show_bag(server, &bag_recipients, &bag);
         }
         loot_bags.insert(bag.id, bag);
         tracing::info!(mob = %mob_name, bag_id, "loot bag spawned ({source})");

@@ -100,21 +100,6 @@ const UNRELIABLE_SLICE: u8 = 3;
 /// What a slice holds, all but the last.
 const SLICE: [u8; 1200] = [0; 1200];
 
-/// Someone who plays on while another client does its worst: in the world and
-/// answered.
-async fn still_answered(h: &Harness, c: &mut WorldClient, after: &str) {
-    let ended = h.world.as_ref().expect("the world").is_finished();
-    assert!(!ended, "the world ended after {after}");
-    c.send_say("still here");
-    c.send_consider(Some("nobody_of_that_name"), None);
-    let answer = c
-        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
-            matches!(m, ServerWorldMsg::ChatMessage { .. })
-        })
-        .await;
-    assert!(answer.is_some(), "no answer from the world after {after}");
-}
-
 /// A slice that says it is the sixth of two reached past the end of a list
 /// inside the network library: one packet from one modified client, and the
 /// world was gone for everybody. Now its sender goes and nobody else notices.
@@ -179,8 +164,7 @@ async fn a_datagram_too_short_for_its_own_seal_ends_nobodys_game() {
 #[tokio::test]
 async fn a_refused_login_that_will_not_leave_is_put_out() {
     let h = start_both().await;
-    let (_, _, token) =
-        provision_client(&h.auth_url, "stayer", "Stayer", "Human", "Warrior").await;
+    let (_, _, token) = provision_client(&h.auth_url, "stayer", "Stayer", "Human", "Warrior").await;
     let pool = db::open(&h.db_url).await.expect("open pool");
     db::set_account_banned(&pool, "stayer", true, Some("test ban"))
         .await
@@ -219,9 +203,7 @@ async fn a_refused_relogin_does_nothing_with_the_body_it_left() {
         provision_client(&h.auth_url, "witness", "Witness", "Human", "Warrior").await;
     let mut witness = WorldClient::start(w_token, &w_session, w_char).await;
 
-    let said = |text: &'static str| {
-        move |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::ChatMessage { text: t, .. } if t == text)
-    };
+    let said = |text: &'static str| move |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::ChatMessage { text: t, .. } if t == text);
     // They stand together, and the witness hears it.
     cut.send_say("before");
     tick_one(&mut cut.client, &mut cut.transport);
@@ -257,14 +239,19 @@ async fn a_refused_relogin_does_nothing_with_the_body_it_left() {
         tick_one(&mut back.client, &mut back.transport);
         next_tick().await;
     }
-    assert!(back.client.is_disconnected(), "and the refused login is put out");
+    assert!(
+        back.client.is_disconnected(),
+        "and the refused login is put out"
+    );
 
     // The body is still there for its half minute: its player's coming and
     // going took nothing from the clock and gave nothing to it.
     let gone = witness
-        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(1), |m| {
-            matches!(m, ServerWorldMsg::EntityDespawn { id } if *id == char_id as u64)
-        })
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(1),
+            |m| matches!(m, ServerWorldMsg::EntityDespawn { id } if *id == char_id as u64),
+        )
         .await;
     assert!(gone.is_none(), "the body lingers yet");
 }

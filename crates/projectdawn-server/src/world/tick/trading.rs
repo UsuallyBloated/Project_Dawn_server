@@ -19,9 +19,9 @@ pub(super) fn trade_side_payload(
     (slots, side.coins)
 }
 
-/// Fan BOTH parties the full state of BOTH sides plus the accept flags —
-/// after any edit. Full-state per update, not deltas: a tiny payload with
-/// no desync class.
+/// Fan BOTH parties the full state of BOTH sides plus the accept flags, once
+/// in a tick with any edit. Full-state per update, not deltas: a small payload
+/// with no desync class.
 pub(super) fn fan_trade_state(
     server: &mut RenetServer,
     session: &crate::world::trade::TradeSession,
@@ -69,7 +69,7 @@ pub(super) fn trade_locked(
     false
 }
 
-pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents, _now: Instant) {
+pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents, now: Instant) {
     let WorldState {
         pool,
         server,
@@ -84,6 +84,8 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
     //       is ONE db transaction spanning both characters. Refusals
     //       answer in chat except arms only a forged client can reach.
     if !trade_intents.is_empty() {
+        // Whose trade has changed: both sides are shown it once, below.
+        let mut changed_for: Vec<ClientId> = Vec::new();
         for intent in trade_intents.drain(..) {
             match intent {
                 TradeI::Request { requester, target } => {
@@ -248,23 +250,16 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                             item_path: path,
                             count: offer_count,
                         },
+                        now,
                     ) {
-                        Ok(()) => {
-                            if let Some(session) = trade_manager.session_of(cid) {
-                                fan_trade_state(&mut *server, session);
-                            }
-                        }
+                        Ok(()) => changed_for.push(cid),
                         Err(e) => handlers::send_refusal(&mut *server, cid, &e.to_string()),
                     }
                 }
                 TradeI::RetrieveItem { owner, window_slot } => {
                     let cid = owner as ClientId;
-                    match trade_manager.retrieve_item(cid, window_slot as usize) {
-                        Ok(()) => {
-                            if let Some(session) = trade_manager.session_of(cid) {
-                                fan_trade_state(&mut *server, session);
-                            }
-                        }
+                    match trade_manager.retrieve_item(cid, window_slot as usize, now) {
+                        Ok(()) => changed_for.push(cid),
                         Err(e) => handlers::send_refusal(&mut *server, cid, &e.to_string()),
                     }
                 }
@@ -291,20 +286,14 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                         .unwrap_or(false);
                     if !covered {
                         handlers::send_refusal(&mut *server, cid, "You don't have that much coin.");
-                        // Re-fan the APPLIED state so the client's coin
+                        // Show the APPLIED state again so the client's coin
                         // fields snap back to what the server holds
                         // instead of displaying the refused amount.
-                        if let Some(session) = trade_manager.session_of(cid) {
-                            fan_trade_state(&mut *server, session);
-                        }
+                        changed_for.push(cid);
                         continue;
                     }
-                    match trade_manager.offer_coins(cid, amount) {
-                        Ok(()) => {
-                            if let Some(session) = trade_manager.session_of(cid) {
-                                fan_trade_state(&mut *server, session);
-                            }
-                        }
+                    match trade_manager.offer_coins(cid, amount, now) {
+                        Ok(()) => changed_for.push(cid),
                         Err(e) => handlers::send_refusal(&mut *server, cid, &e.to_string()),
                     }
                 }
@@ -318,7 +307,7 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                 }
                 TradeI::Accept { owner } => {
                     let cid = owner as ClientId;
-                    let both = match trade_manager.accept(cid) {
+                    let both = match trade_manager.accept(cid, now) {
                         Err(e) => {
                             handlers::send_refusal(&mut *server, cid, &e.to_string());
                             continue;
@@ -326,9 +315,7 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                         Ok(b) => b,
                     };
                     if !both {
-                        if let Some(session) = trade_manager.session_of(cid) {
-                            fan_trade_state(&mut *server, session);
-                        }
+                        changed_for.push(cid);
                         continue;
                     }
                     // ── COMMIT. Everything below runs inside this tick,
@@ -385,9 +372,7 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                                 "The coin offer is no longer covered.",
                             );
                         }
-                        if let Some(s) = trade_manager.session_of(acid) {
-                            fan_trade_state(&mut *server, s);
-                        }
+                        changed_for.push(acid);
                         continue;
                     }
                     // Snapshot verification: every offered slot must still
@@ -429,7 +414,7 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                         for (owner, slots) in [(acid, &a_changed), (bcid, &b_changed)] {
                             for &i in slots {
                                 // An empty window slot just reports empty.
-                                let _ = trade_manager.retrieve_item(owner, i);
+                                let _ = trade_manager.retrieve_item(owner, i, now);
                             }
                         }
                         trade_manager.clear_accepts_of(acid);
@@ -443,9 +428,7 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                             };
                             handlers::send_refusal(&mut *server, c, text);
                         }
-                        if let Some(s) = trade_manager.session_of(acid) {
-                            fan_trade_state(&mut *server, s);
-                        }
+                        changed_for.push(acid);
                         continue;
                     }
                     // Resolve every offered reference to (loc, slot,
@@ -506,9 +489,7 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                             };
                             handlers::send_refusal(&mut *server, c, text);
                         }
-                        if let Some(s) = trade_manager.session_of(acid) {
-                            fan_trade_state(&mut *server, s);
-                        }
+                        changed_for.push(acid);
                         continue;
                     }
                     // Flush both traders' other dirty stores FIRST.
@@ -720,6 +701,19 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                         "trade committed"
                     );
                 }
+            }
+        }
+        // One picture of a trade that changed, however many edits it took. It
+        // is both offers whole, and until 2026-12-31 it went out for every
+        // edit: a hundred and sixty in one packet cut the other side off.
+        let mut shown: Vec<ClientId> = Vec::new();
+        for cid in changed_for {
+            let Some(session) = trade_manager.session_of(cid) else {
+                continue;
+            };
+            if !shown.contains(&session.a.cid) {
+                shown.push(session.a.cid);
+                fan_trade_state(&mut *server, session);
             }
         }
     }

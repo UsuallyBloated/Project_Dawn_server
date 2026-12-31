@@ -215,8 +215,9 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
     }
 
     // 4hbb. PD_W0014 — leader sets the group's loot distribution
-    //       mode. Validate the sender is the leader, set the mode,
-    //       and re-fan the roster so every member sees it.
+    //       mode. Validate the sender is the leader and set the mode;
+    //       every member sees it with the tick's roster
+    //       (`refan_stale_rosters`), if it is another than it was.
     for intent in group_loot_mode_intents.drain(..) {
         let leader_cid = intent.leader as ClientId;
         let gid = match group_manager.group_of(leader_cid) {
@@ -225,7 +226,10 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
         };
         let mode = groups::LootMode::from_u8(intent.mode);
         if let Some(g) = group_manager.groups.get_mut(&gid) {
-            g.loot_mode = mode;
+            if g.loot_mode != mode {
+                g.loot_mode = mode;
+                mark_roster_stale(connections, leader_cid);
+            }
         }
         handlers::send_system_line(
             &mut *server,
@@ -238,7 +242,6 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
             mode = intent.mode,
             "group loot mode set"
         );
-        handlers::fan_current_roster(&mut *server, connections, group_manager, gid);
     }
 
     // 4hbb-bis. PD_W0014 — a player toggled /autosplit. Fan a one-line
@@ -276,10 +279,13 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
     }
 
     // 4hbc. PD_W0014 — leader hands leadership to a member. Validate
-    //       (current leader → existing member) and re-fan the roster
-    //       so both old and new leader see the change. Fixes the
+    //       (current leader → existing member); both old and new leader
+    //       see the change with the tick's roster. Fixes the
     //       launcher-mode gap where pass-leadership was local-only.
     for intent in group_pass_leadership_intents.drain(..) {
+        if intent.leader == intent.new_leader {
+            continue; // forged: the game offers it for the others only
+        }
         if let Some(gid) =
             group_manager.pass_leadership(intent.leader as ClientId, intent.new_leader as ClientId)
         {
@@ -289,16 +295,26 @@ pub(super) fn apply_group_intents(world: &mut WorldState, q: &mut Intents, _now:
                 gid,
                 "group leadership passed"
             );
-            handlers::fan_current_roster(&mut *server, connections, group_manager, gid);
+            mark_roster_stale(connections, intent.leader as ClientId);
         }
     }
 }
 
-/// Re-send the roster of every group with a member whose level moved this
-/// tick (`PerConnection::group_roster_stale`, set by `progression::award_xp`),
-/// so group-mates see a level-up, or a death's de-level, at once (PD_W0031).
-/// One roster per group however many of its members moved.
-pub(super) fn refan_rosters_on_level_change(world: &mut WorldState) {
+/// Has the roster of `member`'s group sent to it again this tick.
+fn mark_roster_stale(connections: &mut HashMap<ClientId, PerConnection>, member: ClientId) {
+    if let Some(conn) = connections.get_mut(&member) {
+        conn.group_roster_stale = true;
+    }
+}
+
+/// Re-send the roster of every group with a member whose roster went stale
+/// this tick (`PerConnection::group_roster_stale`): a level moved
+/// (`progression::award_xp`), so group-mates see a level-up, or a death's
+/// de-level, at once (PD_W0031); or the leader changed the loot mode or passed
+/// the lead on. One roster per group however often any of it happened: a
+/// leader who set the mode a few hundred times in one packet cut the whole
+/// group off (until 2026-12-31).
+pub(super) fn refan_stale_rosters(world: &mut WorldState) {
     let WorldState {
         server,
         connections,

@@ -18,6 +18,7 @@ mod doors;
 mod durability;
 mod falls;
 mod flight;
+mod floods;
 mod groups_and_quests;
 mod height;
 mod hunger;

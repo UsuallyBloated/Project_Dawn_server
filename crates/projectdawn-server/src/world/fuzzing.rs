@@ -3012,7 +3012,10 @@ mod tests {
             && total.packets > 8_000
             && total.heard > 5_000
             && total.dropped > 2_000;
-        assert!(enough, "the runs did not go where the rules bite: {total:?}");
+        assert!(
+            enough,
+            "the runs did not go where the rules bite: {total:?}"
+        );
     }
 
     /// The bank soak: four thousand random sittings at the banker through the

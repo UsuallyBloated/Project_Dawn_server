@@ -28,6 +28,9 @@ publish = false
 arbitrary = { version = "1.5.0", features = ["derive"] }
 # Property tests (dev-dependency only; never in a shipped binary).
 proptest = "1"
+# To write a login's handshake by hand in the wire tests (dev-dependency only).
+# The version renetcode brings.
+chacha20poly1305 = "0.10"
 
 # Async runtime
 tokio = { version = "1.41.1", features = ["full"] }
@@ -43,6 +46,8 @@ bincode = { version = "2.0.1", features = ["serde"] }
 renet         = "=2.0.0"
 renet_netcode = "=2.0.0"
 renetcode     = "=2.0.0"
+# To ask the system for a receive buffer (std cannot). The version tokio brings.
+socket2       = "0.6"
 
 # Database
 sqlx = { version = "0.8.2", features = [

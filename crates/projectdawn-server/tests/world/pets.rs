@@ -1140,6 +1140,68 @@ async fn a_pet_and_a_consider_reach_no_further_than_their_owner_sees() {
     );
 }
 
+/// A pet sent at a player stops when either of the two turns /pvp off. What it could be sent
+/// at was asked when the order was given and never again: until 2026-12-31 it went on until its
+/// target was dead, who could not strike back, and found them again when they logged in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pet_leaves_a_player_alone_when_either_side_turns_pvp_off() {
+    use crate::vehicles::until_says;
+    let h = start_both().await;
+    let (o_session, owner_id, o_token) =
+        provision_client(&h.auth_url, "sender", "Sender", "Human", "Beast Master").await;
+    let (p_session, prey_id, p_token) =
+        provision_client(&h.auth_url, "prey", "Preyed", "Human", "Warrior").await;
+    // Enough of it to be bitten for a while.
+    set_char_level(&h.db_url, prey_id, 30).await;
+    set_char_pos(&h.db_url, owner_id, 0.0, 80.0).await;
+    set_char_pos(&h.db_url, prey_id, 4.0, 80.0).await;
+    let mut prey = WorldClient::start(p_token, &p_session, prey_id).await;
+    let mut owner = WorldClient::start(o_token, &o_session, owner_id).await;
+    let warder = owner
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(5),
+            |m| matches!(m, ServerWorldMsg::PetSpawn { owner, .. } if *owner == owner_id as u64),
+        )
+        .await;
+    let Some(ServerWorldMsg::PetSpawn { id: warder, .. }) = warder else {
+        panic!("a Beast Master has a warder: {warder:?}");
+    };
+    let bitten = |m: &ServerWorldMsg| {
+        matches!(m, ServerWorldMsg::Hit { attacker, target, .. }
+            | ServerWorldMsg::Miss { attacker, target }
+            if *attacker == warder && *target == prey_id as u64)
+    };
+    for off_first in ["the prey", "the owner"] {
+        for c in [&mut owner, &mut prey] {
+            c.send_pvp_toggle(true);
+            until_says(c, "PvP override: on").await;
+        }
+        owner.send_pet_command(protocol::world::pet_command::ATTACK, Some(prey_id as u64));
+        let bite = wait_on_a_pumping_b(&mut prey, &mut owner, Duration::from_secs(8), bitten).await;
+        assert!(bite.is_some(), "the warder goes at the prey");
+
+        let c = if off_first == "the prey" {
+            &mut prey
+        } else {
+            &mut owner
+        };
+        c.send_pvp_toggle(false);
+        until_says(c, "PvP override: off").await;
+        // A warder strikes every two seconds or so: three times that, and none.
+        let still =
+            wait_on_a_pumping_b(&mut prey, &mut owner, Duration::from_secs(6), bitten).await;
+        assert!(
+            still.is_none(),
+            "{off_first} turned it off, and was bitten: {still:?}"
+        );
+        for c in [&mut owner, &mut prey] {
+            c.send_pvp_toggle(false);
+            until_says(c, "PvP override: off").await;
+        }
+    }
+}
+
 /// A relog is no healing for a warder. Nothing but a spell heals a pet, and every login
 /// brought a whole one at once: a quit and a login healed a hurt warder for nothing and
 /// skipped the fifteen seconds a dead one is away (found 2026-12-24 by the readers of the
@@ -1647,7 +1709,7 @@ async fn a_pet_stays_with_its_owner_after_gate() {
         ServerWorldMsg::EnemySpawn { id, pos, .. } => (id, pos),
         _ => unreachable!(),
     };
-    // Bare-handed reach is 2.7 m and the dummy lands 3 m off: step in, on
+    // Bare hands reach 3.3 m and the dummy lands 3 m off: step in, on
     // the server's word for where the owner stands. A wall-clock walk
     // (`walk_dir`, 1.5 m asked) ran the owner 2.25 m PAST the dummy with
     // one tick of reach to spare, and a stretched sleep under the full

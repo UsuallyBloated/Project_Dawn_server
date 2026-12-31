@@ -107,6 +107,9 @@ pub(super) struct WorldState {
     /// dropped link), so nothing it sends is read and nothing about its going
     /// touches that body.
     pub(super) turned_away: HashMap<ClientId, Instant>,
+    /// When each account last came to the world's door, for as long as it may
+    /// not come again (`world::LOGINS_APART`).
+    pub(super) logins: HashMap<i64, Instant>,
     pub(super) aoi: AoiGrid,
     pub(super) last_checkpoint: Instant,
     pub(super) pending_saves: Vec<PendingSave>,

@@ -16,6 +16,7 @@
 use protocol::world::{CoinAmount, Coins};
 use renet::ClientId;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// Window slots per side (decided 2026-09-19).
 pub const TRADE_SLOTS: usize = 8;
@@ -23,6 +24,16 @@ pub const TRADE_SLOTS: usize = 8;
 /// user flags 10 m as far — tuning candidate after the first playtest,
 /// probably downward toward the 6 m UI-interact feel).
 pub const TRADE_RANGE: f32 = 10.0;
+/// How long what one side offers must have stood as it is before the other
+/// side's accept counts.
+///
+/// Every edit clears both accepts, but an accept says nothing of what its
+/// sender was looking at. One pressed while the goods lay there, and landing a
+/// moment after they were taken back, closed the trade on nothing; a modified
+/// client could try for that moment as often as it liked, and see it come up
+/// (found 2026-12-31). A second is longer than a message takes there and back,
+/// and leaves the other player most of it to look.
+pub const STANDS_STILL: Duration = Duration::from_secs(1);
 
 /// One offered stack: a reference into the OWNER's inventory plus a
 /// snapshot of what was there at offer time. The partner is shown the
@@ -45,6 +56,8 @@ pub struct TradeSide {
     pub offers: [Option<Offer>; TRADE_SLOTS],
     pub coins: Coins,
     pub accepted: bool,
+    /// When what this side offers last changed (`STANDS_STILL`).
+    pub changed: Option<Instant>,
 }
 
 impl TradeSide {
@@ -54,6 +67,7 @@ impl TradeSide {
             offers: Default::default(),
             coins: Coins::ZERO,
             accepted: false,
+            changed: None,
         }
     }
 
@@ -105,6 +119,8 @@ pub enum TradeError {
     AlreadyOffered,
     #[error("you are already trading")]
     AlreadyTrading,
+    #[error("what they offer has just changed. Look at it again before you accept")]
+    JustChanged,
     #[error("no such trade slot")]
     NoSuchSlot,
     #[error("you are not trading")]
@@ -179,6 +195,7 @@ impl TradeManager {
         cid: ClientId,
         window_slot: usize,
         offer: Offer,
+        now: Instant,
     ) -> Result<(), TradeError> {
         let session = self
             .sessions
@@ -198,11 +215,17 @@ impl TradeManager {
             return Err(TradeError::SlotTaken);
         }
         side.offers[window_slot] = Some(offer);
+        side.changed = Some(now);
         session.clear_accepts();
         Ok(())
     }
 
-    pub fn retrieve_item(&mut self, cid: ClientId, window_slot: usize) -> Result<(), TradeError> {
+    pub fn retrieve_item(
+        &mut self,
+        cid: ClientId,
+        window_slot: usize,
+        now: Instant,
+    ) -> Result<(), TradeError> {
         let session = self
             .sessions
             .get_mut(self.by_cid.get(&cid).ok_or(TradeError::NotTrading)?)
@@ -214,6 +237,7 @@ impl TradeManager {
         if side.offers[window_slot].take().is_none() {
             return Err(TradeError::SlotEmpty);
         }
+        side.changed = Some(now);
         session.clear_accepts();
         Ok(())
     }
@@ -221,24 +245,42 @@ impl TradeManager {
     /// Absolute per-tier coin offer (wallet validation happens in tick/trading.rs,
     /// at offer time AND again at commit). A `CoinAmount`, so an offer can never
     /// hold a negative tier.
-    pub fn offer_coins(&mut self, cid: ClientId, coins: CoinAmount) -> Result<(), TradeError> {
+    pub fn offer_coins(
+        &mut self,
+        cid: ClientId,
+        coins: CoinAmount,
+        now: Instant,
+    ) -> Result<(), TradeError> {
         let session = self
             .sessions
             .get_mut(self.by_cid.get(&cid).ok_or(TradeError::NotTrading)?)
             .ok_or(TradeError::NotTrading)?;
         let side = session.side_of_mut(cid).ok_or(TradeError::NotTrading)?;
         side.coins = coins.get();
+        side.changed = Some(now);
         session.clear_accepts();
         Ok(())
     }
 
     /// Press Trade. Returns `true` when BOTH sides now stand accepted —
-    /// the caller runs the commit in the same tick.
-    pub fn accept(&mut self, cid: ClientId) -> Result<bool, TradeError> {
+    /// the caller runs the commit in the same tick. Refused while what the
+    /// other side offers is newer than `STANDS_STILL`.
+    pub fn accept(&mut self, cid: ClientId, now: Instant) -> Result<bool, TradeError> {
         let session = self
             .sessions
             .get_mut(self.by_cid.get(&cid).ok_or(TradeError::NotTrading)?)
             .ok_or(TradeError::NotTrading)?;
+        let theirs = if session.a.cid == cid {
+            &session.b
+        } else {
+            &session.a
+        };
+        if theirs
+            .changed
+            .is_some_and(|t| now.saturating_duration_since(t) < STANDS_STILL)
+        {
+            return Err(TradeError::JustChanged);
+        }
         session
             .side_of_mut(cid)
             .ok_or(TradeError::NotTrading)?
@@ -327,9 +369,14 @@ mod tests {
         // The anti-bait-and-switch law, on all three edit paths.
         let mut tm = TradeManager::new();
         tm.open(1, 2).unwrap();
+        let edited = Instant::now();
+        let seen = edited + STANDS_STILL;
         let both_accepted_then = |tm: &mut TradeManager| {
-            tm.accept(1).unwrap();
-            assert!(tm.accept(2).unwrap(), "both stand accepted before the edit");
+            tm.accept(1, seen).unwrap();
+            assert!(
+                tm.accept(2, seen).unwrap(),
+                "both stand accepted before the edit"
+            );
         };
         let assert_cleared = |tm: &TradeManager, edit: &str| {
             let s = tm.session_of(1).unwrap();
@@ -339,7 +386,7 @@ mod tests {
             );
         };
         both_accepted_then(&mut tm);
-        tm.offer_item(1, 0, offer("base", 0, 1)).unwrap();
+        tm.offer_item(1, 0, offer("base", 0, 1), edited).unwrap();
         assert_cleared(&tm, "offer_item");
         both_accepted_then(&mut tm);
         tm.offer_coins(
@@ -351,11 +398,12 @@ mod tests {
                 copper: 0,
             })
             .unwrap(),
+            edited,
         )
         .unwrap();
         assert_cleared(&tm, "offer_coins");
         both_accepted_then(&mut tm);
-        tm.retrieve_item(1, 0).unwrap();
+        tm.retrieve_item(1, 0, edited).unwrap();
         assert_cleared(&tm, "retrieve_item");
     }
 
@@ -363,9 +411,11 @@ mod tests {
     fn same_inventory_slot_cannot_be_offered_twice() {
         let mut tm = TradeManager::new();
         tm.open(1, 2).unwrap();
-        tm.offer_item(1, 0, offer("base", 3, 5)).unwrap();
+        tm.offer_item(1, 0, offer("base", 3, 5), Instant::now())
+            .unwrap();
         assert_eq!(
-            tm.offer_item(1, 1, offer("base", 3, 5)).unwrap_err(),
+            tm.offer_item(1, 1, offer("base", 3, 5), Instant::now())
+                .unwrap_err(),
             TradeError::AlreadyOffered
         );
     }
@@ -374,13 +424,15 @@ mod tests {
     fn locks_are_derived_from_offers_and_die_with_the_session() {
         let mut tm = TradeManager::new();
         tm.open(1, 2).unwrap();
-        tm.offer_item(1, 0, offer("bag_2", 4, 2)).unwrap();
+        tm.offer_item(1, 0, offer("bag_2", 4, 2), Instant::now())
+            .unwrap();
         assert!(tm.is_locked(1, "bag_2", 4));
         assert!(!tm.is_locked(1, "bag_2", 5));
         assert!(!tm.is_locked(2, "bag_2", 4), "locks are per-owner");
-        tm.retrieve_item(1, 0).unwrap();
+        tm.retrieve_item(1, 0, Instant::now()).unwrap();
         assert!(!tm.is_locked(1, "bag_2", 4), "retrieve unlocks");
-        tm.offer_item(1, 0, offer("bag_2", 4, 2)).unwrap();
+        tm.offer_item(1, 0, offer("bag_2", 4, 2), Instant::now())
+            .unwrap();
         let closed = tm.close(2).expect("close by either party");
         assert!(
             (closed.a.cid == 1 && closed.b.cid == 2) || (closed.a.cid == 2 && closed.b.cid == 1),
@@ -398,7 +450,8 @@ mod tests {
         let mut tm = TradeManager::new();
         tm.open(1, 2).unwrap();
         // An item inside the bag at base 2: the bag itself may not move.
-        tm.offer_item(1, 0, offer("bag_2", 0, 1)).unwrap();
+        tm.offer_item(1, 0, offer("bag_2", 0, 1), Instant::now())
+            .unwrap();
         assert!(tm.is_locked(1, "base", 2), "the parent bag is locked");
         assert!(!tm.is_locked(1, "base", 3), "other base slots are free");
         assert!(
@@ -406,7 +459,8 @@ mod tests {
             "the bag's other slots are free"
         );
         // An empty bag at base 5: nothing may be put into it.
-        tm.offer_item(1, 1, offer("base", 5, 1)).unwrap();
+        tm.offer_item(1, 1, offer("base", 5, 1), Instant::now())
+            .unwrap();
         assert!(
             tm.is_locked(1, "bag_5", 0),
             "an offered bag's slots are locked"
@@ -420,10 +474,56 @@ mod tests {
     fn both_accepts_signal_commit_exactly_once() {
         let mut tm = TradeManager::new();
         tm.open(1, 2).unwrap();
-        assert!(!tm.accept(1).unwrap(), "one accept is not a commit");
+        let now = Instant::now();
+        assert!(!tm.accept(1, now).unwrap(), "one accept is not a commit");
         assert!(
-            tm.accept(2).unwrap(),
+            tm.accept(2, now).unwrap(),
             "the second accept completes the pair"
         );
+    }
+
+    /// The goods taken back in the moment before the other side's accept
+    /// lands: it was pressed on what lay there before, and it does not count.
+    #[test]
+    fn an_accept_counts_only_for_what_has_stood_still() {
+        let t = Instant::now();
+        let moment = Duration::from_millis(1);
+        let coins = CoinAmount::try_from(Coins {
+            platinum: 0,
+            gold: 0,
+            silver: 0,
+            copper: 1,
+        })
+        .unwrap();
+        type Edit = fn(&mut TradeManager, CoinAmount, Instant);
+        let edits: [(&str, Edit); 3] = [
+            ("taken back", |tm, _, at| {
+                tm.retrieve_item(1, 0, at).unwrap()
+            }),
+            ("another put in", |tm, _, at| {
+                tm.offer_item(1, 1, offer("base", 1, 1), at).unwrap()
+            }),
+            ("the coin changed", |tm, coins, at| {
+                tm.offer_coins(1, coins, at).unwrap()
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut tm = TradeManager::new();
+            tm.open(1, 2).unwrap();
+            tm.offer_item(1, 0, offer("base", 0, 1), t).unwrap();
+            let edited = t + STANDS_STILL * 3;
+            edit(&mut tm, coins, edited);
+            // The one who changed it knows what it is.
+            assert_eq!(tm.accept(1, edited), Ok(false), "{what}");
+            for late in [Duration::ZERO, STANDS_STILL - moment] {
+                assert_eq!(
+                    tm.accept(2, edited + late),
+                    Err(TradeError::JustChanged),
+                    "{what}, {late:?} ago"
+                );
+            }
+            assert!(!tm.session_of(2).unwrap().b.accepted, "{what}");
+            assert_eq!(tm.accept(2, edited + STANDS_STILL), Ok(true), "{what}");
+        }
     }
 }

@@ -669,6 +669,7 @@ pub(super) fn apply_casts(
                         caster_cid,
                         spell,
                         now,
+                        aoi,
                         terrain,
                     );
                 }

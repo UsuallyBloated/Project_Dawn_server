@@ -91,7 +91,8 @@ use kills::{
     kill_pays, wipe_hate, FactionKill,
 };
 use pet_life::{
-    charm_mob, despawn_owned_pets, pet_owner_cid, return_charmed_mob, summon_scaled_pet,
+    call_pets_off, charm_mob, despawn_owned_pets, pet_owner_cid, return_charmed_mob,
+    summon_scaled_pet,
 };
 pub(in crate::world) use pvp::{goes_off_at, PVP_OFF_AFTER};
 use session::{shut_down_world, PENDING_SAVE_GIVE_UP, PENDING_SAVE_RETRY};

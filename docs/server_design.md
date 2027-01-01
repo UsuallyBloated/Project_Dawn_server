@@ -172,7 +172,7 @@ Server:
 ### Session lifecycle
 
 - Tokens expire 30 minutes after they were issued.
-- A request to the auth service that carries one updates its `last_seen`, once a minute at the most (every request did until 2026-12-31, and a client that sent them without end kept the database from everybody's saves).
+- Using one writes nothing (every request to the auth service set its `last_seen` until 2026-12-31, and a client that sent them without end kept the database from everybody's saves). `last_seen` is the time of the login, and nothing reads it.
 - Logout → the row is deleted. A connection that closes does nothing to it.
 - A session that expires puts nobody out of the world: it is asked for at the login port alone (the character list, making and deleting one, the way into the world). The launcher logs in again when it is told `session_expired`.
 - Tokens are opaque random bytes, not JWTs (simpler for alpha; revoke is just a DELETE).
@@ -613,7 +613,7 @@ CREATE TABLE server_config (
 
 **Server tick: 20 Hz (50 ms).** Each tick:
 
-1. **Drain incoming packets** from all connected clients. Validate session tokens (cheap — just touch sessions.last_seen).
+1. **Drain incoming packets** from all connected clients. (No session token is asked for here: the way in was the signed connect token.)
 2. **Apply player inputs**:
     - Movement intents → integrate position, validate against speed & terrain.
     - Combat intents (`Attack`, `CastSpell`, `UseSkill`) → enqueue events.

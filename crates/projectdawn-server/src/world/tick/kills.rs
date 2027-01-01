@@ -595,9 +595,11 @@ pub(super) fn wipe_hate(
     for entity in enemies.values_mut() {
         for id in players {
             entity.aggro.remove(id);
-            // A charmed pet keeps its mob's ledger for the hand-back; a
-            // player wiped from the live ledgers is wiped from that too.
+            // A charmed pet keeps its mob's ledger and hate for the
+            // hand-back; a player wiped from the live ones is wiped from
+            // those too.
             entity.charm_ledger.remove(id);
+            entity.charm_hate.remove(id);
             entity.threat.remove(id);
             // Their DoTs end with their hate (spell batch step 5): a
             // player who died or ported is paid nothing by what they left
@@ -615,6 +617,32 @@ pub(super) fn wipe_hate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever dies, ports or leaves is off every list, and off those a charmed
+    /// mob has put by for when it is handed back: it had gone for them then,
+    /// wherever they were, and they had their part in its kill.
+    #[test]
+    fn whoever_is_gone_is_on_no_list() {
+        let now = Instant::now();
+        let (gone, here): (EntityId, EntityId) = (3, 5);
+        let mob = crate::world::zones::camp_mob("Gnoll Raider", None).expect("there are some");
+        let mut mob = Entity::from_pet_summon(9, Vec3f::ZERO, mob, now);
+        for who in [gone, here] {
+            mob.aggro.insert(who, 10.0);
+            mob.threat.insert(who, 10.0);
+            mob.charm_ledger.insert(who, 10.0);
+            mob.charm_hate.insert(who, 10.0);
+        }
+        mob.target = Some(gone);
+        let id = mob.id;
+        let mut enemies = HashMap::from([(id, mob)]);
+        assert_eq!(wipe_hate(&mut enemies, &[gone]), vec![id]);
+        let mob = &enemies[&id];
+        for list in [&mob.aggro, &mob.threat, &mob.charm_ledger, &mob.charm_hate] {
+            assert_eq!(list, &HashMap::from([(here, 10.0)]));
+        }
+        assert_eq!(mob.target, None);
+    }
 
     /// A kill is answered for by everybody the mob hated: whoever hurt it,
     /// swung at it and missed, or did something to it that does no damage.

@@ -159,8 +159,9 @@ pub(super) fn charm_mob(
     pet.spawn_pos = victim.spawn_pos;
     // Who had hurt the mob still has when it is handed back
     // (`Entity::charm_ledger`): a charm is no way to take a kill from whoever
-    // did the work.
+    // did the work. And it hates whom it hated.
     pet.charm_ledger = victim.aggro;
+    pet.charm_hate = victim.threat;
     pet.charm_grace = grace_used;
     // A charmed wanderer stays a wanderer for the hand-back (a pet never
     // walks its legs: `tick_roam`).
@@ -232,6 +233,19 @@ pub(super) fn release_owned_pets(
             }
             handlers::fan_out_entity_died(server, in_world, pet_id);
         }
+    }
+}
+
+/// The fight is over for somebody who is moved away from it, and so it is for
+/// their pets: each lets go of what it is after, and of what it would take up
+/// from its owner's last blow (step 4i, for ten seconds after one). A pet that
+/// follows comes to where its owner is now.
+pub(super) fn call_pets_off(conn: &mut PerConnection, enemies: &mut HashMap<EntityId, Entity>) {
+    conn.last_attacked_enemy = None;
+    conn.last_attacked_at = None;
+    let owner = Some(conn.char_id as EntityId);
+    for pet in enemies.values_mut().filter(|e| e.owner == owner) {
+        pet.target = None;
     }
 }
 
@@ -322,10 +336,10 @@ pub(super) fn despawn_owned_pets(
 /// taken out of `enemies` by the caller) is despawned for everyone who saw it,
 /// and the mob it was comes back in its place, into the camp slot the charm
 /// carried, at the pet's position with the pet's HP (EQ's rule, user call
-/// 2026-10-06). With `turn_on` set it comes straight for its former charmer;
-/// with no charmer to hate it takes up its fight with those who had hurt it
-/// before the charm, and walks home if none of them is there. Returns the new
-/// enemy id.
+/// 2026-10-06; `Entity::released_from_charm`). With `turn_on` set it comes
+/// straight for its former charmer; with no charmer to hate it takes up its
+/// fight with those it hated before the charm, and walks home if none of them
+/// is there, or if it stands in a safe area. Returns the new enemy id.
 pub(super) fn return_charmed_mob(
     server: &mut RenetServer,
     aoi: &mut AoiGrid,
@@ -344,7 +358,15 @@ pub(super) fn return_charmed_mob(
     let mut mob = Entity::released_from_charm(&pet, now);
     match turn_on {
         Some(charmer) => mob.turn_on(charmer, now),
-        None => mob.lost_its_charmer(now),
+        None => {
+            // Brought into town and left there, it is set on nobody in it:
+            // whoever had struck it once, and walked home, would have it upon
+            // them, and its charmer out of the world (a review, 2026-12-31).
+            if crate::world::safe_areas::containing(mob.pos).is_some() {
+                mob.threat.clear();
+            }
+            mob.lost_its_charmer(now)
+        }
     }
     let mob_id = mob.id;
     aoi.insert(mob_id, cell);
@@ -491,6 +513,8 @@ mod tests {
         let mut a = Entity::from_spawn(3, at(5.0), template("Mob A"), now);
         a.hp = 55.0;
         a.aggro.insert(9, 45.0);
+        let their_pet = protocol::world::PET_ID_BASE + 5;
+        a.threat.insert(their_pet, 45.0);
         let a_id = a.id;
         let b = Entity::from_spawn(4, at(9.0), template("Mob B"), now);
         let b_id = b.id;
@@ -547,6 +571,8 @@ mod tests {
         assert_eq!(mob_a.target, Some(caster), "and it comes for the caster");
         assert_eq!(mob_a.state, EnemyState::Chase);
         assert_eq!(mob_a.aggro.get(&9), Some(&45.0), "its damage ledger kept");
+        assert_eq!(mob_a.threat.get(&their_pet), Some(&45.0), "and its hate");
+        assert_eq!(mob_a.threat.get(&9), None, "which is not the same");
 
         // A victim that is already a pet, or gone, charms nothing and
         // releases nothing.
@@ -565,6 +591,62 @@ mod tests {
             enemies[&pet_b].is_alive() && enemies[&pet_b].owner == Some(caster),
             "a refused charm leaves the pet the caster has"
         );
+    }
+
+    /// A creature let go with nobody to go for takes up its fight where it is,
+    /// and not in town: whoever brought it there, and left the world, had set
+    /// it on somebody who had struck it once and walked home.
+    #[test]
+    fn a_creature_let_go_in_town_is_set_on_nobody() {
+        let now = Instant::now();
+        let town = &crate::world::safe_areas::areas()[0];
+        let out = |metres: f32| Vec3f {
+            x: town.center().x + town.radius + metres,
+            ..town.center()
+        };
+        let (charmer, struck_it): (EntityId, EntityId) = (7, 9);
+        for (stands, leaver, hates) in [
+            (town.center(), None, None),
+            (out(-2.0), None, None),
+            (out(2.0), None, Some(40.0)),
+            (town.center(), Some(charmer), Some(40.0)),
+        ] {
+            let mut server = RenetServer::new(crate::world::connection_config());
+            let mut aoi = AoiGrid::new();
+            let mut enemies: HashMap<EntityId, Entity> = HashMap::new();
+            let mut pet = charmed(charmer, 3, 0.0, now);
+            pet.pos = stands;
+            pet.charm_hate.insert(struck_it, 40.0);
+            pet.charm_ledger.insert(struck_it, 40.0);
+            aoi.insert(pet.id, aoi::cell_for(pet.pos.x, pet.pos.z));
+            let id = return_charmed_mob(&mut server, &mut aoi, &mut enemies, &[], pet, leaver, now);
+            let mob = &enemies[&id];
+            assert_eq!(mob.threat.get(&struck_it).copied(), hates, "{stands:?}");
+            assert_eq!(mob.target, leaver, "{stands:?}");
+        }
+    }
+
+    /// Whoever is moved out of a fight has no pet in it either: none that is
+    /// theirs goes on, and none takes it up from their last blow.
+    #[test]
+    fn a_pet_called_off_is_after_nothing() {
+        let now = Instant::now();
+        let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+        let (owner, other) = (conn.char_id as EntityId, conn.char_id as EntityId + 1);
+        conn.last_attacked_enemy = Some(99);
+        conn.last_attacked_at = Some(now);
+        let mut enemies: HashMap<EntityId, Entity> = HashMap::new();
+        for whose in [owner, owner, other] {
+            let mut pet = Entity::from_pet_summon(whose, at(1.0), template("Skeleton"), now);
+            pet.target = Some(99);
+            enemies.insert(pet.id, pet);
+        }
+        call_pets_off(&mut conn, &mut enemies);
+        for pet in enemies.values() {
+            let theirs = pet.owner == Some(owner);
+            assert_eq!(pet.target.is_none(), theirs, "{:?}'s", pet.owner);
+        }
+        assert!(conn.last_attacked_enemy.is_none() && conn.last_attacked_at.is_none());
     }
 
     /// A charm is no new second for a mob held below its target: what it had

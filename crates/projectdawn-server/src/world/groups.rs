@@ -343,12 +343,18 @@ mod tests {
         assert_eq!(gm.accept(2, 3), None);
         assert!(gm.same_group(1, 2) && !gm.same_group(2, 3));
 
-        // To take up an invitation that is no more costs nobody their own.
-        gm.record_invite(5, 4);
-        gm.record_invite(4, 6);
-        gm.leave(5);
-        assert_eq!(gm.accept(4, 5), None);
-        assert!(gm.accept(6, 4).is_some());
+        // To take up an invitation that is no more costs nobody their own:
+        // not when its sender has left, nor when the group has gone with
+        // somebody else.
+        for (by, who_leaves, asked, guest) in [(5, 5, 4, 6), (10, 11, 8, 9)] {
+            grouped(&mut gm, by, &[by + 1]);
+            gm.record_invite(by, asked);
+            gm.record_invite(asked, guest);
+            gm.leave(who_leaves);
+            assert!(gm.group_of(by).is_none(), "{by}'s group is no more");
+            assert_eq!(gm.accept(asked, by), None);
+            assert!(gm.accept(guest, asked).is_some(), "{asked} has theirs yet");
+        }
     }
 
     /// An invitation is to a group its sender is in: whoever leaves it, or is

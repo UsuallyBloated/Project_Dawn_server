@@ -1255,12 +1255,7 @@ fn cast_port(ctx: CastContext<'_>, w: CastWorld<'_>) {
                 }
             }
             c.teleport_to(dest);
-            // The fight is over for the mover: without this
-            // the pet pre-pass (step 4i) re-inherits the
-            // owner's last target for up to 10 s and the
-            // pet walks straight back out of town to it.
-            c.last_attacked_enemy = None;
-            c.last_attacked_at = None;
+            call_pets_off(c, enemies);
             regen::mark_dirty(c);
         }
         handlers::send_teleport(&mut *server, m, dest);
@@ -1330,7 +1325,6 @@ fn cast_port(ctx: CastContext<'_>, w: CastWorld<'_>) {
                 // last_bcast_pos is left where it was, so the
                 // move fans on the next tick instead of
                 // waiting for the keepalive.
-                pet.target = None;
                 pet.stance = entity::PetStance::Follow;
                 (old_cell, aoi::cell_for(pet.pos.x, pet.pos.z))
             };

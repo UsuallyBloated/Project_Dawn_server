@@ -254,6 +254,17 @@ pub struct Entity {
     /// once, that took two casts). Empty for everything but a charmed pet.
     /// `tick::wipe_hate` clears a player from it as from the live ledger.
     pub charm_ledger: HashMap<EntityId, f32>,
+    /// Whom the mob hated when it was charmed, and how much (`threat`), kept
+    /// and given back with the ledger. The two are not the same: what a pet
+    /// did stands in the ledger under its owner, and here under the pet.
+    pub charm_hate: HashMap<EntityId, f32>,
+    /// What players have taken off a charmed mob (`hurt_by`), which it has
+    /// back when it is handed back. They struck at somebody's pet, which
+    /// struck nobody for it: two friends with /pvp on, one of them its
+    /// charmer, could bring any creature down to its last hit point while it
+    /// sat there, and have the whole kill for one blow more (a review,
+    /// 2026-12-31).
+    pub charm_wounds: f32,
     /// What the mob had used of its second of grace when it was charmed
     /// (`grace_used`), kept on the pet and given back with the ledger: a mob
     /// held below its target is no fresher for having been charmed there.
@@ -542,6 +553,8 @@ impl Entity {
             command_at: None,
             charm_expires_at: None,
             charm_ledger: HashMap::new(),
+            charm_hate: HashMap::new(),
+            charm_wounds: 0.0,
             charm_grace: 0.0,
             enrage: None,
             stance: PetStance::Follow,
@@ -622,6 +635,8 @@ impl Entity {
             command_at: None,
             charm_expires_at: None,
             charm_ledger: HashMap::new(),
+            charm_hate: HashMap::new(),
+            charm_wounds: 0.0,
             charm_grace: 0.0,
             enrage: None,
             stance: PetStance::Follow,
@@ -650,8 +665,10 @@ impl Entity {
     /// A charm ending: the pet becomes the enemy it was (user call
     /// 2026-10-06, EQ's rule; the v1 "mob runs away" despawn is gone). A
     /// fresh enemy id (ids are never reused), the camp slot and home position
-    /// the charm carried along, the pet's current HP and position, the same
-    /// template, and the damage ledger it had when charmed (`charm_ledger`).
+    /// the charm carried along, the pet's position, the same template, and the
+    /// damage ledger and the hate it had when charmed (`charm_ledger`,
+    /// `charm_hate`). It is as hurt as the pet, but for what players did to
+    /// that (`charm_wounds`).
     /// `from_spawn`'s named scaling is skipped on purpose:
     /// `apply_named` multiplied this template's hp and dmg in place when the
     /// mob first spawned and the charm cloned it scaled, so a second pass
@@ -665,13 +682,20 @@ impl Entity {
         e.pos = pet.pos;
         e.yaw = pet.yaw;
         e.last_bcast_pos = pet.pos;
-        e.hp = pet.hp;
-        e.max_hp = pet.max_hp;
+        // What a buff had added to the pet ends here with the buff. (It stayed
+        // on the creature, and a charm and a buff a minute made the weakest in
+        // a camp as tough as anybody liked; a review, 2026-12-31.)
+        let buffed = |b: &ActiveBuff| match b.effect {
+            BuffEffect::StatBuff { max_hp_delta, .. } => max_hp_delta,
+            _ => 0.0,
+        };
+        e.max_hp = (pet.max_hp - pet.active_buffs.iter().map(buffed).sum::<f32>()).max(1.0);
+        e.hp = (pet.hp + pet.charm_wounds).min(e.max_hp);
         // Who had hurt it before the charm still has (see `charm_ledger`),
-        // and it holds that against them as it did; and what it had used of
+        // and it hates whom it hated (`charm_hate`); and what it had used of
         // its second is used (`charm_grace`).
         e.aggro = pet.charm_ledger.clone();
-        e.threat = pet.charm_ledger.clone();
+        e.threat = pet.charm_hate.clone();
         if pet.charm_grace > 0.0 {
             e.held_carry = Some(HeldCarry {
                 aside: now,
@@ -700,8 +724,8 @@ impl Entity {
 
     /// No charmer to go for (they logged out, or ported away): the returned
     /// mob is one that has lost its target (`next_hater_or_home`, in its next
-    /// tick). It goes for whoever of those that had hurt it before the charm
-    /// is there. (It walked home from them, and a mob on its way home cannot
+    /// tick). It goes for whoever of those it hated before the charm is
+    /// there. (It walked home from them, and a mob on its way home cannot
     /// be hurt and is whole when it is there: whoever charmed what others had
     /// all but killed, and logged out, had undone it all; 2026-12-31.)
     ///
@@ -730,6 +754,9 @@ impl Entity {
         let left = (self.hp - amount.max(0.0)).max(0.0);
         let came_off = self.hp - left;
         self.hp = left;
+        if self.charm_expires_at.is_some() {
+            self.charm_wounds += came_off;
+        }
         if let Some(who) = who.filter(|_| came_off > 0.0) {
             *self.aggro.entry(who).or_insert(0.0) += came_off;
         }
@@ -4459,13 +4486,18 @@ mod tests {
         pet.hp = 5.0;
         pet.charm_expires_at = Some(now);
         // (More than it has, and has ever had: it was healed in between.)
-        pet.charm_ledger = HashMap::from([(hurt_it, 30.0), (hurt_it_more, pet.max_hp * 3.0)]);
+        let a_lot = pet.max_hp * 3.0;
+        pet.charm_hate = HashMap::from([(hurt_it, 30.0), (hurt_it_more, a_lot)]);
+        // The most was done by somebody it had let go of (they were past its
+        // leash), and by somebody's pet: their kill, and not whom it hates.
+        let (got_away, the_pets_owner): (EntityId, EntityId) = (3, 4);
+        pet.charm_ledger = HashMap::from([(got_away, a_lot), (the_pets_owner, a_lot)]);
 
         let next = now + Duration::from_millis(50);
         for (there, comes_for) in [
             (&[hurt_it, hurt_it_more][..], Some(hurt_it_more)),
-            (&[charmer, hurt_it], Some(hurt_it)),
-            (&[charmer], None),
+            (&[charmer, hurt_it, got_away], Some(hurt_it)),
+            (&[charmer, got_away, the_pets_owner], None),
         ] {
             let targets: Vec<_> = there.iter().map(|who| (*who, here(20.0))).collect();
             let mut mob = Entity::released_from_charm(&pet, now);
@@ -4473,7 +4505,7 @@ mod tests {
             let _ = mob.tick_ai(&targets, &[], &[], 0.05, next, open_ground());
             assert_eq!(mob.target, comes_for, "{there:?} there");
             assert_eq!(mob.is_evading(next), comes_for.is_none(), "{there:?} there");
-            assert_eq!((mob.hp, mob.aggro.len()), (5.0, 2));
+            assert_eq!((mob.hp, &mob.aggro), (5.0, &pet.charm_ledger));
         }
 
         let targets = [charmer, hurt_it, hurt_it_more].map(|who| (who, here(20.0)));
@@ -4481,6 +4513,46 @@ mod tests {
         mob.turn_on(charmer, now);
         let _ = mob.tick_ai(&targets, &[], &[], 0.05, next, open_ground());
         assert_eq!(mob.target, Some(charmer));
+    }
+
+    /// What players do to a charmed creature they do to somebody's pet, and it
+    /// has that back when the charm ends: two friends had any creature down to
+    /// its last hit point that way, and it struck nobody for it. What other
+    /// creatures did to it since it keeps, and what a buff had added it loses.
+    #[test]
+    fn a_creature_out_of_a_charm_has_nothing_of_what_players_did_to_the_pet() {
+        let now = Instant::now();
+        let (charmer, friend): (EntityId, EntityId) = (42, 7);
+        let mut mob = Entity::from_spawn(0, Vec3f::ZERO, template(), now);
+        mob.max_hp = 100.0;
+        mob.hp = 70.0;
+        mob.hurt_by(Some(friend), 10.0);
+        assert_eq!((mob.hp, mob.charm_wounds), (60.0, 0.0), "no pet yet");
+
+        for (struck, bitten, healed, left) in [
+            (0.0, 0.0, 0.0, 60.0),
+            (59.0, 0.0, 0.0, 60.0),
+            (0.0, 20.0, 0.0, 40.0),
+            (30.0, 20.0, 0.0, 40.0),
+            (30.0, 20.0, 25.0, 65.0),
+            (50.0, 0.0, 140.0, 100.0),
+        ] {
+            let mut pet = Entity::from_pet_summon(charmer, Vec3f::ZERO, template(), now);
+            (pet.max_hp, pet.hp) = (mob.max_hp, mob.hp);
+            pet.charm_expires_at = Some(now);
+            let valor = |for_hp| {
+                ActiveBuff::new_stat_buff("Valor".into(), 2, 0, 0, 0, 0, for_hp, 0.0, 60.0, now)
+            };
+            pet.apply_buff(valor(50.0));
+            assert_eq!(pet.max_hp, 150.0, "it has its buff");
+            pet.hurt_by(Some(friend), struck);
+            pet.hp = (pet.hp - bitten + healed).min(pet.max_hp);
+
+            let back = Entity::released_from_charm(&pet, now);
+            let told = format!("struck {struck}, bitten {bitten}, healed {healed}");
+            assert_eq!((back.hp, back.max_hp), (left, 100.0), "{told}");
+            assert!(back.aggro.is_empty(), "{told}: nobody has a claim for it");
+        }
     }
 
     /// Whoever takes something off a creature has a claim to it for so much:

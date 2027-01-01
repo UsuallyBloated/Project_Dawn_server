@@ -21,8 +21,11 @@ pub(super) async fn persist_binds(world: &mut WorldState, q: &mut Intents, _now:
 
 /// What somebody is told who would be resurrected out of a fight with another
 /// player.
-const STILL_FIGHTING: &str = "You cannot go to your body while you are fighting another player. \
-     Accept again ten seconds after your last blow.";
+const STILL_FIGHTING: &str = "You cannot go to your body while you, your pet or a spell of yours \
+     is fighting another player. Accept again ten seconds after the last blow.";
+
+/// What the dead are told.
+const STILL_DEAD: &str = "You are still dead. Accept again when you are back on your feet.";
 
 /// An accept that did not go through this time: its player is told why, and
 /// the offer is made again, since the window they answered it in is gone.
@@ -37,6 +40,7 @@ pub(super) async fn apply_res_accepts(world: &mut WorldState, q: &mut Intents, n
         server,
         connections,
         corpses,
+        enemies,
         terrain,
         ..
     } = world;
@@ -104,25 +108,34 @@ pub(super) async fn apply_res_accepts(world: &mut WorldState, q: &mut Intents, n
                 continue;
             }
         };
+        // It raises nobody who still lies dead. The offer comes up over the
+        // death view, and accepted there it was spent: they woke at the bind
+        // point all the same, with the body where it was and not to be raised
+        // again (a review, 2026-12-31).
+        //
         // Nor is it a way out of a fight with another player: accepted in the
-        // tick of a blow, it left nobody there to be struck back (a review,
-        // 2026-12-31).
-        if connections
-            .get(&responder_cid)
-            .is_some_and(|c| pvp::in_a_fight(c, now))
-        {
-            offer_again(&mut *server, responder_cid, &offer, STILL_FIGHTING);
+        // tick of a blow, it left nobody there to be struck back (the same).
+        let why_not = connections.get(&responder_cid).and_then(|c| {
+            if c.hp <= 0.0 || c.death_processed {
+                Some(STILL_DEAD)
+            } else {
+                pvp::in_a_fight(c, now).then_some(STILL_FIGHTING)
+            }
+        });
+        if let Some(why) = why_not {
+            offer_again(&mut *server, responder_cid, &offer, why);
             continue;
         }
         // A responder still in mid-air lands where they are first (fall.rs;
         // the fall design's ledger, row 6: a summon is no way out of a fall).
-        // One the landing kills is not summoned; the offer stays pending as
-        // for any accept that did not go through.
+        // One the landing kills is not summoned, and is offered it again as
+        // after any accept that did not go through.
         if let Some(c) = connections.get_mut(&responder_cid) {
             let ground_here = terrain.support(c.pos.x, c.pos.z, c.pos.y, 0.0);
             if let Some(landing) = crate::world::fall::settle(&mut c.vertical, ground_here) {
                 super::movement::land(&mut *server, responder_cid, c, landing, now);
                 if c.hp <= 0.0 {
+                    offer_again(&mut *server, responder_cid, &offer, STILL_DEAD);
                     continue;
                 }
             }
@@ -165,6 +178,9 @@ pub(super) async fn apply_res_accepts(world: &mut WorldState, q: &mut Intents, n
             // this only matters if the scenery changed since).
             let corpse_pos = terrain.obstacles().place_player(terrain, corpse_pos);
             conn.teleport_to(corpse_pos);
+            // (A pet sent at another player, and not there yet, struck them
+            // with its owner out of their reach, and went on.)
+            call_pets_off(conn, enemies);
             handlers::send_teleport(&mut *server, responder_cid, corpse_pos);
             if refund > 0 {
                 crate::world::progression::award_xp(&mut *server, conn, refund);

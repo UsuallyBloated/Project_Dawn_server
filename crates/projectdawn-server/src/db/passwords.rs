@@ -36,8 +36,11 @@ pub fn validate_password(pw: &str) -> AuthResult<()> {
 }
 
 /// Does `work` on a thread of its own, when its turn comes.
-async fn in_turn<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> AuthResult<R> {
-    let turn = HASHING
+async fn in_turn<R: Send + 'static>(
+    turns: &'static Semaphore,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> AuthResult<R> {
+    let turn = turns
         .acquire()
         .await
         .map_err(|e| AuthError::Internal(e.into()))?;
@@ -53,7 +56,7 @@ async fn in_turn<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -
 /// `password` as it is kept.
 pub(super) async fn hash(password: &str) -> AuthResult<String> {
     let password = password.to_string();
-    in_turn(move || {
+    in_turn(&HASHING, move || {
         let salt = SaltString::generate(&mut OsRng);
         let hash = Argon2::default().hash_password(password.as_bytes(), &salt)?;
         Ok(hash.to_string())
@@ -64,7 +67,7 @@ pub(super) async fn hash(password: &str) -> AuthResult<String> {
 /// Whether `password` is the one `kept` is the hash of.
 pub(super) async fn matches(password: &str, kept: &str) -> AuthResult<bool> {
     let (password, kept) = (password.to_string(), kept.to_string());
-    in_turn(move || {
+    in_turn(&HASHING, move || {
         let kept = PasswordHash::new(&kept)?;
         Ok(Argon2::default()
             .verify_password(password.as_bytes(), &kept)
@@ -106,7 +109,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::time::Duration;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::timeout;
 
     #[tokio::test]
     async fn a_password_matches_its_own_hash_and_no_other() {
@@ -133,8 +136,11 @@ mod tests {
 
     /// A turn lasts as long as the work does, and not as long as somebody waits
     /// for it: a crowd that asked and hung up would have had them all at once.
+    /// (The turns are this test's own. Of everybody's, the other tests here had
+    /// some, and a turn too many went unseen.)
     #[tokio::test]
     async fn no_more_than_two_are_at_work_at_a_time() {
+        static TURNS: Semaphore = Semaphore::const_new(AT_ONCE);
         static AT_WORK: AtomicUsize = AtomicUsize::new(0);
         static MOST: AtomicUsize = AtomicUsize::new(0);
         let work = || {
@@ -143,16 +149,19 @@ mod tests {
             AT_WORK.fetch_sub(1, SeqCst);
         };
         for patience in [Duration::from_millis(5), Duration::from_secs(60)] {
-            let crowd = (0..8).map(|_| timeout(patience, in_turn(work)));
+            let crowd = (0..8).map(|_| timeout(patience, in_turn(&TURNS, work)));
             futures_util::future::join_all(crowd).await;
         }
         assert!((1..=AT_ONCE).contains(&MOST.load(SeqCst)), "{MOST:?}");
     }
 
-    /// Two hashes at a time at the most, off the threads that carry the world:
-    /// on a runtime with one thread everything else goes on while they are made.
+    /// Two hashes at a time at the most, off the threads that carry the world.
     #[tokio::test]
     async fn hashing_holds_nobody_up() {
+        let at = || std::thread::current().id();
+        let done_at = in_turn(&HASHING, at).await.expect("done");
+        assert_ne!(done_at, at(), "on the thread that carries everything here");
+
         let kept = hash("password123").await.expect("hashed");
 
         // With every turn taken a password waits, to be compared or kept.
@@ -163,18 +172,6 @@ mod tests {
         let hashed = timeout(a_while, hash("password123")).await;
         assert!(hashed.is_err(), "hashed out of turn");
         drop(all);
-
-        let crowd = futures_util::future::join_all((0..6).map(|_| matches("password123", &kept)));
-        tokio::pin!(crowd);
-        let mut ticks = 0;
-        let compared = loop {
-            tokio::select! {
-                compared = &mut crowd => break compared,
-                () = sleep(Duration::from_millis(5)) => ticks += 1,
-            }
-        };
-        assert!(compared.into_iter().all(|right| right.expect("read")));
-        // (Made on this thread, they let it go round once.)
-        assert!(ticks >= 3, "the world stood still: {ticks} ticks");
+        assert!(matches("password123", &kept).await.expect("read"));
     }
 }

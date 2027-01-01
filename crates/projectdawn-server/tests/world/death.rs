@@ -392,12 +392,88 @@ async fn looting_your_own_corpse_puts_your_gear_back_on() {
     a.pump_for(Duration::from_millis(200)).await;
 }
 
+/// A dies where it stands, and stands up again at its bind, which is the same
+/// spot, or lies there yet; and B, a Cleric of 20 who has the body in reach,
+/// casts the six-second resurrection on it. Returns the body, with the offer
+/// for it made to A.
+async fn offered_their_body(a: &mut WorldClient, b: &mut WorldClient, stands_up: bool) -> u64 {
+    a.send_damage_self(1_000_000);
+    let contents = a
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(5), |m| {
+            matches!(m, ServerWorldMsg::CorpseContents { .. })
+        })
+        .await
+        .expect("dying leaves a corpse");
+    let ServerWorldMsg::CorpseContents { corpse_id, .. } = contents else {
+        unreachable!()
+    };
+    if stands_up {
+        stand_up(a).await;
+    }
+    b.send_cast_start("Resurrection (Minor)", 6.0);
+    pump_both_for(a, b, Duration::from_millis(6200)).await;
+    b.send_cast_spell("Resurrection (Minor)", Some(corpse_id));
+    pump_both_for(a, b, Duration::from_millis(100)).await;
+    let offer = a
+        .wait_for(
+            CHANNEL_SYSTEM,
+            Duration::from_secs(5),
+            |m| matches!(m, ServerWorldMsg::ResurrectOffer { corpse_id: c, .. } if *c == corpse_id),
+        )
+        .await
+        .expect("the owner is offered the resurrection");
+    let ServerWorldMsg::ResurrectOffer { xp_percent, .. } = offer else {
+        unreachable!()
+    };
+    assert_eq!(xp_percent, 25);
+    corpse_id
+}
+
+async fn stand_up(a: &mut WorldClient) {
+    a.send_respawn();
+    a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(5), |m| {
+        matches!(m, ServerWorldMsg::Teleport { .. })
+    })
+    .await
+    .expect("respawned");
+}
+
+/// What comes of an accept that does not go through: its player is told `why`,
+/// and has the offer again, since the window it was answered in is gone.
+async fn offered_again(a: &mut WorldClient, corpse: u64, why: &str) {
+    let within = Duration::from_secs(3);
+    let moved = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::Teleport { .. });
+    let told = a
+        .wait_for(CHANNEL_SYSTEM, within, |m| is_line(m, why) || moved(m))
+        .await;
+    assert!(
+        matches!(told, Some(ServerWorldMsg::ChatMessage { .. })),
+        "told why, and moved nowhere: {told:?}"
+    );
+    let offered = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::ResurrectOffer { .. });
+    let again = a
+        .wait_for(CHANNEL_SYSTEM, within, |m| offered(m) || moved(m))
+        .await;
+    let Some(ServerWorldMsg::ResurrectOffer {
+        corpse_id,
+        caster_name,
+        xp_percent,
+    }) = again
+    else {
+        panic!("offered again, and nowhere else: {again:?}");
+    };
+    assert_eq!(
+        (corpse_id, caster_name.as_str(), xp_percent),
+        (corpse, "Ressb", 25)
+    );
+}
+
 /// Resurrection sickness (the corpse plan's slice 3; the P99 design, user call
-/// 2026-10-15). A dies and respawns beside the corpse; B, a Cleric 20, casts
-/// Resurrection (Minor) on it; A accepts, which has to wait until A has struck
-/// no other player for ten seconds. A is summoned, told "You are
-/// exhausted.", lands at a quarter of its max HP with no mana, and its buff
-/// snapshot carries the five-minute sickness.
+/// 2026-10-15). A dies; B, a Cleric 20, casts Resurrection (Minor) on the
+/// body; A accepts, which has to wait until A is back on its feet, is in no
+/// fall that kills, and has struck no other player for ten seconds. A is
+/// summoned, told "You are exhausted.", lands at a quarter of its max HP with
+/// no mana, and its buff snapshot carries the five-minute sickness.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accepted_resurrection_leaves_its_sickness() {
     let h = start_both().await;
@@ -416,46 +492,25 @@ async fn an_accepted_resurrection_leaves_its_sickness() {
     let mut b = WorldClient::start(b_token, &b_session, b_char_id).await;
     pump_both_for(&mut a, &mut b, Duration::from_millis(300)).await;
 
-    // A dies where it stands and respawns at the bind, which is the same
-    // spot, so the corpse is in the cleric's reach.
-    a.send_damage_self(1_000_000);
-    let contents = a
-        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(5), |m| {
-            matches!(m, ServerWorldMsg::CorpseContents { .. })
-        })
-        .await
-        .expect("dying leaves a corpse");
-    let ServerWorldMsg::CorpseContents { corpse_id, .. } = contents else {
-        unreachable!()
-    };
-    a.send_respawn();
-    a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(5), |m| {
-        matches!(m, ServerWorldMsg::Teleport { .. })
-    })
-    .await
-    .expect("respawned");
-    pump_both_for(&mut a, &mut b, Duration::from_millis(200)).await;
+    // The dead are not raised where they lie: it was spent on them, and they woke at the bind
+    // point all the same.
+    let corpse_id = offered_their_body(&mut a, &mut b, false).await;
+    a.send_resurrect_accept(corpse_id, true);
+    let dead = "You are still dead. Accept again when you are back on your feet.";
+    offered_again(&mut a, corpse_id, dead).await;
+    stand_up(&mut a).await;
 
-    // B casts the six-second resurrection on the corpse.
-    b.send_cast_start("Resurrection (Minor)", 6.0);
-    pump_both_for(&mut a, &mut b, Duration::from_millis(6200)).await;
-    b.send_cast_spell("Resurrection (Minor)", Some(corpse_id));
-    pump_both_for(&mut a, &mut b, Duration::from_millis(100)).await;
-    let offer = a
-        .wait_for(
-            CHANNEL_SYSTEM,
-            Duration::from_secs(5),
-            |m| matches!(m, ServerWorldMsg::ResurrectOffer { corpse_id: c, .. } if *c == corpse_id),
-        )
-        .await
-        .expect("the owner is offered the resurrection");
-    let ServerWorldMsg::ResurrectOffer { xp_percent, .. } = offer else {
-        unreachable!()
-    };
-    assert_eq!(xp_percent, 25);
+    // Nor are those whom the fall they are in kills: an accept in mid-air lands them first.
+    a.send_dev_fling(90.0);
+    let flung = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::Teleport { .. });
+    let flung = a.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), flung);
+    assert!(flung.await.is_some());
+    a.send_resurrect_accept(corpse_id, true);
+    offered_again(&mut a, corpse_id, dead).await;
+    stand_up(&mut a).await;
 
-    // Not out of a fight with another player: struck and gone in one tick, B could strike
-    // nobody back. The offer is made again (the window A answered it in is gone), and it stands.
+    // Nor out of a fight with another player: struck and gone in one tick, B could strike
+    // nobody back.
     for seat in [&mut a, &mut b] {
         seat.send_pvp_toggle(true);
         let on = |m: &ServerWorldMsg| is_line(m, "PvP override: on");
@@ -465,26 +520,9 @@ async fn an_accepted_resurrection_leaves_its_sickness() {
     a.send_attack(b_char_id as u64, "", false, DamageType::Physical);
     a.send_resurrect_accept(corpse_id, true);
     let struck_at = Instant::now();
-    let again = a
-        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
-            matches!(
-                m,
-                ServerWorldMsg::ResurrectOffer { .. } | ServerWorldMsg::Teleport { .. }
-            )
-        })
-        .await;
-    let Some(ServerWorldMsg::ResurrectOffer {
-        corpse_id: of,
-        caster_name,
-        xp_percent,
-    }) = again
-    else {
-        panic!("offered again, and nowhere else: {again:?}");
-    };
-    assert_eq!(
-        (of, caster_name.as_str(), xp_percent),
-        (corpse_id, "Ressb", 25)
-    );
+    let fighting = "You cannot go to your body while you, your pet or a spell of yours is \
+                    fighting another player. Accept again ten seconds after the last blow.";
+    offered_again(&mut a, corpse_id, fighting).await;
     while struck_at.elapsed() < Duration::from_millis(10_300) {
         pump_both_for(&mut a, &mut b, Duration::from_millis(500)).await;
     }
@@ -560,6 +598,40 @@ async fn an_accepted_resurrection_leaves_its_sickness() {
     b.send_disconnect();
     a.pump_for(Duration::from_millis(200)).await;
     b.pump_for(Duration::from_millis(200)).await;
+}
+
+/// Whoever goes to their body has nobody fight on for them where they were:
+/// their pet, sent at another player and not there yet, struck them with its
+/// owner out of their reach, and went on at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoever_is_raised_has_their_pet_called_off() {
+    use protocol::world::pet_command::ATTACK;
+    let h = start_both().await;
+    let (mut a, a_id) = gm_at(&h, "raised", "Beast Master", 20, 0.0, 0.0).await;
+    let (mut b, b_id) = gm_at(&h, "raiser", "Cleric", 20, 12.0, 0.0).await;
+    for seat in [&mut a, &mut b] {
+        seat.send_pvp_toggle(true);
+        let on = |m: &ServerWorldMsg| is_line(m, "PvP override: on");
+        let on = seat.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), on);
+        assert!(on.await.is_some());
+    }
+    let body = offered_their_body(&mut a, &mut b, true).await;
+
+    a.send_pet_command(ATTACK, Some(b_id as u64));
+    a.send_resurrect_accept(body, true);
+    let within = Duration::from_secs(3);
+    let raised = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::Teleport { .. });
+    let raised = wait_on_a_pumping_b(&mut a, &mut b, within, raised).await;
+    assert!(raised.is_some(), "nobody had struck anybody");
+    // (Twelve metres off: a warder that was not called off is there by now.)
+    let struck = |m: &ServerWorldMsg| match m {
+        ServerWorldMsg::Hit { target, .. } | ServerWorldMsg::Miss { target, .. } => {
+            *target == b_id as u64
+        }
+        _ => false,
+    };
+    let struck = wait_on_a_pumping_b(&mut a, &mut b, Duration::from_secs(6), struck).await;
+    assert!(struck.is_none(), "{a_id}'s warder goes on: {struck:?}");
 }
 
 /// The starting kit and death (rule I5's other half): NO DROP never leaves its

@@ -248,7 +248,7 @@ pub(super) fn run_buff_tick(
             .map(|(id, _)| *id)
             .collect();
         for (bearer, caster, name, amount, dmg_type, hp_after, max_hp) in pvp_dot_ticks {
-            pvp::note_blow(connections, caster, now);
+            pvp::note_tick(connections, caster, now);
             handlers::fan_out_hit(
                 &mut *server,
                 &recipients,

@@ -228,6 +228,15 @@ impl Vec3f {
 /// a second at the old haste.
 pub const HASTE_LAPSE_GRACE: Duration = Duration::from_secs(1);
 
+/// A resurrection somebody has offered a player, until it is answered.
+#[derive(Debug, Clone)]
+pub struct ResOffer {
+    pub corpse_id: protocol::world::EntityId,
+    /// How much of the experience that death cost comes back.
+    pub xp_percent: u32,
+    pub caster_name: String,
+}
+
 /// Clone is for one job: `tick::intake` copies a connection before handling
 /// its tick's messages and puts the copy back if one of them panics, so a
 /// half-changed connection never goes on. Every field must stay Clone; a
@@ -417,11 +426,11 @@ pub struct PerConnection {
     /// which carries every member's level (PD_W0031), then clears it.
     pub group_roster_stale: bool,
     /// Corpse/resurrection Slice 3: a pending resurrection offer on this player's
-    /// corpse — `(corpse_id, xp_percent)` recorded when a Cleric/Paladin casts a
+    /// corpse, recorded when a Cleric/Paladin casts a
     /// res on it, read when the player accepts (so the refund % can't be forged by
     /// the client) and cleared on accept/decline. In-memory only — a server
     /// restart simply drops an un-answered offer.
-    pub pending_res_offer: Option<(protocol::world::EntityId, u32)>,
+    pub pending_res_offer: Option<ResOffer>,
     /// Quest ids this character has already turned in (server-authoritative
     /// quest rewards: a quest pays once per character, ever). Loaded from the
     /// `completed_quests` table at login; the tick loop checks it before
@@ -565,6 +574,9 @@ pub struct PerConnection {
     /// When this player last struck another, or somebody's pet: by their own
     /// hand, or through a pet or a DoT of theirs (`tick/pvp.rs::note_blow`).
     pub struck_a_player_at: Option<Instant>,
+    /// The same, but for the ticks of a DoT, which is no new attack: what a
+    /// port goes by (`tick/pvp.rs::attacked_since`).
+    pub attacked_a_player_at: Option<Instant>,
 
     /// True when the server was started with `PD_DEV_CMDS=1`. A process-wide
     /// switch: same for every connection. Good for local solo iteration, but
@@ -989,6 +1001,7 @@ impl PerConnection {
             pvp_override_on: false,
             pvp_off_at: None,
             struck_a_player_at: None,
+            attacked_a_player_at: None,
             is_dev: dev_cmds_enabled(),
             fizzles: true,
             panic_probe: None,

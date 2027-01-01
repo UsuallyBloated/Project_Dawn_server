@@ -386,8 +386,7 @@ pub(super) fn run_enemy_ai(
                 if evading {
                     continue;
                 }
-                entity.hp = (entity.hp - tick.amount as f32).max(0.0);
-                *entity.aggro.entry(tick.caster).or_insert(0.0) += tick.amount as f32;
+                entity.hurt_by(Some(tick.caster), tick.amount as f32);
                 *entity.threat.entry(tick.caster).or_insert(0.0) += tick.amount as f32;
                 let died = entity.hp <= 0.0;
                 dot_ticks.push((entity.id, tick, entity.hp, entity.max_hp, died));
@@ -528,7 +527,7 @@ pub(super) fn run_enemy_ai(
         for (entity_id, tick, hp_after, max_hp, died) in dot_ticks {
             // At somebody's pet it is a blow like any other.
             if enemies.get(&entity_id).is_some_and(|e| e.owner.is_some()) {
-                pvp::note_blow(connections, tick.caster, now);
+                pvp::note_tick(connections, tick.caster, now);
             }
             handlers::fan_out_hit(
                 &mut *server,
@@ -720,9 +719,8 @@ pub(super) fn run_enemy_ai(
                     if let Some(att_entity) = enemies.get_mut(&attacker) {
                         if att_entity.is_alive() {
                             let dmg = pet_shield as i32;
-                            att_entity.hp = (att_entity.hp - dmg as f32).max(0.0);
+                            att_entity.hurt_by(pet_owner, dmg as f32);
                             if let Some(owner) = pet_owner {
-                                *att_entity.aggro.entry(owner).or_insert(0.0) += dmg as f32;
                                 *att_entity.threat.entry(owner).or_insert(0.0) += dmg as f32;
                             }
                             handlers::fan_out_health_update(
@@ -791,13 +789,10 @@ pub(super) fn run_enemy_ai(
                         );
                         continue;
                     }
-                    target_entity.hp = (target_entity.hp - amount as f32).max(0.0);
-                    // Aggro credit under the owner so XP / top-
-                    // damager logic naturally routes to them
-                    // (pets don't level themselves).
-                    if let Some(owner) = owner_id_opt {
-                        *target_entity.aggro.entry(owner).or_insert(0.0) += amount as f32;
-                    }
+                    // The owner's claim to the kill, so that the XP
+                    // and the rest go to them (pets don't level
+                    // themselves).
+                    target_entity.hurt_by(owner_id_opt, amount as f32);
                     // Track 12 Piece A2 — threat accrues under
                     // the pet's own id so the enemy can pull
                     // onto a hard-hitting pet via the AI re-eval
@@ -853,17 +848,9 @@ pub(super) fn run_enemy_ai(
                         if died { target_entity.owner } else { None };
                     let death_pos = target_entity.pos;
                     let faction_kill = FactionKill::of(target_entity);
-                    let credit_id_opt = if died {
-                        target_entity
-                            .aggro
-                            .iter()
-                            .max_by(|a, b| {
-                                a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .map(|(&id, _)| id)
-                    } else {
-                        None
-                    };
+                    let credit_id_opt = died
+                        .then(|| credited(&target_entity.aggro, group_manager))
+                        .flatten();
                     // dmg breaks mez on the victim, matching the
                     // single-target ENEMY arm semantics.
                     if amount > 0 {
@@ -1192,12 +1179,11 @@ pub(super) fn run_enemy_ai(
                 if let Some(att_entity) = enemies.get_mut(&attacker) {
                     if att_entity.is_alive() {
                         let dmg = shield_to_attacker as i32;
-                        att_entity.hp = (att_entity.hp - dmg as f32).max(0.0);
-                        // The reflect is the defender's damage (aggro), so
+                        // The reflect is the defender's damage, so
                         // a reflect kill pays them like any other (spell
                         // batch step 5; it used to pay nothing).
+                        att_entity.hurt_by(damaged_player, dmg as f32);
                         if let Some(defender) = damaged_player {
-                            *att_entity.aggro.entry(defender).or_insert(0.0) += dmg as f32;
                             *att_entity.threat.entry(defender).or_insert(0.0) += dmg as f32;
                         }
                         handlers::fan_out_health_update(

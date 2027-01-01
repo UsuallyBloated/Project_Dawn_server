@@ -643,6 +643,19 @@ mod summon_tests {
         assert!(drink.summon_item.ends_with("conjured_water.tres"));
     }
 
+    /// A port takes nobody who has attacked a player while it was being cast
+    /// (`tick/pvp.rs::attacked_since`), and the bar is the time there is to
+    /// strike them back in: one let go at once would be a way out of a fight
+    /// in the tick of a blow.
+    #[test]
+    fn no_port_is_instant() {
+        let ports: Vec<_> = all().filter(|s| s.target_type == "PORT").collect();
+        assert!(ports.len() >= 3, "Gate, Succor and Evacuate");
+        for port in ports {
+            assert!(port.cast_time >= 3.0, "{}: {}", port.name, port.cast_time);
+        }
+    }
+
     #[test]
     fn a_spell_reaches_its_own_range_or_thirty_metres() {
         let smite = lookup("Smite").expect("Smite in spells.toml");

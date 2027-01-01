@@ -1216,8 +1216,7 @@ pub(super) fn apply_attacks(
             // keeps the pet's assist target, and trains the weapon skill
             // the client used to train on every swing; it deals nothing.
             if swing.missed {
-                *entity.aggro.entry(intent.attacker).or_insert(0.0) += 1.0;
-                *entity.threat.entry(intent.attacker).or_insert(0.0) += 1.0;
+                entity.resent(intent.attacker, 0.0);
                 handlers::fan_out_miss(
                     &mut *server,
                     in_world_recipients_now,
@@ -1238,11 +1237,10 @@ pub(super) fn apply_attacks(
                 continue;
             }
             let amount = swing.amount.max(0);
-            entity.hp = (entity.hp - amount as f32).max(0.0);
-            *entity.aggro.entry(intent.attacker).or_insert(0.0) += amount as f32;
+            entity.hurt_by(Some(intent.attacker), amount as f32);
             // Track 12 Piece A2 — also tracks per-actual-attacker
-            // threat for the AI re-target check. Mirrors aggro
-            // for a player attacker (no pet remapping here).
+            // threat for the AI re-target check: all the blow did, where the
+            // claim to the kill is what it took off (`Entity::hurt_by`).
             *entity.threat.entry(intent.attacker).or_insert(0.0) += amount as f32;
             // Track 11.3 — record the attacker's last hit on an
             // enemy so their pet (if any) can inherit the target
@@ -1300,8 +1298,7 @@ pub(super) fn apply_attacks(
                                 w.proc_damage
                             })
                             .max(1);
-                            entity.hp = (entity.hp - proc_dmg as f32).max(0.0);
-                            *entity.aggro.entry(intent.attacker).or_insert(0.0) += proc_dmg as f32;
+                            entity.hurt_by(Some(intent.attacker), proc_dmg as f32);
                             *entity.threat.entry(intent.attacker).or_insert(0.0) += proc_dmg as f32;
                             // The journal's only witness of a proc (the
                             // "<proc> for N" line is the client's): a melee
@@ -1373,19 +1370,9 @@ pub(super) fn apply_attacks(
                         }
                     }
                 }
-                // Kill credit: pick the top damager from the aggro
-                // table and send a private XpGained. Solo-only
-                // semantics — the legacy enet GroupManager path
-                // splits XP locally and is out of scope for the
-                // server's renet view. HashMap iteration order is
-                // non-deterministic, so max_by with the partial_cmp
-                // tiebreak is stable enough for the single-attacker
-                // case (only one entry).
-                if let Some((&credit_id, _)) = entity
-                    .aggro
-                    .iter()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                {
+                // Kill credit: those who did the most to it (`credited`).
+                let credit_id_opt = credited(&entity.aggro, group_manager);
+                if let Some(credit_id) = credit_id_opt {
                     // EQ quadratic per-kill award from the mob's level (see
                     // progression::kill_xp), split across the killer's
                     // group + quest credit via the shared helper (same
@@ -1418,16 +1405,12 @@ pub(super) fn apply_attacks(
                 // (matches the GDScript behaviour where the local
                 // Loot autoload simply returns without instantiating
                 // a node).
-                // Loot ownership: the top damager (kill-creditor) owns
-                // the corpse; their group shares rights, resolved at
-                // loot time (see loot::LootBag::can_loot). Filter to the
-                // player id range — if a pet/enemy was the top damager
+                // Loot ownership: the kill-creditor owns
+                // the corpse; their group shares rights
+                // (see loot::LootBag::can_loot). Filter to the
+                // player id range — if a pet/enemy was the creditor
                 // the bag falls back to public rather than locking out.
-                let owner_cid_opt: Option<ClientId> = entity
-                    .aggro
-                    .iter()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                    .map(|(&id, _)| id)
+                let owner_cid_opt: Option<ClientId> = credit_id_opt
                     .filter(|&id| IdKind::of(id) == IdKind::Player)
                     .map(|id| id as ClientId);
                 // An owned victim (a pet, a charmed mob) drops nothing,

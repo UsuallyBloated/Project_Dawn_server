@@ -18,11 +18,6 @@ use sqlx::{sqlite::SqlitePoolOptions, FromRow, Row, SqlitePool};
 
 pub const SESSION_TTL: Duration = Duration::minutes(30);
 
-/// How stale a session's `last_seen` may grow before a message writes it again.
-/// Every message wrote it until 2026-12-31, and somebody who sent them without
-/// end kept the database, which has one writer, from everybody's saves.
-const LAST_SEEN_EVERY: Duration = Duration::minutes(1);
-
 /// The connections the world does everything over.
 pub async fn open(database_url: &str) -> anyhow::Result<SqlitePool> {
     open_with(database_url, 8).await
@@ -215,12 +210,17 @@ pub async fn begin_session(pool: &SqlitePool, login: &RightPassword) -> AuthResu
     Ok(token_hex)
 }
 
+/// The account a session is for, if it is still good.
+///
+/// Nothing is written. Until 2026-12-31 every message wrote when its session was
+/// last used (`last_seen`, which nothing reads), and somebody who sent them
+/// without end kept the database, which has one writer, from everybody's saves.
 pub async fn touch_session(pool: &SqlitePool, token_hex: &str) -> AuthResult<i64> {
     let bytes = decode_token(token_hex)?;
     let now = Utc::now();
 
     let row = sqlx::query(
-        "SELECT s.account_id, s.expires_at, s.last_seen, a.is_banned, a.ban_reason
+        "SELECT s.account_id, s.expires_at, a.is_banned, a.ban_reason
          FROM sessions s JOIN accounts a ON a.id = s.account_id
          WHERE s.token = ?1",
     )
@@ -243,18 +243,6 @@ pub async fn touch_session(pool: &SqlitePool, token_hex: &str) -> AuthResult<i64
     if row.get::<bool, _>("is_banned") {
         let reason: Option<String> = row.get("ban_reason");
         return Err(AuthError::Banned(reason.unwrap_or_default()));
-    }
-
-    // Written where nobody has written it since it was read: of a hundred that
-    // come at once, one is.
-    let last_seen: DateTime<Utc> = row.get("last_seen");
-    if now - last_seen >= LAST_SEEN_EVERY {
-        sqlx::query("UPDATE sessions SET last_seen = ?1 WHERE token = ?2 AND last_seen = ?3")
-            .bind(now)
-            .bind(&bytes[..])
-            .bind(last_seen)
-            .execute(pool)
-            .await?;
     }
 
     Ok(account_id)
@@ -2312,68 +2300,33 @@ mod session_tests {
     use super::test_support::{fresh_pool, log_in};
     use super::*;
 
-    /// When a session was last used is written once a minute and not for each
-    /// message, or whoever sends them without end has the database's one
-    /// writer to themselves.
+    /// Using a session writes nothing, or whoever does it without end has the
+    /// database's one writer to themselves. SQLite counts its writes at the
+    /// head of its file.
     #[tokio::test]
-    async fn a_session_in_use_is_written_once_a_minute() {
-        let (pool, _tmp) = fresh_pool().await;
+    async fn using_a_session_writes_nothing() {
+        let (pool, tmp) = fresh_pool().await;
+        let writes = || {
+            let file = std::fs::read(tmp.path().join("test.db")).expect("the database");
+            file.get(24..28).expect("its head").to_vec()
+        };
         create_account(&pool, "often", "password123", None)
             .await
             .expect("account");
+        let before = writes();
         let session = log_in(&pool, "often", "password123").await;
-        let last_seen = || async {
-            sqlx::query_scalar::<_, DateTime<Utc>>("SELECT last_seen FROM sessions")
-                .fetch_one(&pool)
-                .await
-                .expect("the session")
-        };
-        let issued = last_seen().await;
+        assert_ne!(writes(), before, "a login is written");
+        // Long in use.
+        sqlx::query("UPDATE sessions SET issued_at = ?1, last_seen = ?1")
+            .bind(Utc::now() - Duration::minutes(29))
+            .execute(&pool)
+            .await
+            .expect("a while ago");
+        let before = writes();
         for _ in 0..3 {
             touch_session(&pool, &session).await.expect("it is good");
         }
-        assert_eq!(last_seen().await, issued, "a moment later it stands");
-
-        let a_minute_ago = Utc::now() - LAST_SEEN_EVERY;
-        sqlx::query("UPDATE sessions SET last_seen = ?1")
-            .bind(a_minute_ago)
-            .execute(&pool)
-            .await
-            .expect("set back");
-        touch_session(&pool, &session).await.expect("it is good");
-        assert!(last_seen().await > a_minute_ago);
-    }
-
-    /// One of however many come at once writes it: they had all read that it
-    /// was a minute old before the first had written.
-    #[tokio::test]
-    async fn a_hundred_uses_at_once_are_one_write() {
-        let (pool, _tmp) = fresh_pool().await;
-        create_account(&pool, "often", "password123", None)
-            .await
-            .expect("account");
-        let session = log_in(&pool, "often", "password123").await;
-        for sql in [
-            "CREATE TABLE writes (at TEXT)",
-            "CREATE TRIGGER counted AFTER UPDATE OF last_seen ON sessions
-             BEGIN INSERT INTO writes VALUES (NEW.last_seen); END",
-        ] {
-            sqlx::query(sql).execute(&pool).await.expect("to count by");
-        }
-        sqlx::query("UPDATE sessions SET last_seen = ?1")
-            .bind(Utc::now() - Duration::minutes(1))
-            .execute(&pool)
-            .await
-            .expect("a minute ago");
-        let uses = (0..100).map(|_| touch_session(&pool, &session));
-        for used in futures_util::future::join_all(uses).await {
-            used.expect("it is good");
-        }
-        let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM writes")
-            .fetch_one(&pool)
-            .await
-            .expect("how many");
-        assert_eq!(writes, 1 + 1, "the minute ago, and one of a hundred");
+        assert_eq!(writes(), before);
     }
 
     /// An account's sessions that have run out go when it begins another, and

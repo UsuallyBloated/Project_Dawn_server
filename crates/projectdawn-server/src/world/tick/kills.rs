@@ -40,6 +40,41 @@ impl FactionKill {
     }
 }
 
+/// Whose kill it is, by what each has taken off it (`Entity::aggro`):
+/// EverQuest's rule (EQEmu's `GetDamageTopOnHateList`), the group or the lone
+/// player that did the most, a group for all its members did between them, as
+/// it is at the creature's last breath. It is paid through whoever of that
+/// group did the most.
+///
+/// Until 2026-12-31 it was the one player who had done the most, for
+/// themselves and the group they were in: whoever had, and left the group just
+/// before the last blow, had all of it. Now they leave with what they did
+/// themselves.
+pub(super) fn credited(
+    ledger: &HashMap<EntityId, f32>,
+    groups: &groups::GroupManager,
+) -> Option<EntityId> {
+    let group_of = |who: EntityId| groups.group_of(who as ClientId).map(|g| g.id);
+    // (In the order of their ids, so that the same kill is always the same
+    // player's: a map has no order of its own.)
+    let mut claims: Vec<(EntityId, f32)> = ledger.iter().map(|(&who, &did)| (who, did)).collect();
+    claims.sort_unstable_by_key(|(who, _)| *who);
+    let between_them = |who: EntityId, did: f32| match group_of(who) {
+        Some(group) => {
+            let of_it = claims
+                .iter()
+                .filter(|(who, _)| group_of(*who) == Some(group));
+            of_it.map(|(_, did)| did).sum()
+        }
+        None => did,
+    };
+    claims
+        .iter()
+        .map(|&(who, did)| ((between_them(who, did), did), who))
+        .reduce(|most, next| if next.0 > most.0 { next } else { most })
+        .map(|(_, who)| who)
+}
+
 /// Whether a kill credited to `credit_id` pays anything at all: XP, quest
 /// credit, faction, alignment and loot. Not when the creditor is someone
 /// nothing can touch (a GM in flight, anyone aboard a vehicle;
@@ -99,7 +134,7 @@ pub(super) fn award_kill(
     faction_kill: FactionKill,
 ) {
     if base_xp <= 0 || IdKind::of(credit_id) != IdKind::Player {
-        return; // no reward, or the top damager wasn't a player
+        return; // no reward, or it is no player's kill
     }
     // Owned victims (player pets, charmed mobs) award NOTHING — no XP and no
     // quest credit. EQ semantics, and the XP half matters as much as the quest
@@ -226,8 +261,8 @@ pub(super) fn award_kill(
 /// The one kill step for a mob or pet brought to 0 HP by anything other
 /// than a melee swing (spell batch step 5): a direct spell hit, a DoT tick,
 /// a damage shield. Marks it dead, fans EntityDied, credits the kill to
-/// whoever holds the most aggro (XP, the group split, quest credit),
-/// schedules a warder's return, and drops the loot. Idempotent on an
+/// those who did the most to it (`credited`: XP, the group split, quest
+/// credit), schedules a warder's return, and drops the loot. Idempotent on an
 /// entity that is already dead or gone. Before this existed the spell arm
 /// carried the sequence inline and the two damage-shield sites skipped it,
 /// so a mob finished off by Thorns paid nothing.
@@ -264,11 +299,7 @@ pub(super) fn kill_enemy(
         }
         entity.transition(EnemyState::Dead, now);
         handlers::fan_out_entity_died(server, in_world_recipients, entity_id);
-        let credit_id_opt = entity
-            .aggro
-            .iter()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(&id, _)| id);
+        let credit_id_opt = credited(&entity.aggro, group_manager);
         // EQ quadratic per-kill award, derived from the mob's level (not the
         // legacy flat mob.xp constant). See progression::kill_xp.
         let mob_xp = crate::world::progression::kill_xp(
@@ -417,15 +448,10 @@ pub(super) fn apply_spell_damage_to_enemy(
         } else {
             (0, false)
         };
-        let hp_before = entity.hp;
-        entity.hp = (entity.hp - dmg as f32).max(0.0);
-        let damage_done = (hp_before - entity.hp).max(0.0);
-        // What it did to it is the caster's credit for the kill; what it
-        // resents is that, or a missed swing's worth for a spell that does no
-        // damage (`Entity::resent`).
-        if dmg > 0 {
-            *entity.aggro.entry(caster_id).or_insert(0.0) += dmg as f32;
-        }
+        // What it takes off is the caster's claim to the kill; what the mob
+        // resents is all that the spell did, or a missed swing's worth for one
+        // that does no damage (`Entity::resent`).
+        let damage_done = entity.hurt_by(Some(caster_id), dmg as f32);
         entity.resent(caster_id, dmg as f32);
         let entity_id = entity.id;
         let entity_hp = entity.hp;
@@ -632,6 +658,85 @@ mod tests {
         );
         assert_eq!(mob.threat[&hurt_it], 12.0);
         assert!(mob.threat[&rooted_it] > 0.0);
+    }
+
+    /// A kill is theirs who did the most to it between them, by the groups as
+    /// they are when it dies, and is paid through whoever of them did the most.
+    #[test]
+    fn a_kill_is_theirs_who_did_the_most_between_them() {
+        let pet = protocol::world::PET_ID_BASE + 1;
+        let mut groups = groups::GroupManager::new();
+        for joins in [2, 3] {
+            groups.record_invite(1, joins);
+            groups.accept(joins, 1);
+        }
+        let whose = |did: &[(EntityId, f32)], groups: &groups::GroupManager| {
+            credited(&did.iter().copied().collect(), groups)
+        };
+        for (did, credit, what) in [
+            (&[][..], None, "nobody did anything"),
+            (&[(4, 10.0)], Some(4), "one alone"),
+            (
+                &[(1, 30.0), (2, 31.0), (3, 20.0), (4, 80.0)],
+                Some(2),
+                "three did 81 between them, and one 80",
+            ),
+            (
+                &[(1, 30.0), (2, 31.0), (3, 20.0), (4, 82.0)],
+                Some(4),
+                "three did 81 between them, and one 82",
+            ),
+            (&[(6, 40.0), (5, 40.0), (4, 39.0)], Some(5), "as much each"),
+            (&[(pet, 50.0), (1, 30.0), (3, 25.0)], Some(1), "a pet's own"),
+            (
+                &[(pet, 50.0), (1, 30.0)],
+                Some(pet),
+                "a pet's own, and more",
+            ),
+        ] {
+            // (A map has no order, and the answer may not go by it.)
+            for _ in 0..20 {
+                assert_eq!(whose(did, &groups), credit, "{what}");
+            }
+        }
+        // Whoever leaves before the last blow leaves with what they did.
+        let did = [(1, 30.0), (2, 31.0), (3, 20.0)];
+        assert_eq!(whose(&did, &groups), Some(2));
+        groups.leave(2);
+        assert_eq!(whose(&did, &groups), Some(1), "50 between two, and 31");
+    }
+
+    /// A spell counts for what it took off, however much more it did; and the
+    /// creature holds all of it against its caster.
+    #[test]
+    fn a_big_spell_at_a_dying_creature_is_a_small_part_of_the_kill() {
+        let (others, caster): (EntityId, EntityId) = (1, 2);
+        let now = Instant::now();
+        let template = crate::world::pet_templates::lookup("skeleton").expect("a template");
+        let mut mob = Entity::from_spawn(0, Vec3f::ZERO, template, now);
+        (mob.hp, mob.max_hp) = (100.0, 100.0);
+        mob.hurt_by(Some(others), 90.0);
+        let id = mob.id;
+        let mut enemies = HashMap::from([(id, mob)]);
+        let spell = spells::lookup("Meteor").expect("the spell");
+        assert!(apply_spell_damage_to_enemy(
+            &mut RenetServer::new(crate::world::connection_config()),
+            &[],
+            &mut HashMap::new(),
+            &mut enemies,
+            &mut HashMap::new(),
+            &mut AoiGrid::default(),
+            &groups::GroupManager::new(),
+            caster,
+            id,
+            spell,
+            DamageType::Fire,
+            now,
+        ));
+        let mob = &enemies[&id];
+        assert!(!mob.is_alive());
+        assert_eq!(mob.aggro, HashMap::from([(others, 90.0), (caster, 10.0)]));
+        assert!(mob.threat[&caster] >= spell.base_damage);
     }
 
     /// A spell that does no damage is resented, and is no part of the kill:

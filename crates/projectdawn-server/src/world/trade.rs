@@ -63,6 +63,10 @@ pub struct TradeSide {
     pub accepted: bool,
     /// The tick in which what this side offers last changed (`STANDS_STILL`).
     pub changed: Option<u64>,
+    /// The tick in which they last typed more coin than they have, if no amount
+    /// has been taken since: until they have heard so their window shows that one,
+    /// and they still offer the one before it.
+    pub overdrawn: Option<u64>,
 }
 
 impl TradeSide {
@@ -73,6 +77,7 @@ impl TradeSide {
             coins: Coins::ZERO,
             accepted: false,
             changed: None,
+            overdrawn: None,
         }
     }
 
@@ -85,6 +90,8 @@ impl TradeSide {
 pub struct TradeSession {
     pub a: TradeSide,
     pub b: TradeSide,
+    /// The tick in which it was opened.
+    pub opened: u64,
 }
 
 impl TradeSession {
@@ -126,10 +133,16 @@ pub enum TradeError {
     AlreadyTrading,
     #[error("what they offer has just changed. Look at it again before you accept")]
     JustChanged,
+    #[error("this trade has only just been opened. Look at it before you accept")]
+    JustOpened,
     #[error("no such trade slot")]
     NoSuchSlot,
     #[error("you are not trading")]
     NotTrading,
+    #[error(
+        "you do not have the coins you typed, so you still offer what you offered before. Look at it again before you accept"
+    )]
+    Overdrawn,
     #[error("they are busy")]
     PartnerBusy,
     #[error("you cannot trade with yourself")]
@@ -183,6 +196,7 @@ impl TradeManager {
             TradeSession {
                 a: TradeSide::new(a),
                 b: TradeSide::new(b),
+                opened: self.tick,
             },
         );
         self.by_cid.insert(a, id);
@@ -260,30 +274,49 @@ impl TradeManager {
         let side = session.side_of_mut(cid).ok_or(TradeError::NotTrading)?;
         side.coins = coins.get();
         side.changed = Some(self.tick);
+        side.overdrawn = None;
         session.clear_accepts();
         Ok(())
     }
 
+    /// They typed more coin than they have, and what they offered before stands.
+    pub fn overdrawn(&mut self, cid: ClientId) {
+        let now = self.tick;
+        if let Some(side) = self.session_of_mut(cid).and_then(|s| s.side_of_mut(cid)) {
+            side.overdrawn = Some(now);
+        }
+    }
+
     /// Press Trade. Returns `true` when BOTH sides now stand accepted —
-    /// the caller runs the commit in the same tick. Refused while what the
-    /// other side offers is newer than `STANDS_STILL` and the `there_and_back`
-    /// ticks a message takes to this player and an answer from them.
+    /// the caller runs the commit in the same tick.
+    ///
+    /// Refused for `STANDS_STILL`, and the `there_and_back` ticks a message
+    /// takes to this player and an answer from them, after anything that what
+    /// they were looking at may have been older than: the trade opened (one
+    /// closed and another put in its place in a tick had the accept of the
+    /// first), what the other side offers changed, or an amount of their own
+    /// refused.
     pub fn accept(&mut self, cid: ClientId, there_and_back: u64) -> Result<bool, TradeError> {
         let session = self
             .sessions
             .get_mut(self.by_cid.get(&cid).ok_or(TradeError::NotTrading)?)
             .ok_or(TradeError::NotTrading)?;
-        let theirs = if session.a.cid == cid {
-            &session.b
+        let (mine, theirs) = if session.a.cid == cid {
+            (&session.a, &session.b)
         } else {
-            &session.a
+            (&session.b, &session.a)
         };
-        let stood = |changed: u64| self.tick.saturating_sub(changed);
-        if theirs
-            .changed
-            .is_some_and(|t| stood(t) < STANDS_STILL.saturating_add(there_and_back))
-        {
+        let just_now = |tick: u64| {
+            self.tick.saturating_sub(tick) < STANDS_STILL.saturating_add(there_and_back)
+        };
+        if just_now(session.opened) {
+            return Err(TradeError::JustOpened);
+        }
+        if theirs.changed.is_some_and(just_now) {
             return Err(TradeError::JustChanged);
+        }
+        if mine.overdrawn.is_some_and(just_now) {
+            return Err(TradeError::Overdrawn);
         }
         session
             .side_of_mut(cid)
@@ -470,6 +503,7 @@ mod tests {
     fn both_accepts_signal_commit_exactly_once() {
         let mut tm = TradeManager::new();
         tm.open(1, 2).unwrap();
+        (0..STANDS_STILL).for_each(|_| tm.next_tick());
         assert!(!tm.accept(1, 0).unwrap(), "one accept is not a commit");
         assert!(
             tm.accept(2, 0).unwrap(),
@@ -519,6 +553,60 @@ mod tests {
                 assert!(!tm.session_of(2).unwrap().b.accepted, "{what}");
                 assert_eq!(tm.accept(2, there_and_back), Ok(true), "{what}");
             }
+        }
+    }
+
+    /// The trade closed and another opened in its place in one tick, with the
+    /// other side's accept on its way: it was pressed on the first, and counts
+    /// for nothing in the second.
+    #[test]
+    fn an_accept_does_not_count_in_a_trade_just_opened() {
+        for there_and_back in [0, 7] {
+            let mut tm = TradeManager::new();
+            tm.open(1, 2).unwrap();
+            (0..100).for_each(|_| tm.next_tick());
+            tm.close(1);
+            tm.open(1, 2).unwrap();
+            for _ in 0..STANDS_STILL + there_and_back {
+                for cid in [1, 2] {
+                    assert_eq!(tm.accept(cid, there_and_back), Err(TradeError::JustOpened));
+                }
+                tm.next_tick();
+            }
+            assert_eq!(tm.accept(2, there_and_back), Ok(false));
+            assert_eq!(tm.accept(1, there_and_back), Ok(true));
+        }
+    }
+
+    /// Whoever typed more than they have still offers what they offered before,
+    /// with the other amount in their window until they have heard: an accept
+    /// pressed on that one does not count. One of an amount they do have does.
+    #[test]
+    fn nobody_accepts_by_an_amount_they_do_not_have() {
+        let some = CoinAmount::try_from(Coins {
+            platinum: 1,
+            gold: 0,
+            silver: 0,
+            copper: 0,
+        })
+        .unwrap();
+        for there_and_back in [0, 7] {
+            let mut tm = TradeManager::new();
+            tm.open(1, 2).unwrap();
+            tm.offer_coins(1, some).unwrap();
+            (0..100).for_each(|_| tm.next_tick());
+            assert_eq!(tm.accept(2, there_and_back), Ok(false));
+            tm.overdrawn(1);
+            for _ in 0..STANDS_STILL + there_and_back {
+                assert_eq!(tm.accept(1, there_and_back), Err(TradeError::Overdrawn));
+                tm.next_tick();
+            }
+            assert_eq!(tm.accept(1, there_and_back), Ok(true));
+
+            tm.overdrawn(1);
+            assert_eq!(tm.accept(1, there_and_back), Err(TradeError::Overdrawn));
+            tm.offer_coins(1, some).unwrap();
+            assert_eq!(tm.accept(1, there_and_back), Ok(false));
         }
     }
 }

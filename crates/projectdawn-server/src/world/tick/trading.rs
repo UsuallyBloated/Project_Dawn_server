@@ -295,8 +295,10 @@ pub(super) async fn apply_trade_intents(world: &mut WorldState, q: &mut Intents,
                     if !covered {
                         handlers::send_refusal(&mut *server, cid, "You don't have that much coin.");
                         // Show the APPLIED state again so the client's coin
-                        // fields snap back to what the server holds
-                        // instead of displaying the refused amount.
+                        // fields go back to what the server holds instead
+                        // of displaying the refused amount (after a second,
+                        // `trade_window.gd`; until then no accept counts).
+                        trade_manager.overdrawn(cid);
                         changed_for.push(cid);
                         continue;
                     }

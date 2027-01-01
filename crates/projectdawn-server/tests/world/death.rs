@@ -394,7 +394,8 @@ async fn looting_your_own_corpse_puts_your_gear_back_on() {
 
 /// Resurrection sickness (the corpse plan's slice 3; the P99 design, user call
 /// 2026-10-15). A dies and respawns beside the corpse; B, a Cleric 20, casts
-/// Resurrection (Minor) on it; A accepts. A is summoned, told "You are
+/// Resurrection (Minor) on it; A accepts, which has to wait until A has struck
+/// no other player for ten seconds. A is summoned, told "You are
 /// exhausted.", lands at a quarter of its max HP with no mana, and its buff
 /// snapshot carries the five-minute sickness.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -452,6 +453,41 @@ async fn an_accepted_resurrection_leaves_its_sickness() {
         unreachable!()
     };
     assert_eq!(xp_percent, 25);
+
+    // Not out of a fight with another player: struck and gone in one tick, B could strike
+    // nobody back. The offer is made again (the window A answered it in is gone), and it stands.
+    for seat in [&mut a, &mut b] {
+        seat.send_pvp_toggle(true);
+        let on = |m: &ServerWorldMsg| is_line(m, "PvP override: on");
+        let on = seat.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), on);
+        assert!(on.await.is_some());
+    }
+    a.send_attack(b_char_id as u64, "", false, DamageType::Physical);
+    a.send_resurrect_accept(corpse_id, true);
+    let struck_at = Instant::now();
+    let again = a
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(
+                m,
+                ServerWorldMsg::ResurrectOffer { .. } | ServerWorldMsg::Teleport { .. }
+            )
+        })
+        .await;
+    let Some(ServerWorldMsg::ResurrectOffer {
+        corpse_id: of,
+        caster_name,
+        xp_percent,
+    }) = again
+    else {
+        panic!("offered again, and nowhere else: {again:?}");
+    };
+    assert_eq!(
+        (of, caster_name.as_str(), xp_percent),
+        (corpse_id, "Ressb", 25)
+    );
+    while struck_at.elapsed() < Duration::from_millis(10_300) {
+        pump_both_for(&mut a, &mut b, Duration::from_millis(500)).await;
+    }
 
     // A accepts: summoned, told, and sick for five minutes.
     a.send_resurrect_accept(corpse_id, true);

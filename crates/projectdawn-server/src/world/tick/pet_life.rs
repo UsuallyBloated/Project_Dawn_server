@@ -254,7 +254,7 @@ pub(super) fn pet_owner_cid(entity: &Entity) -> Option<ClientId> {
 /// Despawn the pet(s) owned by `owner_entity`: fan EntityDespawn to the AOI
 /// peers who could see each pet, then drop it from the grid and the enemies
 /// map. A charmed mob is not dropped but handed back (`return_charmed_mob`),
-/// walking home since the charmer is gone. Idempotent — a second
+/// with no charmer to go for. Idempotent — a second
 /// call after the pets are already gone is a no-op. Called both when a player
 /// goes linkdead (the body lingers but the pet can't be commanded) and from
 /// the final reap.
@@ -323,7 +323,9 @@ pub(super) fn despawn_owned_pets(
 /// and the mob it was comes back in its place, into the camp slot the charm
 /// carried, at the pet's position with the pet's HP (EQ's rule, user call
 /// 2026-10-06). With `turn_on` set it comes straight for its former charmer;
-/// with nobody to hate it walks home. Returns the new enemy id.
+/// with no charmer to hate it takes up its fight with those who had hurt it
+/// before the charm, and walks home if none of them is there. Returns the new
+/// enemy id.
 pub(super) fn return_charmed_mob(
     server: &mut RenetServer,
     aoi: &mut AoiGrid,
@@ -342,7 +344,7 @@ pub(super) fn return_charmed_mob(
     let mut mob = Entity::released_from_charm(&pet, now);
     match turn_on {
         Some(charmer) => mob.turn_on(charmer, now),
-        None => mob.go_home(now),
+        None => mob.lost_its_charmer(now),
     }
     let mob_id = mob.id;
     aoi.insert(mob_id, cell);

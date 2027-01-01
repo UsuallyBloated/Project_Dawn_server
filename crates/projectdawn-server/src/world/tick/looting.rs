@@ -58,8 +58,8 @@ fn whose_turn(
 }
 
 /// Somebody is about to leave their group, or to be put out of it: the group's
-/// kills that nobody has reached into yet are given out in turn first, the
-/// oldest to whoever is next.
+/// kills that nobody has reached into yet, or whose turn was somebody's who has
+/// gone, are given out in turn first, the oldest to whoever is next.
 ///
 /// The turns are the group's, and go with it. Without this a killer had only to
 /// leave, or a leader to put out whoever was next, to take what was another's.
@@ -74,7 +74,7 @@ pub(super) fn settle_turns(
     };
     let mut unclaimed: Vec<&mut LootBag> = loot_bags
         .values_mut()
-        .filter(|bag| bag.assigned_looter.is_none() && bag.group == Some(group))
+        .filter(|bag| bag.group == Some(group))
         .collect();
     unclaimed.sort_unstable_by_key(|bag| bag.id);
     for bag in unclaimed {
@@ -1216,6 +1216,44 @@ mod tests {
             let by_turns = [Some(1), Some(2), Some(1), Some(2)];
             assert_eq!(turns, by_turns, "{leaver} left");
         }
+    }
+
+    /// What lies there in the name of somebody who has gone is given to the
+    /// next before anybody leaves, as what nobody has reached into is: a
+    /// leader had only to put the next of them out to have it.
+    #[test]
+    fn a_turn_whose_holder_has_gone_is_settled_as_well() {
+        let now = Instant::now();
+        let mut connections: HashMap<ClientId, PerConnection> = HashMap::new();
+        let mut group = GroupManager::new();
+        for id in 1..=3 {
+            let mut conn = PerConnection::from_spawn(crate::world::fuzzing::spawn(), now);
+            conn.in_world = true;
+            conn.pos = Vec3f::ZERO;
+            connections.insert(id, conn);
+            if id > 1 {
+                group.record_invite(1, id);
+                assert!(group.accept(id, 1).is_some());
+            }
+        }
+        let mut turns_taken = Vec::new();
+        for turn in [1, 2, 3, 1] {
+            let (name, coins) = ("Gnoll".to_string(), Default::default());
+            let mut bag = LootBag::new(Vec3f::ZERO, Vec::new(), coins, name, Some(1), now)
+                .shared_with_the_group(&group);
+            assert_eq!(whose_turn(&mut bag, &connections, &mut group), Some(turn));
+            turns_taken.push(bag);
+        }
+        // The third's link drops, and the second is next. The first, whose
+        // group it is, puts them out.
+        let threes = turns_taken.remove(2);
+        let id = threes.id;
+        let mut bags = HashMap::from([(id, threes)]);
+        connections.get_mut(&3).expect("three").linkdead_since = Some(now);
+        settle_turns(&mut bags, &connections, &mut group, 2);
+        group.leave(2);
+        let bag = bags.get_mut(&id).expect("there");
+        assert_eq!(whose_turn(bag, &connections, &mut group), Some(2));
     }
 
     #[test]

@@ -894,6 +894,120 @@ async fn evacuate_moves_the_group_in_reach_and_nobody_else() {
     );
 }
 
+/// A port takes nobody along who strikes another player while it is being cast, its caster or
+/// one of their group: a blow in the tick it went off was one that nobody could answer. A DoT
+/// that was on them before goes on ticking and holds nobody up (found by a review, 2026-12-31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_port_takes_nobody_who_strikes_a_player_while_it_is_cast() {
+    let h = start_both().await;
+    let mut seats = Vec::new();
+    for (user, class, x) in [("leaver", "Druid", 1.5), ("other", "Warrior", 0.0)] {
+        let (session, id, token) =
+            provision_client(&h.auth_url, user, &format!("{user}a"), "Human", class).await;
+        set_char_level(&h.db_url, id, 20).await;
+        set_char_appetite(&h.db_url, id, 14_400.0, 14_400.0, Some(99_999.0)).await;
+        seed_position(&h.db_url, id, x, 80.0).await;
+        seats.push((WorldClient::start(token, &session, id).await, id));
+    }
+    let (mut other, other_id) = seats.pop().expect("two");
+    let (mut druid, druid_id) = seats.pop().expect("two");
+    let (mut mate, mate_id) = player_at(&h, "mate", -1.5, 80.0).await;
+    druid.send_group_invite("matea");
+    druid.pump_for(Duration::from_millis(200)).await;
+    mate.pump_for(Duration::from_millis(200)).await;
+    mate.send_group_accept(druid_id as u64);
+    for seat in [&mut druid, &mut mate, &mut other] {
+        seat.send_pvp_toggle(true);
+        let on = |m: &ServerWorldMsg| is_line(m, "PvP override: on");
+        let on = seat.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), on);
+        assert!(on.await.is_some());
+    }
+
+    // Any other spell is let go by whoever has struck somebody while they cast it.
+    let them = other_id as u64;
+    druid.send_cast_start("Call Lightning", 1.5);
+    let mut all = [&mut druid, &mut mate, &mut other];
+    pump_all_for(&mut all, Duration::from_millis(900)).await;
+    druid.send_attack(them, "", false, DamageType::Physical);
+    let mut all = [&mut druid, &mut mate, &mut other];
+    pump_all_for(&mut all, Duration::from_millis(1_000)).await;
+    druid.send_cast_spell("Call Lightning", Some(them));
+    let let_go = |m: &ServerWorldMsg| match m {
+        ServerWorldMsg::Hit { dmg_type, .. } => *dmg_type != DamageType::Physical,
+        ServerWorldMsg::CastFail { .. } => true,
+        _ => false,
+    };
+    let let_go = druid.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), let_go);
+    let let_go = let_go.await;
+    assert!(
+        matches!(let_go, Some(ServerWorldMsg::Hit { .. })),
+        "{let_go:?}"
+    );
+    let mut all = [&mut druid, &mut mate, &mut other];
+    pump_all_for(&mut all, Duration::from_millis(2_200)).await;
+
+    /// The whole of a five second bar, with a blow of `strikes`' a second before it ends.
+    async fn cast(
+        spell: &str,
+        caster: &mut WorldClient,
+        mate: &mut WorldClient,
+        other: &mut WorldClient,
+        strikes: (&str, u64),
+    ) {
+        caster.send_cast_start(spell, 5.0);
+        let mut all = [&mut *caster, &mut *mate, &mut *other];
+        pump_all_for(&mut all, Duration::from_millis(4_000)).await;
+        let (who, at) = strikes;
+        let striker = if who == "caster" {
+            &mut *caster
+        } else {
+            &mut *mate
+        };
+        striker.send_attack(at, "", false, DamageType::Physical);
+        let blow = |m: &ServerWorldMsg| {
+            matches!(m, ServerWorldMsg::Hit { target, .. } | ServerWorldMsg::Miss { target, .. }
+                if *target == at)
+        };
+        let blow = striker.wait_for(CHANNEL_SYSTEM, Duration::from_millis(900), blow);
+        assert!(blow.await.is_some(), "{spell}: the {who} strikes");
+        let mut all = [&mut *caster, &mut *mate, &mut *other];
+        pump_all_for(&mut all, Duration::from_millis(1_600)).await;
+        caster.send_cast_spell(spell, None);
+    }
+    /// Whether they have gone, and if they have not, what they are told.
+    async fn goes(who: &mut WorldClient, or: &str) -> bool {
+        let told = |m: &ServerWorldMsg| match m {
+            ServerWorldMsg::Teleport { .. } => true,
+            ServerWorldMsg::CastFail { reason, .. } => reason == or,
+            _ => is_line(m, or),
+        };
+        let told = who.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), told);
+        let told = told.await.unwrap_or_else(|| panic!("{or}"));
+        matches!(told, ServerWorldMsg::Teleport { .. })
+    }
+
+    let (d, m, o) = (&mut druid, &mut mate, &mut other);
+    cast("Gate", d, m, o, ("caster", them)).await;
+    let refused = "You or your pet struck another player while you were casting it.";
+    assert!(!goes(d, refused).await, "the caster's own blow");
+
+    // Three seconds and six seconds after this there is a tick.
+    d.send_cast_spell("Entangle", Some(them));
+    let lands =
+        |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::Hit { target, .. } if *target == them);
+    let lands = d.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), lands);
+    assert!(lands.await.is_some());
+    pump_all_for(
+        &mut [&mut *d, &mut *m, &mut *o],
+        Duration::from_millis(2_300),
+    )
+    .await;
+    cast("Evacuate", d, m, o, ("mate", them)).await;
+    assert!(goes(d, refused).await, "a DoT of theirs is no blow");
+    let left = "You are left behind: you or your pet struck another player while the spell was being cast.";
+    assert!(!goes(m, left).await, "{mate_id}'s own blow");
+}
+
 /// Track 14 follow-up â€” lifesteal on an ENEMY-target spell heals
 /// the caster. Casts Lifetap Rk. II at an enemy in melee range
 /// and asserts a HealthUpdate for the caster arrives with hp

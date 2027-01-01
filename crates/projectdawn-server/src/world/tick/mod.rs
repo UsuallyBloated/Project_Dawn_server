@@ -10,7 +10,7 @@ use super::{
     aoi::{self, AoiGrid},
     buffs::{self, ActiveBuff},
     clock, combat,
-    connection::{PerConnection, Vec3f},
+    connection::{PerConnection, ResOffer, Vec3f},
     entity::{self, ActiveCc, EnemyState, Entity, HitIntent},
     groups::{self, GroupManager},
     handlers::{self, fan_out_pet_buff_snapshot, Outcome},
@@ -87,8 +87,8 @@ use cast_rules::{
 };
 use fanout::{fan_entity_cell_crossing, say_recipients, seen_by, show_bag, show_what_is_left};
 use kills::{
-    apply_spell_damage_to_enemy, award_kill, clear_player_dots_from, kill_enemy, kill_pays,
-    wipe_hate, FactionKill,
+    apply_spell_damage_to_enemy, award_kill, clear_player_dots_from, credited, kill_enemy,
+    kill_pays, wipe_hate, FactionKill,
 };
 use pet_life::{
     charm_mob, despawn_owned_pets, pet_owner_cid, return_charmed_mob, summon_scaled_pet,

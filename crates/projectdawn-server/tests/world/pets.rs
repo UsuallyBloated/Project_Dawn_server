@@ -1928,6 +1928,75 @@ async fn a_charmed_mob_is_released_in_place_when_its_charmer_gates() {
     assert!(mob_back, "the mob is back as a hostile where it stood");
 }
 
+/// A charm undoes nothing of what others have done. Whoever charmed a creature that somebody
+/// else had all but killed, and quit the game, sent it home, where nobody can strike it on the
+/// way and it is whole when it is there. It goes on with whoever had hurt it, as hurt as it was
+/// (found by a review, 2026-12-31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_charmer_who_quits_undoes_nothing_of_what_others_did() {
+    const MOB: &str = "Taken Dummy";
+    const WHOLE: f32 = 400.0;
+    let h = start_both().await;
+    let (mut charmer, charmer_id) = gm_at(&h, "charmer", "Enchanter", 20, 0.0, 80.0).await;
+    let (session, hunter_id, token) =
+        provision_client(&h.auth_url, "hunter", "Huntera", "Human", "Sorcerer").await;
+    set_char_level(&h.db_url, hunter_id, 30).await;
+    seed_position(&h.db_url, hunter_id, 1.5, 80.0).await;
+    let mut hunter = WorldClient::start(token, &session, hunter_id).await;
+    pump_both_for(&mut charmer, &mut hunter, Duration::from_millis(300)).await;
+
+    // (It is after whoever hurts it, and too slow to get to them.)
+    charmer.send_dev_spawn(MOB, 1, WHOLE, 0, 0.1, 1.0);
+    let spawned = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::EnemySpawn { mob_name, .. } if mob_name == MOB);
+    let within = Duration::from_secs(3);
+    let mob = wait_on_a_pumping_b(&mut hunter, &mut charmer, within, spawned).await;
+    let Some(ServerWorldMsg::EnemySpawn { id: mob, .. }) = mob else {
+        panic!("something to hurt: {mob:?}");
+    };
+    hunter.send_cast_spell("Arcane Burst Rk. III", Some(mob));
+    let hurt =
+        |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::HealthUpdate { id, .. } if *id == mob);
+    let hurt = hunter.wait_for(CHANNEL_SYSTEM, within, hurt).await;
+    let Some(ServerWorldMsg::HealthUpdate { hp: left, .. }) = hurt else {
+        panic!("it is hurt: {hurt:?}");
+    };
+    assert!(left < WHOLE - 50.0, "{left}");
+
+    charmer.send_cast_start("Charm", 2.0);
+    pump_both_for(&mut charmer, &mut hunter, Duration::from_millis(2_150)).await;
+    charmer.send_cast_spell("Charm", Some(mob));
+    let charmed = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::PetSpawn { owner, .. } if *owner == charmer_id as u64);
+    let charmed = wait_on_a_pumping_b(&mut hunter, &mut charmer, within, charmed).await;
+    assert!(charmed.is_some(), "the charm lands");
+
+    charmer.send_disconnect();
+    charmer.pump_for(Duration::from_millis(200)).await;
+    let back = hunter.wait_for(CHANNEL_SYSTEM, within, spawned).await;
+    let Some(ServerWorldMsg::EnemySpawn { id: back, hp, .. }) = back else {
+        panic!("it is a creature again: {back:?}");
+    };
+    assert!((hp - left).abs() < 0.5, "as hurt as it was: {hp}");
+    let comes = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::EntityTarget { id, target } if *id == back && target.is_some());
+    let comes = hunter.wait_for(CHANNEL_SYSTEM, within, comes).await;
+    let Some(ServerWorldMsg::EntityTarget { target, .. }) = comes else {
+        panic!("it is after somebody: {comes:?}");
+    };
+    assert_eq!(target, Some(hunter_id as u64));
+    // And is struck as it was.
+    hunter.pump_for(Duration::from_secs(1)).await;
+    hunter.send_cast_spell("Arcane Burst Rk. III", Some(back));
+    let answer = |m: &ServerWorldMsg| match m {
+        ServerWorldMsg::Hit { target, .. } => *target == back,
+        ServerWorldMsg::CastFail { caster, .. } => *caster == hunter_id as u64,
+        _ => false,
+    };
+    let answer = hunter.wait_for(CHANNEL_SYSTEM, within, answer).await;
+    assert!(
+        matches!(answer, Some(ServerWorldMsg::Hit { .. })),
+        "{answer:?}"
+    );
+}
+
 /// Warder's Fury: the hit, then the warder is sent at the target.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warders_fury_sends_the_warder_at_the_target() {

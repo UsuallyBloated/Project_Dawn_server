@@ -332,6 +332,29 @@ pub(super) fn apply_casts(
                         continue;
                     }
                 }
+                // A port takes nobody away who has attacked another player
+                // while it was cast (`pvp::attacked_since`).
+                let port = spell.target_type == "PORT";
+                let began = intent.cast_set_at_at_dispatch;
+                if let Some(cc) = connections
+                    .get_mut(&caster_cid)
+                    .filter(|c| port && pvp::attacked_since(c, began))
+                {
+                    cc.drop_cast();
+                    tracing::info!(
+                        char_id = intent.caster,
+                        spell = %spell.name,
+                        "CastSpell rejected — attacked a player during a port's cast"
+                    );
+                    refuse_cast(
+                        &mut *server,
+                        connections,
+                        caster_cid,
+                        intent.caster,
+                        "You or your pet struck another player while you were casting it.",
+                    );
+                    continue;
+                }
             }
             // Track 17.2 — per-player per-spell cooldown gate.
             // Independent of cast-time (an instant cast still
@@ -1131,6 +1154,10 @@ fn cast_enemy(ctx: CastContext<'_>, w: CastWorld<'_>) {
     }
 }
 
+/// What a member of the group is told whom an Evacuate has not taken along.
+const LEFT_BEHIND: &str =
+    "You are left behind: you or your pet struck another player while the spell was being cast.";
+
 /// The PORT arm: Gate, Succor and Evacuate. The destination never comes from the
 /// client (the bind for Gate, the nearest safe area's arrival point otherwise); every
 /// mover is wiped from every mob's hate, summoned pets come along in Follow, and the
@@ -1186,16 +1213,22 @@ fn cast_port(ctx: CastContext<'_>, w: CastWorld<'_>) {
                 if m == caster_cid {
                     continue;
                 }
-                let eligible = connections.get(&m).is_some_and(|c| {
+                let Some(c) = connections.get(&m).filter(|c| {
                     c.in_world
                         && c.linkdead_since.is_none()
                         && c.hp > 0.0
                         && !c.death_processed
                         && c.pos.distance_to(caster_pos_now) <= spell.reach()
-                });
-                if eligible {
-                    movers.push(m);
+                }) else {
+                    continue;
+                };
+                // (`pvp::attacked_since`. The caster's own blows were asked
+                // about before the spell was let go.)
+                if pvp::attacked_since(c, intent.cast_set_at_at_dispatch) {
+                    handlers::send_system_line(&mut *server, m, LEFT_BEHIND);
+                    continue;
                 }
+                movers.push(m);
             }
         }
     }
@@ -2094,9 +2127,14 @@ fn cast_corpse(ctx: CastContext<'_>, w: CastWorld<'_>) {
     // Record the pending offer on the owner so the accept can't
     // forge the refund %, then send the offer privately.
     if let Some(owner_conn) = connections.get_mut(&owner_cid) {
-        owner_conn.pending_res_offer = Some((corpse_id, xp_percent));
+        let offer = ResOffer {
+            corpse_id,
+            xp_percent,
+            caster_name,
+        };
+        handlers::send_resurrect_offer(&mut *server, owner_cid, &offer);
+        owner_conn.pending_res_offer = Some(offer);
     }
-    handlers::send_resurrect_offer(&mut *server, owner_cid, corpse_id, caster_name, xp_percent);
     tracing::info!(
         char_id = intent.caster,
         corpse_id,

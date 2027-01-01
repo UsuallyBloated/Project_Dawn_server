@@ -151,6 +151,7 @@ async fn trade_edits_clear_accepts_and_locks_hold() {
 
     // Ledger 1 — bait-and-switch: A accepts, then B edits; BOTH accepts
     // clear, and B's later lone accept commits nothing.
+    let_it_stand(&mut a, &mut b).await;
     a.send_trade_accept();
     for _ in 0..4 {
         tick_one(&mut a.client, &mut a.transport);
@@ -207,14 +208,24 @@ async fn trade_edits_clear_accepts_and_locks_hold() {
     );
 }
 
-/// Goods taken back in the moment before the other side's accept lands. It was
-/// pressed on what lay there before, and a modified client could try for that
-/// moment as often as it liked: the accept counted for whatever the offer had
-/// become, and a platinum went for nothing (until 2026-12-31). Now it does not
-/// count, its sender is told why, and one pressed on what is there now does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_accept_does_not_land_on_what_the_offer_has_become() {
-    let h = start_both().await;
+fn committed(m: &ServerWorldMsg) -> bool {
+    matches!(
+        m,
+        ServerWorldMsg::TradeClosed {
+            committed: true,
+            ..
+        }
+    )
+}
+
+const A_PLATINUM: protocol::world::Coins = protocol::world::Coins {
+    platinum: 1,
+    ..protocol::world::Coins::ZERO
+};
+
+/// A cheat with three loaves in the window and a buyer with a platinum beside
+/// them, for as long as it takes either to accept.
+async fn loaves_for_a_platinum(h: &Harness) -> (WorldClient, WorldClient, u64) {
     let (cheat_session, cheat_id, cheat_token) =
         provision_client(&h.auth_url, "baiter", "Baiter", "Human", "Warrior").await;
     give_char_item(&h.db_url, cheat_id, "base", 3, BREAD, 3).await;
@@ -227,10 +238,7 @@ async fn an_accept_does_not_land_on_what_the_offer_has_become() {
     cheat.send_trade_request(buyer_id as u64);
     pump_both_for(&mut cheat, &mut buyer, Duration::from_millis(200)).await;
     cheat.send_trade_offer_item(0, "base", 3);
-    buyer.send_trade_offer_coins(protocol::world::Coins {
-        platinum: 1,
-        ..protocol::world::Coins::ZERO
-    });
+    buyer.send_trade_offer_coins(A_PLATINUM);
     pump_both_for(&mut cheat, &mut buyer, Duration::from_millis(200)).await;
     buyer
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
@@ -240,6 +248,18 @@ async fn an_accept_does_not_land_on_what_the_offer_has_become() {
         .await
         .expect("the buyer sees three loaves");
     let_it_stand(&mut cheat, &mut buyer).await;
+    (cheat, buyer, buyer_id as u64)
+}
+
+/// Goods taken back in the moment before the other side's accept lands. It was
+/// pressed on what lay there before, and a modified client could try for that
+/// moment as often as it liked: the accept counted for whatever the offer had
+/// become, and a platinum went for nothing (until 2026-12-31). Now it does not
+/// count, its sender is told why, and one pressed on what is there now does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accept_does_not_land_on_what_the_offer_has_become() {
+    let h = start_both().await;
+    let (mut cheat, mut buyer, _) = loaves_for_a_platinum(&h).await;
 
     // The loaves go back, and the buyer's accept is on its way already.
     let back = ClientWorldMsg::TradeRetrieveItem { window_slot: 0 };
@@ -254,15 +274,6 @@ async fn an_accept_does_not_land_on_what_the_offer_has_become() {
     buyer.send_trade_accept();
     cheat.send_trade_accept();
     pump_both_for(&mut cheat, &mut buyer, Duration::from_millis(100)).await;
-    let committed = |m: &ServerWorldMsg| {
-        matches!(
-            m,
-            ServerWorldMsg::TradeClosed {
-                committed: true,
-                ..
-            }
-        )
-    };
     let answers = buyer.collect_for(Duration::from_millis(500)).await;
     assert!(
         !answers.iter().any(committed),
@@ -283,6 +294,62 @@ async fn an_accept_does_not_land_on_what_the_offer_has_become() {
         .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), committed)
         .await;
     assert!(closed.is_some(), "a gift, pressed on what is there");
+}
+
+/// An accept is of what its sender can have been looking at. A cheat closes the
+/// trade and opens another in its place in the same tick, with the buyer's
+/// platinum and accept on their way: both landed in the empty one, and the cheat
+/// had only to accept it. And an honest player who types more than they have
+/// still offers what they offered before: an Accept pressed on the amount they
+/// typed, which their window shows until they have heard, paid the other (both
+/// found by the fourth review, 2026-12-31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accept_is_of_what_its_sender_can_have_seen() {
+    let h = start_both().await;
+    let (mut cheat, mut buyer, buyer_id) = loaves_for_a_platinum(&h).await;
+    async fn told(buyer: &mut WorldClient, line: &str) {
+        let answers = buyer.collect_for(Duration::from_millis(600)).await;
+        assert!(!answers.iter().any(committed), "a platinum for nothing");
+        let lines = system_lines(&answers);
+        assert!(lines.iter().any(|l| l.contains(line)), "{line}: {lines:?}");
+    }
+
+    // (Nothing of the first trade left unread.)
+    cheat.collect_for(Duration::from_millis(50)).await;
+    send_msg(
+        &mut cheat.client,
+        CHANNEL_SYSTEM,
+        &ClientWorldMsg::TradeCancel,
+    );
+    cheat.send_trade_request(buyer_id);
+    cheat
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), |m| {
+            matches!(m, ServerWorldMsg::TradeOpened { .. })
+        })
+        .await
+        .expect("another trade in its place");
+    buyer.send_trade_offer_coins(A_PLATINUM);
+    buyer.send_trade_accept();
+    told(&mut buyer, "only just been opened").await;
+    let_it_stand(&mut cheat, &mut buyer).await;
+    cheat.send_trade_accept();
+    cheat.pump_for(Duration::from_millis(200)).await;
+
+    // The platinum is offered and the other side has accepted it.
+    buyer.send_trade_offer_coins(protocol::world::Coins {
+        gold: 50,
+        ..protocol::world::Coins::ZERO
+    });
+    buyer.send_trade_accept();
+    told(&mut buyer, "the coins you typed").await;
+
+    // Told so, and with a second to look, they may give it after all.
+    let_it_stand(&mut cheat, &mut buyer).await;
+    buyer.send_trade_accept();
+    let closed = buyer
+        .wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), committed)
+        .await;
+    assert!(closed.is_some(), "what stands offered and accepted");
 }
 
 /// Review 2026-10-12: an offer is a reference to `bag_<k>` slot `s`, and a

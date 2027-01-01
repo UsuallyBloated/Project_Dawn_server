@@ -19,6 +19,18 @@ pub(super) async fn persist_binds(world: &mut WorldState, q: &mut Intents, _now:
     }
 }
 
+/// What somebody is told who would be resurrected out of a fight with another
+/// player.
+const STILL_FIGHTING: &str = "You cannot go to your body while you are fighting another player. \
+     Accept again ten seconds after your last blow.";
+
+/// An accept that did not go through this time: its player is told why, and
+/// the offer is made again, since the window they answered it in is gone.
+fn offer_again(server: &mut RenetServer, to: ClientId, offer: &ResOffer, why: &str) {
+    handlers::send_refusal(server, to, why);
+    handlers::send_resurrect_offer(server, to, offer);
+}
+
 pub(super) async fn apply_res_accepts(world: &mut WorldState, q: &mut Intents, now: Instant) {
     let WorldState {
         pool,
@@ -45,12 +57,13 @@ pub(super) async fn apply_res_accepts(world: &mut WorldState, q: &mut Intents, n
         // transient DB failure below ate an accepted resurrection outright —
         // the old comment conceded as much ("the offer was already consumed
         // above"). Consume it only once the outcome is decided.
-        let Some((offered_corpse, xp_percent)) = connections
+        let Some(offer) = connections
             .get(&responder_cid)
-            .and_then(|c| c.pending_res_offer)
+            .and_then(|c| c.pending_res_offer.clone())
         else {
             continue; // nothing pending; nothing to lose
         };
+        let (offered_corpse, xp_percent) = (offer.corpse_id, offer.xp_percent);
         if !accept {
             // A decline is decisive: clear it.
             if let Some(c) = connections.get_mut(&responder_cid) {
@@ -91,6 +104,16 @@ pub(super) async fn apply_res_accepts(world: &mut WorldState, q: &mut Intents, n
                 continue;
             }
         };
+        // Nor is it a way out of a fight with another player: accepted in the
+        // tick of a blow, it left nobody there to be struck back (a review,
+        // 2026-12-31).
+        if connections
+            .get(&responder_cid)
+            .is_some_and(|c| pvp::in_a_fight(c, now))
+        {
+            offer_again(&mut *server, responder_cid, &offer, STILL_FIGHTING);
+            continue;
+        }
         // A responder still in mid-air lands where they are first (fall.rs;
         // the fall design's ledger, row 6: a summon is no way out of a fall).
         // One the landing kills is not summoned; the offer stays pending as
@@ -123,11 +146,8 @@ pub(super) async fn apply_res_accepts(world: &mut WorldState, q: &mut Intents, n
             // Transient, and NOT decisive: the offer stays live so the player
             // can simply accept again, rather than needing the cleric to
             // notice and re-cast. Previously this ate the resurrection.
-            handlers::send_refusal(
-                &mut *server,
-                responder_cid,
-                "The resurrection failed. Try accepting again.",
-            );
+            let why = "The resurrection failed. Try accepting again.";
+            offer_again(&mut *server, responder_cid, &offer, why);
             continue;
         }
         // Durable now, so the offer is finally spent.

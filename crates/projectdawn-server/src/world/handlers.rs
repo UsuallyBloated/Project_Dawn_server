@@ -3584,14 +3584,12 @@ pub fn send_corpse_contents(
 pub fn send_resurrect_offer(
     server: &mut RenetServer,
     recipient: ClientId,
-    corpse_id: protocol::world::EntityId,
-    caster_name: String,
-    xp_percent: u32,
+    offer: &super::connection::ResOffer,
 ) {
     let msg = ServerWorldMsg::ResurrectOffer {
-        corpse_id,
-        caster_name,
-        xp_percent,
+        corpse_id: offer.corpse_id,
+        caster_name: offer.caster_name.clone(),
+        xp_percent: offer.xp_percent,
     };
     if let Some(bytes) = encode(&msg) {
         server.send_message(recipient, CHANNEL_SYSTEM, bytes);

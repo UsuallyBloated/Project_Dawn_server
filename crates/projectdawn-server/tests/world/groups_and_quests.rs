@@ -971,6 +971,126 @@ async fn three_kills_and_the_killer_goes(how: &str, by: [&str; 3]) {
     }
 }
 
+/// A kill goes to the group or the player that did the most to it, a group for all it did
+/// between its members, and a blow counts for what it took off. Somebody who struck first and
+/// waited had it with one big blow at the end, from two who had done more than they; and
+/// whoever had done more than any one of their group had it by leaving in time (found by a
+/// review, 2026-12-31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_is_theirs_who_did_the_most_to_it() {
+    tokio::join!(
+        a_contested_kill("spell"),
+        a_contested_kill("swing"),
+        a_contested_kill("pet"),
+    );
+}
+
+async fn a_contested_kill(last_blow: &str) {
+    use protocol::world::pet_command::{ATTACK, GUARD};
+    const MOB: &str = "Contested Dummy";
+    /// The one's, and each of the two's.
+    const ONES: (&str, i32) = ("Feral Shriek Rk. II", 30);
+    const THEIRS: (&str, i32) = ("Arcane Burst Rk. II", 18);
+    const AT_LAST: i32 = 4;
+    let h = start_both().await;
+    let (mut one, one_id) = gm_at(&h, "onea", "Beast Master", 40, 0.0, 80.0).await;
+    let mut pair = Vec::new();
+    for (user, x) in [("first", 1.5), ("second", -1.5)] {
+        let (session, id, token) =
+            provision_client(&h.auth_url, user, &format!("{user}a"), "Human", "Sorcerer").await;
+        set_char_level(&h.db_url, id, 20).await;
+        seed_position(&h.db_url, id, x, 78.0).await;
+        pair.push((WorldClient::start(token, &session, id).await, id));
+    }
+    let (mut second, second_id) = pair.pop().expect("two");
+    let (mut first, first_id) = pair.pop().expect("two");
+    first.send_group_invite("seconda");
+    first.pump_for(Duration::from_millis(200)).await;
+    second.pump_for(Duration::from_millis(200)).await;
+    second.send_group_accept(first_id as u64);
+    let joined = |m: &ServerWorldMsg| is_line(m, "You have joined the group.");
+    let joined = second.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), joined);
+    assert!(joined.await.is_some(), "the two are a group");
+
+    // The one takes off 30, each of the two 18, and the one the last 4: 34 to 36. A lucky spell
+    // spoils the sum, and it is done again with another.
+    for _ in 0..12 {
+        one.send_pet_command(GUARD, None);
+        pump_all_for(
+            &mut [&mut one, &mut first, &mut second],
+            Duration::from_millis(100),
+        )
+        .await;
+        for seat in [&mut one, &mut first, &mut second] {
+            seat.collect_for(Duration::from_millis(50)).await;
+        }
+        let whole = ONES.1 + THEIRS.1 * 2 + AT_LAST;
+        one.send_dev_spawn(MOB, 1, whole as f32, 0, 0.0, 0.0);
+        let spawned = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::EnemySpawn { mob_name, .. } if mob_name == MOB);
+        let mob = one.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), spawned);
+        let Some(ServerWorldMsg::EnemySpawn { id: mob, .. }) = mob.await else {
+            panic!("{last_blow}: something to kill");
+        };
+        let began = Instant::now();
+        let mut lucky = false;
+        for (caster, id, (spell, does)) in [
+            (&mut one, one_id, ONES),
+            (&mut first, first_id, THEIRS),
+            (&mut second, second_id, THEIRS),
+        ] {
+            caster.send_cast_spell(spell, Some(mob));
+            let lands = |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::Hit { attacker, .. } if *attacker == id as u64);
+            let hit = caster.wait_for(CHANNEL_SYSTEM, Duration::from_secs(3), lands);
+            let Some(ServerWorldMsg::Hit { amount, crit, .. }) = hit.await else {
+                panic!("{last_blow}: {spell} lands");
+            };
+            lucky |= crit;
+            assert!(crit || amount == does, "{spell}: {amount}");
+        }
+        // (The gem is ready again after six seconds.)
+        let ready = Duration::from_millis(6_300);
+        let died =
+            |m: &ServerWorldMsg| matches!(m, ServerWorldMsg::EntityDied { id } if *id == mob);
+        let mut dead = None;
+        for _ in 0..8 {
+            if last_blow == "spell" || lucky {
+                let left = ready.saturating_sub(began.elapsed());
+                pump_all_for(&mut [&mut one, &mut first, &mut second], left).await;
+            }
+            if lucky {
+                break;
+            }
+            match last_blow {
+                "swing" => one.send_attack(mob, "", false, DamageType::Physical),
+                "spell" => one.send_cast_spell(ONES.0, Some(mob)),
+                _ => one.send_pet_command(ATTACK, Some(mob)),
+            }
+            let within = Duration::from_millis(1_800);
+            dead = one.wait_for(CHANNEL_SYSTEM, within, died).await;
+            if dead.is_some() {
+                break;
+            }
+        }
+        if lucky {
+            continue;
+        }
+        assert!(dead.is_some(), "{last_blow}: it dies of it");
+
+        let mut learned = Vec::new();
+        for seat in [&mut one, &mut first, &mut second] {
+            let heard = seat.collect_for(Duration::from_millis(300)).await;
+            learned.push(
+                heard
+                    .iter()
+                    .any(|m| matches!(m, ServerWorldMsg::XpGained { amount, .. } if *amount > 0)),
+            );
+        }
+        assert_eq!(learned, [false, true, true], "{last_blow}");
+        return;
+    }
+    panic!("{last_blow}: a lucky spell in every one of twelve");
+}
+
 /// Whoever did most to a creature and has quit the game when it falls has no part in it, and the
 /// kill is theirs who are there. It was the one's who had gone: whoever finished it learned
 /// nothing by it, and stood over a body that was not theirs until it was gone (found by a review,

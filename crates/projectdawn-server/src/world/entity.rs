@@ -181,8 +181,9 @@ pub struct Entity {
     pub state: EnemyState,
     /// Current aggro target. `None` outside Chase/Attack.
     pub target: Option<EntityId>,
-    /// Aggro / credit table — accumulated damage per attacker, used
-    /// for kill-credit XP routing on death. Pets contribute under
+    /// Aggro / credit table — what each attacker has taken off it
+    /// (`hurt_by`), used for kill-credit XP routing on death
+    /// (`tick/kills.rs::credited`). Pets contribute under
     /// their OWNER's id so XP routes to the owner naturally.
     pub aggro: HashMap<EntityId, f32>,
     /// Track 12 Piece A2 — per-actual-attacker threat table. Pets
@@ -667,8 +668,10 @@ impl Entity {
         e.hp = pet.hp;
         e.max_hp = pet.max_hp;
         // Who had hurt it before the charm still has (see `charm_ledger`),
-        // and what it had used of its second is used (`charm_grace`).
+        // and it holds that against them as it did; and what it had used of
+        // its second is used (`charm_grace`).
         e.aggro = pet.charm_ledger.clone();
+        e.threat = pet.charm_ledger.clone();
         if pet.charm_grace > 0.0 {
             e.held_carry = Some(HeldCarry {
                 aside: now,
@@ -683,25 +686,54 @@ impl Entity {
         e
     }
 
-    /// A charm that breaks sends the mob straight for the one who charmed it.
+    /// A charm that breaks sends the mob straight for the one who charmed it,
+    /// whom it hates as much as anybody.
     /// Threat is what the AI reads for its target; the `aggro` ledger stays
     /// untouched because the charmer has dealt it no damage.
     pub fn turn_on(&mut self, former_owner: EntityId, now: Instant) {
-        self.threat.insert(former_owner, self.max_hp.max(1.0));
+        let most = self.threat.values().copied();
+        let hate = most.fold(self.max_hp.max(1.0), f32::max);
+        self.threat.insert(former_owner, hate);
         self.target = Some(former_owner);
         self.transition(EnemyState::Chase, now);
     }
 
-    /// Nobody to hate (the charmer logged out): the returned mob walks home
-    /// like one that lost its target, rather than standing wherever the pet
-    /// happened to be (playtest 2026-10-07, the walk-away and quit cases
-    /// should look the same). One that is home already is there in its next
-    /// tick, and healed as any mob is that gets home. (It stood there as
+    /// No charmer to go for (they logged out, or ported away): the returned
+    /// mob is one that has lost its target (`next_hater_or_home`, in its next
+    /// tick). It goes for whoever of those that had hurt it before the charm
+    /// is there. (It walked home from them, and a mob on its way home cannot
+    /// be hurt and is whole when it is there: whoever charmed what others had
+    /// all but killed, and logged out, had undone it all; 2026-12-31.)
+    ///
+    /// With none of them there it walks home, rather than standing wherever
+    /// the pet happened to be (playtest 2026-10-07, the walk-away and quit
+    /// cases should look the same). One that is home already is there in the
+    /// tick after, and healed as any mob is that gets home. (It stood there as
     /// wounded as its charmer had left it, with nobody on its list, to be
     /// killed in as many sittings as anyone liked: rooted at home, struck,
     /// charmed, and the charmer gone; the review of 2026-12-23.)
-    pub fn go_home(&mut self, now: Instant) {
-        self.transition(EnemyState::Leash, now);
+    pub fn lost_its_charmer(&mut self, now: Instant) {
+        self.target = None;
+        self.transition(EnemyState::Chase, now);
+    }
+
+    /// `who` takes `amount` off it: with a blow, a spell, a DoT or a shield of
+    /// theirs, or through their pet. What came off is their claim to the kill
+    /// (`aggro`, `tick/kills.rs::credited`), and no more: until 2026-12-31 the
+    /// last blow counted for all it rolled, and one big spell at a creature
+    /// with a few hit points left had the kill from whoever had brought it to
+    /// that.
+    ///
+    /// Returns what came off. What it holds against them for it is another
+    /// matter, and the caller's (`threat`).
+    pub fn hurt_by(&mut self, who: Option<EntityId>, amount: f32) -> f32 {
+        let left = (self.hp - amount.max(0.0)).max(0.0);
+        let came_off = self.hp - left;
+        self.hp = left;
+        if let Some(who) = who.filter(|_| came_off > 0.0) {
+            *self.aggro.entry(who).or_insert(0.0) += came_off;
+        }
+        came_off
     }
 
     /// Somebody did something to it that it resents: so much `hate` for them
@@ -4391,23 +4423,85 @@ mod tests {
         assert!(back.aggro.is_empty(), "no damage dealt, no aggro ledger");
 
         // Nobody to hate: it walks home from where the pet stood (3.6 m off).
+        let after = |ticks: u64| now + Duration::from_millis(50 * ticks);
         let mut orphan = Entity::released_from_charm(&pet, now);
-        orphan.go_home(now);
+        orphan.lost_its_charmer(now);
+        let _ = orphan.tick_ai(&[], &[], &[], 0.05, after(1), open_ground());
         assert!(
             matches!(orphan.state, EnemyState::Leash),
             "away from home: walk back"
         );
         assert_eq!(orphan.target, None);
-        // One already at home is there in its next tick, and as well as any
+        // One already at home is there a tick later, and as well as any
         // mob is that gets home. (It stood there half dead.)
         pet.pos = home;
         let mut at_home = Entity::released_from_charm(&pet, now);
-        at_home.go_home(now);
-        let next = now + Duration::from_millis(50);
-        let _ = at_home.tick_ai(&[], &[], &[], 0.05, next, open_ground());
+        at_home.lost_its_charmer(now);
+        for tick in [1, 2] {
+            let _ = at_home.tick_ai(&[], &[], &[], 0.05, after(tick), open_ground());
+        }
         assert!(matches!(at_home.state, EnemyState::Idle), "home");
         assert!(close(at_home.pos, home));
         assert_eq!(at_home.hp, at_home.max_hp, "healed as it got there");
+    }
+
+    /// A charm undoes nothing of what others had done. One that ends with its
+    /// charmer gone leaves the creature to whoever had hurt it, as hurt as
+    /// they had left it, and it walks home only when none of them is there;
+    /// one that comes for its charmer comes for nobody else first.
+    #[test]
+    fn a_creature_out_of_a_charm_goes_on_with_whoever_had_hurt_it() {
+        let now = Instant::now();
+        let here = |x: f32| Vec3f { x, y: 0.0, z: 0.0 };
+        let (charmer, hurt_it, hurt_it_more): (EntityId, EntityId, EntityId) = (42, 1, 2);
+        let mut pet = Entity::from_pet_summon(charmer, here(12.0), named_template("rotfang"), now);
+        pet.spawn_pos = here(60.0);
+        pet.hp = 5.0;
+        pet.charm_expires_at = Some(now);
+        // (More than it has, and has ever had: it was healed in between.)
+        pet.charm_ledger = HashMap::from([(hurt_it, 30.0), (hurt_it_more, pet.max_hp * 3.0)]);
+
+        let next = now + Duration::from_millis(50);
+        for (there, comes_for) in [
+            (&[hurt_it, hurt_it_more][..], Some(hurt_it_more)),
+            (&[charmer, hurt_it], Some(hurt_it)),
+            (&[charmer], None),
+        ] {
+            let targets: Vec<_> = there.iter().map(|who| (*who, here(20.0))).collect();
+            let mut mob = Entity::released_from_charm(&pet, now);
+            mob.lost_its_charmer(now);
+            let _ = mob.tick_ai(&targets, &[], &[], 0.05, next, open_ground());
+            assert_eq!(mob.target, comes_for, "{there:?} there");
+            assert_eq!(mob.is_evading(next), comes_for.is_none(), "{there:?} there");
+            assert_eq!((mob.hp, mob.aggro.len()), (5.0, 2));
+        }
+
+        let targets = [charmer, hurt_it, hurt_it_more].map(|who| (who, here(20.0)));
+        let mut mob = Entity::released_from_charm(&pet, now);
+        mob.turn_on(charmer, now);
+        let _ = mob.tick_ai(&targets, &[], &[], 0.05, next, open_ground());
+        assert_eq!(mob.target, Some(charmer));
+    }
+
+    /// Whoever takes something off a creature has a claim to it for so much:
+    /// not for more than it had left, nor for a blow that took nothing.
+    #[test]
+    fn a_blow_counts_for_what_it_takes_off() {
+        let now = Instant::now();
+        let mut mob = Entity::from_spawn(0, Vec3f::ZERO, named_template("rotfang"), now);
+        mob.hp = 10.0;
+        for (who, amount, came_off, left) in [
+            (Some(1), 4.0, 4.0, 6.0),
+            (Some(2), 0.0, 0.0, 6.0),
+            (None, 1.0, 1.0, 5.0),
+            (Some(1), 2.0, 2.0, 3.0),
+            (Some(2), 500.0, 3.0, 0.0),
+            (Some(3), 500.0, 0.0, 0.0),
+        ] {
+            assert_eq!(mob.hurt_by(who, amount), came_off, "{who:?}'s {amount}");
+            assert_eq!(mob.hp, left, "{who:?}'s {amount}");
+        }
+        assert_eq!(mob.aggro, HashMap::from([(1, 6.0), (2, 3.0)]));
     }
 
     /// One attack slow at a time, strongest wins: a weaker slow never

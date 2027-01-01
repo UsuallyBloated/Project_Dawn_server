@@ -89,9 +89,9 @@ pub struct GroupManager {
     pub member_to_group: HashMap<ClientId, GroupId>,
     /// invitee char_id → (inviter char_id, group_id). The invitee
     /// confirms by sending GroupAcceptInvite{from: inviter}; matching
-    /// is by the inviter id stored here, not the group, so an
-    /// inviter who left their group between sending and receiving
-    /// the accept doesn't corrupt state.
+    /// is by the inviter id stored here. Whoever leaves a group takes
+    /// their invitations to it with them (`leave`): until 2026-12-31 they
+    /// stood, and a group could be joined that had put out whoever asked.
     pub pending_invites: HashMap<ClientId, (ClientId, GroupId)>,
 }
 
@@ -176,6 +176,8 @@ impl GroupManager {
     pub fn leave(&mut self, member: ClientId) -> Option<(GroupId, Vec<ClientId>, bool)> {
         let gid = self.member_to_group.remove(&member)?;
         self.pending_invites.remove(&member);
+        // Nor is anybody asked in any more by somebody who is not in it.
+        self.pending_invites.retain(|_, (by, _)| *by != member);
         let group = self.groups.get_mut(&gid)?;
         let place = group.members.iter().position(|&m| m == member);
         group.members.retain(|&m| m != member);
@@ -347,6 +349,20 @@ mod tests {
         gm.leave(5);
         assert_eq!(gm.accept(4, 5), None);
         assert!(gm.accept(6, 4).is_some());
+    }
+
+    /// An invitation is to a group its sender is in: whoever leaves it, or is
+    /// put out of it, takes theirs along, and those of the others stand.
+    #[test]
+    fn an_invitation_goes_with_whoever_sent_it() {
+        let mut gm = GroupManager::new();
+        grouped(&mut gm, 1, &[2, 3]);
+        gm.record_invite(3, 4);
+        gm.record_invite(2, 5);
+        gm.leave(3);
+        assert_eq!(gm.accept(4, 3), None, "it was three's to send");
+        assert_eq!(gm.group_of(4).map(|g| g.id), None);
+        assert_eq!(gm.accept(5, 2), Some(GID), "and two is there yet");
     }
 
     #[test]

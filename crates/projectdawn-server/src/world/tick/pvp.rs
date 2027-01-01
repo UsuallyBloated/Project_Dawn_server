@@ -13,8 +13,8 @@ use super::*;
 pub(in crate::world) const PVP_OFF_AFTER: Duration = Duration::from_secs(10);
 
 /// `striker` has struck another player, or somebody's pet: with a weapon, a
-/// skill or a spell, whether or not it did them harm, or through a pet, a song
-/// or a DoT of theirs. Every place that does so says so here.
+/// skill or a spell, whether or not it did them harm, or through a pet or a
+/// song of theirs. Every place that does so says so here, or to `note_tick`.
 pub(super) fn note_blow(
     connections: &mut HashMap<ClientId, PerConnection>,
     striker: EntityId,
@@ -22,7 +22,33 @@ pub(super) fn note_blow(
 ) {
     if let Some(conn) = connections.get_mut(&(striker as ClientId)) {
         conn.struck_a_player_at = Some(now);
+        conn.attacked_a_player_at = Some(now);
     }
+}
+
+/// A DoT of `caster`'s has ticked on another player, or on somebody's pet:
+/// they can be struck back for it as for any blow, though it is no new one.
+pub(super) fn note_tick(
+    connections: &mut HashMap<ClientId, PerConnection>,
+    caster: EntityId,
+    now: Instant,
+) {
+    if let Some(conn) = connections.get_mut(&(caster as ClientId)) {
+        conn.struck_a_player_at = Some(now);
+    }
+}
+
+/// Whether this player has attacked another since `began`, when a port that
+/// would take them away began to be cast. It does not: a blow in the tick it
+/// went off was one that nobody could answer (a review, 2026-12-31). A port is
+/// still a way out of a fight, as it was in EverQuest, for whoever lets the
+/// whole of its bar pass without a blow of theirs; the other has that long.
+///
+/// (What their DoTs do meanwhile is not held against them. Those end with the
+/// port.)
+pub(super) fn attacked_since(conn: &PerConnection, began: Option<Instant>) -> bool {
+    let blow = conn.attacked_a_player_at;
+    blow.zip(began).is_some_and(|(blow, began)| blow > began)
 }
 
 /// Whether this player struck another so lately that they can still be struck
@@ -55,5 +81,30 @@ pub(super) fn turn_pvp_off(world: &mut WorldState, now: Instant) {
         conn.pvp_override_on = false;
         tracing::info!(char_id = conn.char_id, "PvP override went off");
         handlers::send_system_line(&mut *server, *cid, "PvP override: off");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A port asks who has attacked a player since it began to be cast. What
+    /// was done before that is over, and so is a DoT that goes on ticking,
+    /// though its caster can be struck back for every tick of it.
+    #[test]
+    fn a_tick_keeps_a_fight_going_and_holds_up_no_port() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let body = PerConnection::from_spawn(crate::world::fuzzing::spawn(), start);
+        let mut all = HashMap::from([(1, body)]);
+        assert!(!attacked_since(&all[&1], Some(start)), "nobody has");
+        note_blow(&mut all, 1, at(5));
+        for (began, since) in [(4, true), (5, false), (6, false)] {
+            let fought_on = attacked_since(&all[&1], Some(at(began)));
+            assert_eq!(fought_on, since, "struck at 5, and begun at {began}");
+        }
+        note_tick(&mut all, 1, at(8));
+        assert!(!attacked_since(&all[&1], Some(at(6))));
+        assert!(in_a_fight(&all[&1], at(17)) && !in_a_fight(&all[&1], at(18)));
     }
 }

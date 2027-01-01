@@ -1,6 +1,7 @@
 //! A pet's life outside its commands: summoning one scaled to its owner, who owns it, and what happens to owned pets and charmed mobs when the owner leaves or the charm ends.
 
 use super::*;
+use crate::world::safe_areas;
 
 /// Owner-derived summon wrapper (pet interim A): resolves the scaled
 /// template for `pet_type` at the owner's level, applies the standard
@@ -162,6 +163,7 @@ pub(super) fn charm_mob(
     // did the work. And it hates whom it hated.
     pet.charm_ledger = victim.aggro;
     pet.charm_hate = victim.threat;
+    pet.charmed_in_town = safe_areas::containing(victim.pos).is_some();
     pet.charm_grace = grace_used;
     // A charmed wanderer stays a wanderer for the hand-back (a pet never
     // walks its legs: `tick_roam`).
@@ -339,7 +341,8 @@ pub(super) fn despawn_owned_pets(
 /// 2026-10-06; `Entity::released_from_charm`). With `turn_on` set it comes
 /// straight for its former charmer; with no charmer to hate it takes up its
 /// fight with those it hated before the charm, and walks home if none of them
-/// is there, or if it stands in a safe area. Returns the new enemy id.
+/// is there. Brought into a safe area it hates nobody but its charmer. Returns
+/// the new enemy id.
 pub(super) fn return_charmed_mob(
     server: &mut RenetServer,
     aoi: &mut AoiGrid,
@@ -356,17 +359,16 @@ pub(super) fn return_charmed_mob(
         handlers::send_entity_despawn(server, recipient, pet.id);
     }
     let mut mob = Entity::released_from_charm(&pet, now);
+    // Brought into town and let go there, it is set on nobody in it: whoever
+    // had struck it once, and walked home, would have it upon them, and its
+    // charmer out of the world or out of its reach. One that was charmed there
+    // goes on with the fight it was in. (Two reviews, 2026-12-31.)
+    if !pet.charmed_in_town && safe_areas::containing(mob.pos).is_some() {
+        mob.threat.clear();
+    }
     match turn_on {
         Some(charmer) => mob.turn_on(charmer, now),
-        None => {
-            // Brought into town and left there, it is set on nobody in it:
-            // whoever had struck it once, and walked home, would have it upon
-            // them, and its charmer out of the world (a review, 2026-12-31).
-            if crate::world::safe_areas::containing(mob.pos).is_some() {
-                mob.threat.clear();
-            }
-            mob.lost_its_charmer(now)
-        }
+        None => mob.lost_its_charmer(now),
     }
     let mob_id = mob.id;
     aoi.insert(mob_id, cell);
@@ -593,36 +595,65 @@ mod tests {
         );
     }
 
-    /// A creature let go with nobody to go for takes up its fight where it is,
-    /// and not in town: whoever brought it there, and left the world, had set
-    /// it on somebody who had struck it once and walked home.
+    /// A creature brought into town and let go there is set on nobody in it
+    /// but its charmer: whoever had struck it once, and walked home, had it
+    /// upon them, and its charmer gone or out of its reach. One that was being
+    /// fought there when it was charmed goes on with that, or a stranger undid
+    /// the whole fight with a charm and a Gate.
     #[test]
-    fn a_creature_let_go_in_town_is_set_on_nobody() {
+    fn a_creature_brought_into_town_is_set_on_nobody_there() {
         let now = Instant::now();
-        let town = &crate::world::safe_areas::areas()[0];
-        let out = |metres: f32| Vec3f {
+        let town = &safe_areas::areas()[0];
+        let from_its_edge = |metres: f32| Vec3f {
             x: town.center().x + town.radius + metres,
             ..town.center()
         };
         let (charmer, struck_it): (EntityId, EntityId) = (7, 9);
-        for (stands, leaver, hates) in [
-            (town.center(), None, None),
-            (out(-2.0), None, None),
-            (out(2.0), None, Some(40.0)),
-            (town.center(), Some(charmer), Some(40.0)),
+        for (charmed_at, let_go_at, goes_on) in [
+            (200.0, -town.radius, false),
+            (2.0, -2.0, false),
+            (200.0, 2.0, true),
+            (-2.0, 2.0, true),
+            (-2.0, -town.radius, true),
         ] {
-            let mut server = RenetServer::new(crate::world::connection_config());
-            let mut aoi = AoiGrid::new();
-            let mut enemies: HashMap<EntityId, Entity> = HashMap::new();
-            let mut pet = charmed(charmer, 3, 0.0, now);
-            pet.pos = stands;
-            pet.charm_hate.insert(struck_it, 40.0);
-            pet.charm_ledger.insert(struck_it, 40.0);
-            aoi.insert(pet.id, aoi::cell_for(pet.pos.x, pet.pos.z));
-            let id = return_charmed_mob(&mut server, &mut aoi, &mut enemies, &[], pet, leaver, now);
-            let mob = &enemies[&id];
-            assert_eq!(mob.threat.get(&struck_it).copied(), hates, "{stands:?}");
-            assert_eq!(mob.target, leaver, "{stands:?}");
+            for goes_for in [None, Some(charmer)] {
+                let mut server = RenetServer::new(crate::world::connection_config());
+                let mut aoi = AoiGrid::new();
+                let mut enemies: HashMap<EntityId, Entity> = HashMap::new();
+                let mut mob = Entity::from_spawn(3, at(0.0), template("Mob"), now);
+                mob.pos = from_its_edge(charmed_at);
+                mob.threat.insert(struck_it, 40.0);
+                let id = mob.id;
+                aoi.insert(id, aoi::cell_for(mob.pos.x, mob.pos.z));
+                enemies.insert(id, mob);
+                let pet = charm_mob(
+                    &mut server,
+                    &[],
+                    &mut enemies,
+                    &mut aoi,
+                    charmer,
+                    id,
+                    60.0,
+                    now,
+                )
+                .expect("the charm lands");
+
+                let mut pet = enemies.remove(&pet).unwrap();
+                pet.pos = from_its_edge(let_go_at);
+                let id = return_charmed_mob(
+                    &mut server,
+                    &mut aoi,
+                    &mut enemies,
+                    &[],
+                    pet,
+                    goes_for,
+                    now,
+                );
+                let mob = &enemies[&id];
+                let told = format!("charmed at {charmed_at}, let go at {let_go_at}, {goes_for:?}");
+                assert_eq!(mob.threat.contains_key(&struck_it), goes_on, "{told}");
+                assert_eq!(mob.target, goes_for, "{told}");
+            }
         }
     }
 

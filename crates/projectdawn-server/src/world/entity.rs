@@ -265,6 +265,9 @@ pub struct Entity {
     /// sat there, and have the whole kill for one blow more (a review,
     /// 2026-12-31).
     pub charm_wounds: f32,
+    /// Whether the mob stood in a safe area when it was charmed. One that did
+    /// not, and is let go in one, was brought there (`return_charmed_mob`).
+    pub charmed_in_town: bool,
     /// What the mob had used of its second of grace when it was charmed
     /// (`grace_used`), kept on the pet and given back with the ledger: a mob
     /// held below its target is no fresher for having been charmed there.
@@ -555,6 +558,7 @@ impl Entity {
             charm_ledger: HashMap::new(),
             charm_hate: HashMap::new(),
             charm_wounds: 0.0,
+            charmed_in_town: false,
             charm_grace: 0.0,
             enrage: None,
             stance: PetStance::Follow,
@@ -637,6 +641,7 @@ impl Entity {
             charm_ledger: HashMap::new(),
             charm_hate: HashMap::new(),
             charm_wounds: 0.0,
+            charmed_in_town: false,
             charm_grace: 0.0,
             enrage: None,
             stance: PetStance::Follow,

@@ -411,7 +411,7 @@ async fn offered_their_body(a: &mut WorldClient, b: &mut WorldClient, stands_up:
         stand_up(a).await;
     }
     b.send_cast_start("Resurrection (Minor)", 6.0);
-    pump_both_for(a, b, Duration::from_millis(6200)).await;
+    pump_both_for(a, b, Duration::from_millis(6_000) + CAST_RELEASE_MARGIN).await;
     b.send_cast_spell("Resurrection (Minor)", Some(corpse_id));
     pump_both_for(a, b, Duration::from_millis(100)).await;
     let offer = a
@@ -519,11 +519,11 @@ async fn an_accepted_resurrection_leaves_its_sickness() {
     }
     a.send_attack(b_char_id as u64, "", false, DamageType::Physical);
     a.send_resurrect_accept(corpse_id, true);
-    let struck_at = Instant::now();
     let fighting = "You cannot go to your body while you, your pet or a spell of yours is \
                     fighting another player. Accept again ten seconds after the last blow.";
     offered_again(&mut a, corpse_id, fighting).await;
-    while struck_at.elapsed() < Duration::from_millis(10_300) {
+    let struck_by = Instant::now();
+    while struck_by.elapsed() < Duration::from_millis(10_300) {
         pump_both_for(&mut a, &mut b, Duration::from_millis(500)).await;
     }
 

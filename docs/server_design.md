@@ -174,7 +174,7 @@ Server:
 - Tokens expire 30 minutes after they were issued.
 - Using one writes nothing (every request to the auth service set its `last_seen` until 2026-12-31, and a client that sent them without end kept the database from everybody's saves). `last_seen` is the time of the login, and nothing reads it.
 - Logout → the row is deleted. A connection that closes does nothing to it.
-- A session that expires puts nobody out of the world: it is asked for at the login port alone (the character list, making and deleting one, the way into the world). The launcher logs in again when it is told `session_expired`.
+- A session that expires puts nobody out of the world: it is asked for at the login port alone (the character list, making and deleting one, the way into the world). A launcher that is told `session_expired` says so, and its player logs out and in again.
 - Tokens are opaque random bytes, not JWTs (simpler for alpha; revoke is just a DELETE).
 
 ### Banning

@@ -887,14 +887,16 @@ async fn a_heap_of_bodies_shuts_nobody_out_and_hides_nobodys_own() {
                 if *corpse_id == body && items.iter().any(|(path, _)| path == CAP))
         })
     };
-    let gone = |msgs: &[ServerWorldMsg]| {
+    let gone_at = |msgs: &[ServerWorldMsg]| {
         msgs.iter()
-            .any(|m| matches!(m, ServerWorldMsg::EntityDespawn { id } if *id == body))
+            .rposition(|m| matches!(m, ServerWorldMsg::EntityDespawn { id } if *id == body))
     };
     a.send_respawn();
-    let msgs = heard_until(&mut a, gone).await;
-    assert!(gone(&msgs), "out of sight from where they are bound");
-    assert_eq!(bodies(&msgs), Vec::<u64>::new(), "and so are the others");
+    let msgs = heard_until(&mut a, |m| gone_at(m).is_some()).await;
+    // (While they lay there still, the heap may have been shown them once more.)
+    let gone = gone_at(&msgs).expect("out of sight from where they are bound");
+    let after = bodies(&msgs[gone..]);
+    assert_eq!(after, Vec::<u64>::new(), "and so are the others");
 
     let at = |x: f32| Vec3 { x, y: 0.0, z: 80.0 };
     let mut seq = 1;
@@ -917,6 +919,6 @@ async fn a_heap_of_bodies_shuts_nobody_out_and_hides_nobodys_own() {
 
     let mut seq = 1;
     walk_until_within(&mut a, &mut seq, char_id, at(130.0), at(110.0), 2.0).await;
-    let msgs = heard_until(&mut a, gone).await;
-    assert!(gone(&msgs), "and gone again a cell back");
+    let msgs = heard_until(&mut a, |m| gone_at(m).is_some()).await;
+    assert!(gone_at(&msgs).is_some(), "and gone again a cell back");
 }

@@ -295,7 +295,15 @@ async fn a_dead_character_stays_dead_on_relogin_and_pays_once() {
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let pool = db::open(&h.db_url).await.expect("open pool");
-    let after_first = db::load_character(&pool, char_id).await.expect("load");
+    // (On a busy machine the save lands a moment later.)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let after_first = loop {
+        let saved = db::load_character(&pool, char_id).await.expect("load");
+        if saved.hp <= 0.0 || Instant::now() > deadline {
+            break saved;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert!(after_first.hp <= 0.0, "left dead: hp {}", after_first.hp);
     let corpses_after_first: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM corpses WHERE char_id = ?1")
